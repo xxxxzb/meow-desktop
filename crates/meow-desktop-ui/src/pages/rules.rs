@@ -454,16 +454,12 @@ fn rule_row(
         );
     if !narrow {
         row_el = row_el.child(
-            row()
-                .w(80.0)
-                .min_w(0.0)
-                .justify_end()
-                .child(
-                    text(recent_label)
-                        .font(sans(11.0, 400.0))
-                        .color(p.ink3)
-                        .truncate(),
-                ),
+            row().w(80.0).min_w(0.0).justify_end().child(
+                text(recent_label)
+                    .font(sans(11.0, 400.0))
+                    .color(p.ink3)
+                    .truncate(),
+            ),
         );
     }
     row_el = row_el.child(switch_control(

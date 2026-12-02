@@ -324,10 +324,7 @@ fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
 
     let mut rest = s.get(19..)?;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if frac_len == 0 {
             return None;
         }
@@ -406,7 +403,10 @@ mod tests {
         assert_eq!(format_relative_time("", base), "—");
         assert_eq!(format_relative_time("1970-01-01T00:00:00Z", base), "—");
         assert_eq!(format_relative_time("0001-01-01T00:00:00Z", base), "—");
-        assert_eq!(format_relative_time("2026-12-02T09:51:27Z", base + 30), "刚刚");
+        assert_eq!(
+            format_relative_time("2026-12-02T09:51:27Z", base + 30),
+            "刚刚"
+        );
         assert_eq!(
             format_relative_time("2026-12-02T17:51:27.456+08:00", base + 300),
             "5 分钟前"

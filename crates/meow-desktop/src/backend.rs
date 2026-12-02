@@ -1818,11 +1818,11 @@ mod tests {
 
     #[tokio::test]
     async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly() {
-        if !std::path::Path::new("/opt/homebrew/bin/meow").is_file() {
-            return;
-        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
         dirs.ensure_layout().expect("layout");
 
         let settings = AppSettings {
@@ -1921,11 +1921,11 @@ mod tests {
 
     #[tokio::test]
     async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes() {
-        if !std::path::Path::new("/opt/homebrew/bin/meow").is_file() {
-            return;
-        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
         dirs.ensure_layout().expect("layout");
 
         let port_a = pick_free_port();

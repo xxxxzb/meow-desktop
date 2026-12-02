@@ -16,6 +16,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+description = "Native GPU-rendered macOS proxy desktop client supervising the meow-rs core"
+repository = "https://github.com/xxxxzb/meow-desktop"
+homepage = "https://github.com/xxxxzb/meow-desktop"
+readme = "README.md"
+keywords = ["proxy", "macos", "desktop", "meow", "rune"]
+categories = ["network-programming", "gui"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -42,8 +48,8 @@ meow-core-manager = { path = "crates/meow-core-manager" }
 meow-platform = { path = "crates/meow-platform" }
 meow-desktop-ui = { path = "crates/meow-desktop-ui" }
 
-# Rune UI (ONLY meow-desktop-ui may depend on this; pinned locally to anomalyco/rune dev@3993b5c)
-rune = { path = "../../grok-desktop-rune/rune/crates/rune", features = ["native-file-dialog"] }
+# Rune UI (ONLY meow-desktop-ui may depend on this; pinned to anomalyco/rune dev@3993b5c)
+rune = { git = "https://github.com/anomalyco/rune", rev = "3993b5cf54a9f8143adf3f196263b8218d8d4919", features = ["native-file-dialog"] }
 tray-icon = { version = "0.27", default-features = false }
 
 # Serialization

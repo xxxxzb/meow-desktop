@@ -8,14 +8,13 @@ This repository is set up for poteto-style autonomous PR development and verifie
 - `meow-desktop-model` stays pure (no network, IO, async, or UI deps).
 - Workspace lints in `Cargo.toml` are strict (`unsafe_code = "forbid"`, `await_holding_lock = "deny"`, `dbg_macro = "deny"`).
 - Run `./scripts/ci.sh` before pushing any PR head (`cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
-- GitHub Actions runs `.github/workflows/ci.yml` (`Local macOS CI`) automatically on the local Mac self-hosted runner (`0` GitHub Actions minutes).
+- GitHub Actions runs `.github/workflows/ci.yml` (`macOS CI`) automatically on GitHub-hosted `macos-15` runners (never run untrusted PRs on a local self-hosted runner).
 
 ## 2. Parallel Worktree Isolation (Required for Multi-PR / Autopilot)
 
 - Never run two PR owners or concurrent agents inside the same checkout directory.
 - Give each PR owner its own `git worktree` branched cleanly off `origin/main` (for example under `../meow-desktop-wt/<branch>`), and clean it up after merge (`git worktree remove`).
-- Because `Cargo.toml` references `rune` at `../../grok-desktop-rune/rune/crates/rune`, place worktrees at the **same relative directory depth** as the main checkout (e.g. `/Users/ben/workspace/bot/proxy-core/meow-desktop-<slug>`) so `../../grok-desktop-rune` resolves identically without touching `Cargo.toml`.
-- Share `CARGO_TARGET_DIR=/Users/ben/workspace/bot/proxy-core/meow-desktop/target` (or a dedicated worktree cache dir) when appropriate, or let each worktree keep its own target dir if running concurrent builds.
+- Share `CARGO_TARGET_DIR` (or a dedicated worktree cache dir) when appropriate, or let each worktree keep its own target dir if running concurrent builds.
 
 ## 3. Mandatory Verification Skills
 
@@ -34,8 +33,8 @@ This repository is set up for poteto-style autonomous PR development and verifie
   - State machine changes (`core_machine.rs`): update `crates/meow-desktop-model/tests/formal_core_machine.rs` and `sync_commit`.
   - A PR that only verified its new behavior manually or with a throwaway script without locking it into `cargo test` MUST receive `FAIL` from reviewers/verifiers so future features cannot silently break it.
 - **Green CI alone never authorizes a merge.** Every PR must pass:
-  1. `Local macOS CI` (`gh pr checks` green on the exact head SHA — runs `fmt`, `check`, `clippy`, all workspace tests including formal state-machine verification & 7-page UI regression tests, 7-page `960x640` Rune `chrome-audit`, and full-stack `live-e2e` smoke).
-  2. Skeptical diff audit (`/interrogate` in addition to `Autopilot-full`'s built-in swarm diff audit — especially important because this private repo has no GitHub PR review bot).
+  1. `macOS CI` (`gh pr checks` green on the exact head SHA — runs `fmt`, `check`, `clippy`, and all workspace tests including formal state-machine verification & 7-page UI regression tests) plus local `./scripts/ci.sh` (7-page `960x640` Rune `chrome-audit` and full-stack `live-e2e` smoke).
+  2. Skeptical diff audit (`/interrogate` in addition to `Autopilot-full`'s built-in swarm diff audit).
   3. Independent user-path verification by an **agent that did not write the code** using `verify-meow-desktop` (and `verify-formal-core-machine` when `core_machine.rs` changed), posting `PASS` or `PASS+NOTES`.
 - Keep PRs small, independent off `main`, and squash-merged (`gh pr merge <pr> --squash`).
 - Never push or report on a dirty working tree.

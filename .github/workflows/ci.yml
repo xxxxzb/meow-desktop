@@ -6,28 +6,75 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: Local macOS CI
-    runs-on: [self-hosted, macOS, ARM64, local]
+    name: macOS CI
+    runs-on: macos-15
     env:
-      CARGO_TARGET_DIR: /Users/ben/actions-runners/meow-desktop/.cargo-target
       CARGO_TERM_COLOR: always
+      MEOW_CORE_TAG: v0.30.0
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Link local rune dependency
+      - name: Setup Rust toolchain
         run: |
-          if [[ ! -d /Users/ben/workspace/bot/grok-desktop-rune/rune/crates/rune ]]; then
-            echo "Missing local rune dependency at /Users/ben/workspace/bot/grok-desktop-rune/rune/crates/rune" >&2
-            exit 1
-          fi
-          ln -sfn /Users/ben/workspace/bot/grok-desktop-rune "$GITHUB_WORKSPACE/../../grok-desktop-rune"
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
 
-      - name: Run local CI (fmt, check, clippy, test)
-        run: ./scripts/ci.sh
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Install verified meow core binary
+        run: |
+          set -euo pipefail
+          ASSET="meow-${MEOW_CORE_TAG}-aarch64-apple-darwin.tar.gz"
+          BASE_URL="https://github.com/meow-rs/meow-rs/releases/download/${MEOW_CORE_TAG}"
+          mkdir -p "$RUNNER_TEMP/meow-core" "$HOME/.local/bin"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "$RUNNER_TEMP/meow-core/${ASSET}"
+          curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "$RUNNER_TEMP/meow-core/${ASSET}.sha256"
+          (cd "$RUNNER_TEMP/meow-core" && shasum -a 256 -c "${ASSET}.sha256")
+          tar -xzf "$RUNNER_TEMP/meow-core/${ASSET}" -C "$RUNNER_TEMP/meow-core"
+          MEOW_BIN="$(find "$RUNNER_TEMP/meow-core" -type f -name meow | head -n 1)"
+          test -n "$MEOW_BIN"
+          install -m 0755 "$MEOW_BIN" "$HOME/.local/bin/meow"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/meow" -v
+
+      - name: Shell script syntax check
+        run: |
+          bash -n scripts/ci.sh
+          bash -n scripts/package-macos.sh
+          bash -n .agents/skills/verify-meow-desktop/scripts/verify-meow.sh
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Compile check
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests (unit, formal core machine, UI regression, live core)
+        run: cargo test --workspace
+
+      - name: Build desktop binary
+        run: cargo build -p meow-desktop

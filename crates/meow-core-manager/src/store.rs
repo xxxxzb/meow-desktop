@@ -1,6 +1,7 @@
 //! Versioned core binary store (`cores/<ver>/meow`), SHA-256 verification, safe archive unpacking,
 //! atomic `current.json` pointer updates, rollback, and old-version pruning.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -81,7 +82,7 @@ impl CoreStore {
     }
 
     /// Resolves the active core binary in priority order:
-    /// `MEOW_CORE_BINARY` -> `current.json` -> bundled binary -> installed fallback (`/opt/homebrew/bin/meow`).
+    /// `MEOW_CORE_BINARY` -> `current.json` -> bundled binary -> `PATH` -> standard install paths.
     pub fn resolve_binary(&self) -> Result<PathBuf, StoreError> {
         if let Ok(env_bin) = std::env::var("MEOW_CORE_BINARY") {
             let p = PathBuf::from(env_bin);
@@ -99,6 +100,11 @@ impl CoreStore {
             && bundled.is_file()
         {
             return Ok(bundled.clone());
+        }
+        if let Some(path_env) = std::env::var_os("PATH")
+            && let Some(found) = find_in_path_list(&path_env, "meow")
+        {
+            return Ok(found);
         }
         for candidate in [
             "/opt/homebrew/bin/meow",
@@ -322,6 +328,37 @@ fn extract_meow_binary_safely(archive_bytes: &[u8], dest: &Path) -> Result<(), S
     Ok(())
 }
 
+fn find_in_path_list(path_list: &OsStr, binary_name: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_list) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(binary_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +427,37 @@ mod tests {
 
         let rolled = store.rollback().unwrap();
         assert_eq!(rolled, store.binary_path_for_version("0.30.1"));
+    }
+
+    #[test]
+    fn find_in_path_list_discovers_executable_and_skips_non_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("bin-a");
+        let dir_b = tmp.path().join("bin-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let non_exec = dir_a.join("meow");
+        fs::write(&non_exec, b"not executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let exec_bin = dir_b.join("meow");
+        fs::write(&exec_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let joined = std::env::join_paths([&dir_a, &dir_b]).unwrap();
+        let found = find_in_path_list(&joined, "meow").expect("find executable on PATH");
+        #[cfg(unix)]
+        assert_eq!(found, exec_bin);
+        #[cfg(not(unix))]
+        assert_eq!(found, non_exec);
     }
 }

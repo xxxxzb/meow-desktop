@@ -1,0 +1,40 @@
+name: Bug 报告 / Bug Report
+description: 反馈程序崩溃、界面错位、代理异常或其他缺陷
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！提交前请确认**不要包含**订阅链接、Token、节点密码等敏感信息。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 清晰描述发生了什么，以及你期望的行为是什么。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 观察到 ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境 / Environment
+      description: macOS 版本、芯片架构（Apple Silicon / Intel）、Meow Desktop 版本与 `meow -v` 输出
+      placeholder: "macOS 15.3 (Apple Silicon), Meow Desktop 0.1.0, Meow Meta 0.30.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图 / Logs or Screenshots
+      description: 可粘贴脱敏后的日志片段，或直接拖拽截图到此处。
+      render: text

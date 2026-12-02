@@ -309,11 +309,14 @@ mod tests {
 
     #[test]
     fn on_quit_from_non_tokio_main_thread_stops_backend_without_panicking() {
-        if !std::path::Path::new("/opt/homebrew/bin/meow").is_file() {
-            return;
-        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if meow_core_manager::CoreStore::new(dirs.clone(), None)
+            .resolve_binary()
+            .is_err()
+        {
+            return;
+        }
         let settings = AppSettings {
             mixed_port: pick_free_port(),
             ..AppSettings::default()

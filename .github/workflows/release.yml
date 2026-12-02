@@ -1,0 +1,146 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Release version label (without leading v, e.g. 0.1.0)'
+        required: false
+        default: ''
+      meow_core_tag:
+        description: 'meow-rs release tag to bundle (e.g. v0.30.0)'
+        required: false
+        default: 'v0.30.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Package macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            meow_target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x86_64
+            meow_target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TERM_COLOR: always
+      MEOW_CORE_TAG: ${{ inputs.meow_core_tag || 'v0.30.0' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: release-${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            release-${{ runner.os }}-${{ matrix.arch }}-cargo-
+
+      - name: Download and verify meow core binary
+        run: |
+          set -euo pipefail
+          ASSET="meow-${MEOW_CORE_TAG}-${{ matrix.meow_target }}.tar.gz"
+          BASE_URL="https://github.com/meow-rs/meow-rs/releases/download/${MEOW_CORE_TAG}"
+          mkdir -p "$RUNNER_TEMP/meow-core"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "$RUNNER_TEMP/meow-core/${ASSET}"
+          curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "$RUNNER_TEMP/meow-core/${ASSET}.sha256"
+          (cd "$RUNNER_TEMP/meow-core" && shasum -a 256 -c "${ASSET}.sha256")
+          tar -xzf "$RUNNER_TEMP/meow-core/${ASSET}" -C "$RUNNER_TEMP/meow-core"
+          MEOW_BIN="$(find "$RUNNER_TEMP/meow-core" -type f -name meow | head -n 1)"
+          test -n "$MEOW_BIN"
+          install -m 0755 "$MEOW_BIN" "$RUNNER_TEMP/meow-core/meow-bin"
+          "$RUNNER_TEMP/meow-core/meow-bin" -v
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.release_version }}" ]]; then
+            VER="${{ inputs.release_version }}"
+            VER="${VER#v}"
+          else
+            VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package DMG + ZIP
+        run: |
+          ./scripts/package-macos.sh \
+            --no-install \
+            --core "$RUNNER_TEMP/meow-core/meow-bin" \
+            --version "${{ steps.ver.outputs.version }}" \
+            --arch "${{ matrix.arch }}" \
+            --dmg \
+            --zip
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: meow-macos-${{ matrix.arch }}
+          path: |
+            dist/Meow-*.dmg
+            dist/Meow-*.dmg.sha256
+            dist/Meow-*.zip
+            dist/Meow-*.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            release-assets/Meow-*.dmg \
+            release-assets/Meow-*.zip \
+            release-assets/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Meow Desktop ${TAG}" \
+            --generate-notes

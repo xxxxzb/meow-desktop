@@ -6,12 +6,14 @@
 
 **纯 Rust 原生 GPU 渲染的 macOS 代理客户端，托管 [meow-rs](https://github.com/meow-rs/meow-rs) 代理内核。**
 
+**简体中文** | [English](README_EN.md)
+
 ![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B-0e0f12?style=flat-square&logo=apple&logoColor=e3bb7d)
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0e0f12?style=flat-square&logo=rust&logoColor=e3bb7d)
 ![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0e0f12?style=flat-square&labelColor=0e0f12&color=94651f)
 ![License MIT](https://img.shields.io/badge/License-MIT-0e0f12?style=flat-square&color=94651f)
 
-[界面预览](#界面预览) · [核心特性](#核心特性) · [快捷键](#快捷键) · [从源码构建](#从源码构建) · [架构设计](#架构设计) · [测试与验证](#测试与验证)
+[界面预览](#界面预览) · [核心特性](#核心特性) · [下载与安装](#下载与安装) · [从源码构建](#从源码构建) · [架构设计](#架构设计) · [参与贡献](#参与贡献与安全)
 
 <br />
 
@@ -111,6 +113,23 @@
 
 ---
 
+## 下载与安装
+
+发布版本可从 [GitHub Releases](https://github.com/xxxxzb/meow-desktop/releases) 获取（已内置对应架构的 `meow` 内核二进制与 `SHA256SUMS.txt` 校验文件）：
+
+- **Apple Silicon（M1/M2/M3/M4）**：下载 `Meow-<version>-macos-arm64.dmg`（或 `.zip`）
+- **Intel Mac**：下载 `Meow-<version>-macos-x86_64.dmg`（或 `.zip`）
+
+打开 `.dmg` 后将 **Meow.app** 拖入 `Applications` 即可使用。
+
+> [!NOTE]
+> 发布包目前使用 ad-hoc 签名（暂未接入 Apple Developer ID 公证）。如首次打开时 macOS 提示「已损坏」或无法验证开发者，请在终端执行以下命令清除下载隔离属性后再打开：
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Meow.app
+> ```
+
+---
+
 ## 快捷键
 
 | 快捷键 | 功能 |
@@ -129,16 +148,15 @@
 ### 前置条件
 
 - **操作系统**：macOS 13.0+（Apple Silicon 或 Intel）
-- **工具链**：Rust（支持 Edition 2024）与 Xcode Command Line Tools
-- **代理内核**：已安装 `meow`（`>= 0.30`，来自 [meow-rs](https://github.com/meow-rs/meow-rs)）
-- **UI 框架**：[anomalyco/rune](https://github.com/anomalyco/rune)（`dev@3993b5c`）
-
-> [!NOTE]
-> 当前 [Cargo.toml](Cargo.toml) 中 `rune` 通过本地路径 `../../grok-desktop-rune/rune/crates/rune` 引用。从源码独立克隆构建时，请先检出 `anomalyco/rune`（commit `3993b5c`）到对应相对路径，或将 `Cargo.toml` 中的 `rune` 依赖调整为你的本地路径 / Git 依赖。
+- **工具链**：Rust `stable`（仓库已包含 [rust-toolchain.toml](rust-toolchain.toml)，`rustup` 会自动配置）与 Xcode Command Line Tools
+- **代理内核**：已安装 `meow`（`>= 0.30`，来自 [meow-rs](https://github.com/meow-rs/meow-rs)），位于 `PATH` 下或通过 `MEOW_CORE_BINARY` 指定
 
 ### 本地运行
 
 ```bash
+git clone https://github.com/xxxxzb/meow-desktop.git
+cd meow-desktop
+
 # 推荐：开发隔离模式（独立单实例锁、开发端口与数据目录，不影响已安装的正式版）
 MEOW_DESKTOP_DEV=1 MEOW_DATA_DIR=/tmp/meow-dev cargo run -p meow-desktop
 
@@ -149,7 +167,7 @@ MEOW_DESKTOP_DEMO=1 cargo run -p meow-desktop
 cargo run -p meow-desktop -- --background
 ```
 
-### 打包 macOS `.app`
+### 打包 macOS `.app` / `.dmg` / `.zip`
 
 仓库内置了一键打包脚本 [scripts/package-macos.sh](scripts/package-macos.sh)，会自动编译 `release` 二进制、渲染 `AppIcon.icns`、内置 `meow` 内核、执行 ad-hoc 签名与完整性校验：
 
@@ -157,8 +175,8 @@ cargo run -p meow-desktop -- --background
 # 构建 dist/Meow.app 并安装到 /Applications/Meow.app
 ./scripts/package-macos.sh
 
-# 仅构建 dist/Meow.app，不安装到 /Applications
-./scripts/package-macos.sh --no-install
+# 仅构建 dist/Meow.app，同时生成带 SHA-256 校验的 .dmg 与 .zip 发布包
+./scripts/package-macos.sh --no-install --dmg --zip
 
 # 指定内核二进制路径并在打包后直接启动
 ./scripts/package-macos.sh --core /path/to/meow --open
@@ -173,6 +191,7 @@ cargo run -p meow-desktop -- --background
 | :--- | :--- |
 | `MEOW_DESKTOP_DEV=1` | 启用开发隔离（独立单实例 ID `app.meow.desktop.dev`、独立数据目录 `Meow-Dev` 与开发端口） |
 | `MEOW_DESKTOP_DEMO=1` | 加载内置演示数据运行界面，不启动真实 `meow` 内核 |
+| `MEOW_CORE_BINARY=<path>` | 显式指定 `meow` 代理内核二进制路径 |
 | `MEOW_DATA_DIR=<dir>` | 显式指定应用数据目录（存放 `config.yaml`、`controller.sock`、`meow.pid`、`settings.json` 与 `profiles/`） |
 | `MEOW_MIXED_PORT=<port>` | 覆盖默认混合代理端口（HTTP / SOCKS5 共用，需 `>= 1024`） |
 
@@ -211,6 +230,13 @@ cargo build -p meow-desktop
 target/debug/meow-desktop --list-scenes
 target/debug/meow-desktop --scene overview --size 1280x820 --chrome --snap /tmp/overview.png
 ```
+
+---
+
+## 参与贡献与安全
+
+- 欢迎提交 Issue 与 Pull Request，贡献流程与验证要求请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 安全边界说明与漏洞私密报告方式请参阅 [SECURITY.md](SECURITY.md)。
 
 ---
 

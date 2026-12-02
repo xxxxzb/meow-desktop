@@ -16,18 +16,25 @@ mod unix_contract {
     fn find_meow_binary() -> Option<PathBuf> {
         if let Ok(p) = std::env::var("MEOW_CORE_BINARY") {
             let pb = PathBuf::from(p);
-            if pb.exists() {
+            if pb.is_file() {
                 return Some(pb);
+            }
+        }
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let pb = dir.join("meow");
+                if pb.is_file() {
+                    return Some(pb);
+                }
             }
         }
         for candidate in [
             "/opt/homebrew/bin/meow",
             "/usr/local/bin/meow",
-            "/Users/ben/workspace/bot/proxy-core/meow-rs/target/release/meow",
-            "/Users/ben/workspace/bot/proxy-core/meow-rs/target/debug/meow",
+            "/usr/bin/meow",
         ] {
             let pb = PathBuf::from(candidate);
-            if pb.exists() {
+            if pb.is_file() {
                 return Some(pb);
             }
         }

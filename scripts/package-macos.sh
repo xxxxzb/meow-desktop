@@ -15,6 +15,10 @@ PROFILE="release"
 DO_INSTALL=1
 INSTALL_DIR=""
 DO_OPEN=0
+DO_DMG=0
+DO_ZIP=0
+VERSION_OVERRIDE=""
+ARCH_LABEL="$(uname -m)"
 BUNDLE_CORE=1
 CORE_OVERRIDE="${MEOW_CORE_BINARY:-}"
 SIGN_ID="${MEOW_CODESIGN_IDENTITY:--}"
@@ -30,6 +34,10 @@ Options:
   --debug              Build debug binary instead of release (faster local iteration)
   --no-install         Only produce dist/Meow.app; do not install into Applications
   --install-dir <dir>  Install Meow.app into a custom directory
+  --dmg                Also build a drag-to-Applications .dmg + .sha256 under dist/
+  --zip                Also build a signed .zip archive + .sha256 under dist/
+  --version <ver>      Override version label used in bundle & archive filenames
+  --arch <arch>        Override architecture label in archive filenames (default: uname -m)
   --core <path>        Explicit path to the meow core binary to bundle
   --no-core            Skip bundling the meow core binary into Resources/core/meow
   --sign <identity>    codesign identity (default: "-", ad-hoc)
@@ -51,6 +59,24 @@ while [[ $# -gt 0 ]]; do
     --install-dir)
       [[ $# -ge 2 ]] || { echo "error: --install-dir requires a path" >&2; exit 2; }
       INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --dmg)
+      DO_DMG=1
+      shift
+      ;;
+    --zip)
+      DO_ZIP=1
+      shift
+      ;;
+    --version)
+      [[ $# -ge 2 ]] || { echo "error: --version requires a value" >&2; exit 2; }
+      VERSION_OVERRIDE="$2"
+      shift 2
+      ;;
+    --arch)
+      [[ $# -ge 2 ]] || { echo "error: --arch requires a value" >&2; exit 2; }
+      ARCH_LABEL="$2"
       shift 2
       ;;
     --core)
@@ -88,9 +114,13 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-# Read workspace version from Cargo.toml.
-APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT_DIR/Cargo.toml")"
-APP_VERSION="${APP_VERSION:-0.1.0}"
+# Read workspace version from Cargo.toml unless overridden via --version.
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+  APP_VERSION="${VERSION_OVERRIDE#v}"
+else
+  APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT_DIR/Cargo.toml")"
+  APP_VERSION="${APP_VERSION:-0.1.0}"
+fi
 BUILD_NUMBER="$APP_VERSION"
 if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   REV_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || true)"
@@ -235,6 +265,35 @@ mkdir -p "$DIST_DIR"
 rm -rf "$APP_BUNDLE"
 ditto "$STAGE_APP" "$APP_BUNDLE"
 
+ARTIFACT_STEM="${APP_NAME}-${APP_VERSION}-macos-${ARCH_LABEL}"
+DMG_PATH=""
+ZIP_PATH=""
+
+if [[ "$DO_DMG" -eq 1 ]]; then
+  DMG_STAGE="$WORK_TMP/dmg-root"
+  mkdir -p "$DMG_STAGE"
+  ditto "$APP_BUNDLE" "$DMG_STAGE/${APP_NAME}.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  DMG_PATH="$DIST_DIR/${ARTIFACT_STEM}.dmg"
+  rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
+  echo "==> Creating DMG (${DMG_PATH})..."
+  hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH" >/dev/null
+  (cd "$DIST_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
+fi
+
+if [[ "$DO_ZIP" -eq 1 ]]; then
+  ZIP_PATH="$DIST_DIR/${ARTIFACT_STEM}.zip"
+  rm -f "$ZIP_PATH" "${ZIP_PATH}.sha256"
+  echo "==> Creating ZIP (${ZIP_PATH})..."
+  ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+  (cd "$DIST_DIR" && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$ZIP_PATH").sha256")
+fi
+
 FINAL_APP="$APP_BUNDLE"
 if [[ "$DO_INSTALL" -eq 1 ]]; then
   if [[ -z "$INSTALL_DIR" ]]; then
@@ -270,6 +329,8 @@ echo ""
 echo "Done!"
 echo "  App:     ${FINAL_APP}"
 echo "  Dist:    ${APP_BUNDLE}"
+[[ -n "$DMG_PATH" ]] && echo "  DMG:     ${DMG_PATH}"
+[[ -n "$ZIP_PATH" ]] && echo "  ZIP:     ${ZIP_PATH}"
 echo "  Version: ${APP_VERSION} (${BUILD_NUMBER}, ${PROFILE})"
 if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   echo "  Core:    ${CORE_VER} (from ${CORE_BIN})"

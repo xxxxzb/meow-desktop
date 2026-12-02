@@ -36,6 +36,11 @@ This repository is set up for poteto-style autonomous PR development and verifie
   1. `CI Gate` (`gh pr checks` green on the exact head SHA — runs `macOS CI` on code/build changes for `fmt`, `check`, `clippy`, and all workspace tests including formal state-machine verification & 7-page UI regression tests, and fast-skips `macOS CI` on doc-only changes) plus local `./scripts/ci.sh` (7-page `960x640` Rune `chrome-audit` and full-stack `live-e2e` smoke).
   2. Skeptical diff audit (`/interrogate` in addition to `Autopilot-full`'s built-in swarm diff audit).
   3. Independent user-path verification by an **agent that did not write the code** using `verify-meow-desktop` (and `verify-formal-core-machine` when `core_machine.rs` changed), posting `PASS` or `PASS+NOTES`.
-- Keep PRs small, independent off `main`, and squash-merged (`gh pr merge <pr> --squash`).
+- Keep PRs small, independent off `main`, and squash-merged (`gh pr merge <pr> --squash`, or `--auto` only after verification covers the current head). `main` is enforced server-side by the `Protect main` Ruleset (`CI Gate` required, no admin bypass), so every change — including doc-only updates — must land via PR.
 - Never push or report on a dirty working tree.
 - When an agent repeats a mistake, encode the fix structurally (lint, test, architecture guard, or skill update) via `/correct` or `/reflect` instead of adding ad-hoc prompt reminders.
+
+## 5. Public Repository Hygiene & External PR Boundaries
+
+- This repository is **public**. Never commit local absolute paths (`/Users/...`, `/private/var/...`), tokens/credentials, real subscription URLs, private machine names, or temporary verification screenshots/logs (`target/verify-proof/`).
+- Agents may only auto-merge or land PRs explicitly granted in the operator's current queue. Never auto-merge external contributor PRs from forks; stop external PRs at review/merge-ready for human approval.

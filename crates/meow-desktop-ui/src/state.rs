@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meow_desktop_model::{
-    AppState, BackendEvent, OutboundMode, Page, ThemePreference, ToastLevel, ToastNotice, UiCommand,
+    AppState, BackendEvent, OutboundMode, Page, SystemProxyState, ThemePreference, ToastLevel,
+    ToastNotice, UiCommand,
 };
 use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit};
 
@@ -49,6 +50,9 @@ pub struct UiState {
     pub menubar_only: bool,
     /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
     pub toast_shown_at: Option<Instant>,
+    /// Tracks an in-flight `ToggleSystemProxy` triggered from the native macOS tray context menu
+    /// so a conflict prompt still activates a minimized or occluded main window.
+    pending_tray_sysproxy_toggle: bool,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
@@ -128,6 +132,7 @@ impl UiState {
             desktop: None,
             menubar_only: false,
             toast_shown_at: None,
+            pending_tray_sysproxy_toggle: false,
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -148,6 +153,12 @@ impl UiState {
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) {
+        if matches!(
+            cmd,
+            UiCommand::ToggleSystemProxy | UiCommand::ForceTakeoverSystemProxy
+        ) {
+            self.pending_tray_sysproxy_toggle = false;
+        }
         apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);
@@ -156,6 +167,9 @@ impl UiState {
     }
 
     pub(crate) fn dispatch_from_tray_menu(&mut self, cmd: UiCommand) {
+        if matches!(cmd, UiCommand::ToggleSystemProxy) {
+            self.pending_tray_sysproxy_toggle = true;
+        }
         apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);
@@ -307,6 +321,7 @@ impl UiState {
     pub fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
         let mut takeover_required = false;
+        let mut takeover_from_tray = false;
         let mut events = Vec::new();
         if let Some(bridge) = &self.bridge {
             while let Ok(ev) = bridge.event_rx.try_recv() {
@@ -320,8 +335,24 @@ impl UiState {
                 &ev,
                 BackendEvent::SubscriptionImportFinished { ok: true, .. }
             );
-            if matches!(&ev, BackendEvent::SystemProxyTakeoverRequired(_)) {
-                takeover_required = true;
+            match &ev {
+                BackendEvent::SystemProxyTakeoverRequired(_) => {
+                    takeover_required = true;
+                    takeover_from_tray |= self.pending_tray_sysproxy_toggle;
+                    self.pending_tray_sysproxy_toggle = false;
+                }
+                BackendEvent::SystemProxy(
+                    SystemProxyState::Off | SystemProxyState::Ours { .. },
+                ) => {
+                    self.pending_tray_sysproxy_toggle = false;
+                }
+                BackendEvent::Toast(t)
+                    if t.level == ToastLevel::Error
+                        && matches!(t.title.as_str(), "切换系统代理失败" | "接管系统代理失败") =>
+                {
+                    self.pending_tray_sysproxy_toggle = false;
+                }
+                _ => {}
             }
             self.app.apply_event(ev);
             if sync_port {
@@ -335,7 +366,13 @@ impl UiState {
             }
             changed = true;
         }
-        if takeover_required && !self.is_main_window_visible() && !self.is_popover_visible() {
+        let takeover_active = takeover_required && self.app.sysproxy_takeover.is_some();
+        if should_reveal_main_for_takeover(
+            takeover_active,
+            takeover_from_tray,
+            self.is_main_window_visible(),
+            self.is_popover_visible(),
+        ) {
             self.show_main_window(Some(Page::Settings));
         }
         changed
@@ -368,5 +405,98 @@ impl UiState {
 
     pub fn set_mode(&mut self, mode: OutboundMode) {
         self.dispatch(UiCommand::SetMode(mode));
+    }
+}
+
+/// Decides whether a system-proxy takeover confirmation should focus and reveal the main window.
+///
+/// Rune's `AppHandle::is_visible()` treats minimized and occluded windows as visible, so a conflict
+/// triggered from the native tray context menu must activate the main window unless the floating
+/// popover is already visible to show the inline banner.
+#[must_use]
+pub(crate) fn should_reveal_main_for_takeover(
+    takeover_active: bool,
+    from_tray_menu: bool,
+    main_visible: bool,
+    popover_visible: bool,
+) -> bool {
+    takeover_active && !popover_visible && (!main_visible || from_tray_menu)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use std::sync::mpsc;
+
+    use meow_desktop_model::{SystemProxyConflictKind, SystemProxyTakeoverPrompt, ThemePreference};
+
+    use super::*;
+
+    #[test]
+    fn takeover_reveal_policy_activates_minimized_or_occluded_main_for_tray_triggers() {
+        // Tray menu trigger while main window is minimized/occluded (is_visible() == true) MUST reveal.
+        assert!(should_reveal_main_for_takeover(true, true, true, false));
+        // Main window hidden/closed -> reveal regardless of trigger.
+        assert!(should_reveal_main_for_takeover(true, false, false, false));
+        assert!(should_reveal_main_for_takeover(true, true, false, false));
+        // Popover visible -> show inline takeover banner without switching to main window.
+        assert!(!should_reveal_main_for_takeover(true, true, false, true));
+        assert!(!should_reveal_main_for_takeover(true, false, true, true));
+        // Direct click inside visible main window -> stay on current page with floating card.
+        assert!(!should_reveal_main_for_takeover(true, false, true, false));
+        // Same-batch resolution cleared prompt -> never reveal empty settings page.
+        assert!(!should_reveal_main_for_takeover(false, true, false, false));
+    }
+
+    #[test]
+    fn tray_pending_flag_survives_other_app_poll_and_clears_on_resolution() {
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(bridge),
+        );
+
+        ui.dispatch_from_tray_menu(UiCommand::ToggleSystemProxy);
+        assert!(ui.pending_tray_sysproxy_toggle);
+
+        // Preceding OtherApp event (from 4s poll or toggle handler) must NOT clear pending flag.
+        ev_tx
+            .send(BackendEvent::SystemProxy(SystemProxyState::OtherApp {
+                endpoint: "127.0.0.1:7890".into(),
+            }))
+            .expect("send other app");
+        ui.drain_backend_events();
+        assert!(ui.pending_tray_sysproxy_toggle);
+
+        // Same batch containing TakeoverRequired followed by Ours leaves sysproxy_takeover empty
+        // and consumes the pending tray flag without switching page.
+        ui.app.page = Page::Overview;
+        ev_tx
+            .send(BackendEvent::SystemProxyTakeoverRequired(
+                SystemProxyTakeoverPrompt {
+                    endpoint: "127.0.0.1:7890".into(),
+                    our_port: 17890,
+                    kind: SystemProxyConflictKind::ActiveLocalProxy,
+                },
+            ))
+            .expect("send takeover");
+        ev_tx
+            .send(BackendEvent::SystemProxy(SystemProxyState::Ours {
+                port: 17890,
+            }))
+            .expect("send ours");
+        ui.drain_backend_events();
+        assert!(!ui.pending_tray_sysproxy_toggle);
+        assert!(ui.app.sysproxy_takeover.is_none());
+        assert_eq!(ui.app.page, Page::Overview);
     }
 }

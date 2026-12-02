@@ -470,7 +470,6 @@ impl AppState {
                 self.mode = OutboundMode::parse_lenient(&cfg.mode);
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
                     self.active_port = Some(port);
-                    self.settings.mixed_port = port;
                     self.port_draft = port.to_string();
                     if let Some(prompt) = &mut self.sysproxy_takeover {
                         prompt.our_port = port.get();
@@ -1382,6 +1381,22 @@ mod tests {
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
             "temporary fallback active port must not mutate saved settings.mixed_port"
+        );
+
+        // Live core config snapshot reporting the fallback mixed port must ALSO preserve saved settings.mixed_port.
+        state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
+            mixed_port: 17890,
+            allow_lan: false,
+            mode: "rule".into(),
+            log_level: "info".into(),
+            ..CoreConfigSnapshot::default()
+        }));
+        assert_eq!(state.active_mixed_port(), fallback);
+        assert_eq!(state.port_draft, "17890");
+        assert_eq!(
+            state.settings.mixed_port,
+            Port::DEFAULT_MIXED,
+            "BackendEvent::Config must not overwrite saved settings.mixed_port with runtime fallback port"
         );
 
         let prompt = SystemProxyTakeoverPrompt {

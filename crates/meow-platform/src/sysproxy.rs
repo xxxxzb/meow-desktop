@@ -873,6 +873,33 @@ mod tests {
     }
 
     #[test]
+    fn mixed_dead_http_and_remote_https_still_requires_confirmation() {
+        let snap = OsProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 7890,
+            },
+            https: ProxyEndpoint {
+                enabled: true,
+                host: "10.0.0.8".into(),
+                port: 8080,
+            },
+            socks: ProxyEndpoint::default(),
+            auto_config: false,
+        };
+        let svc = SystemProxyService::new(FakeBackend::new(snap, vec![]));
+
+        assert_eq!(
+            svc.enable(17890).unwrap(),
+            EnableSystemProxyOutcome::Conflict {
+                endpoint: "10.0.0.8:8080".into(),
+                kind: SystemProxyConflictKind::RemoteProxy,
+            }
+        );
+    }
+
+    #[test]
     fn loopback_host_classification_and_real_loopback_probe_work() {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("localhost"));
@@ -890,9 +917,19 @@ mod tests {
             port,
             Duration::from_millis(120)
         ));
+        assert!(probe_loopback_endpoint_alive(
+            "localhost",
+            port,
+            Duration::from_millis(120)
+        ));
         drop(listener);
         assert!(!probe_loopback_endpoint_alive(
             "127.0.0.1",
+            port,
+            Duration::from_millis(120)
+        ));
+        assert!(!probe_loopback_endpoint_alive(
+            "localhost",
             port,
             Duration::from_millis(120)
         ));
@@ -901,5 +938,25 @@ mod tests {
             0,
             Duration::from_millis(120)
         ));
+        // Non-loopback host must fail closed (true) so it can never be silently overwritten.
+        assert!(probe_loopback_endpoint_alive(
+            "10.0.0.5",
+            8080,
+            Duration::from_millis(120)
+        ));
+        if let Ok(v6_listener) = TcpListener::bind(("::1", 0)) {
+            let v6_port = v6_listener.local_addr().expect("v6 local addr").port();
+            assert!(probe_loopback_endpoint_alive(
+                "[::1]",
+                v6_port,
+                Duration::from_millis(120)
+            ));
+            drop(v6_listener);
+            assert!(!probe_loopback_endpoint_alive(
+                "::1",
+                v6_port,
+                Duration::from_millis(120)
+            ));
+        }
     }
 }

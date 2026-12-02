@@ -571,7 +571,8 @@ fn apply_port(st: &mut UiState) {
         Ok(raw) => match Port::try_new(raw) {
             Ok(port) => st.dispatch(UiCommand::SetMixedPort(port)),
             Err(_) => {
-                st.port_edit.text = st.app.settings.mixed_port.to_string();
+                st.port_edit
+                    .replace_text(st.app.active_mixed_port().to_string());
                 st.show_toast(
                     ToastLevel::Error,
                     "端口号无效",
@@ -580,7 +581,8 @@ fn apply_port(st: &mut UiState) {
             }
         },
         Err(_) => {
-            st.port_edit.text = st.app.settings.mixed_port.to_string();
+            st.port_edit
+                .replace_text(st.app.active_mixed_port().to_string());
             st.show_toast(
                 ToastLevel::Error,
                 "端口号格式不正确",

@@ -402,6 +402,7 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Settings;
     app.active_port = Some(Port::try_new(17890).expect("valid port"));
+    app.port_draft = "17890".into();
     app.system_proxy = SystemProxyState::OtherApp {
         endpoint: "127.0.0.1:7890".into(),
     };
@@ -414,6 +415,30 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     );
     rt.on_key = Some(on_key);
     rt.frame(0.0);
+
+    // Invalid port input under a fallback active_port (17890 != saved 7890) must revert to 17890.
+    click_key(&mut rt, "set-port-in", 0.01);
+    rt.update(|s, _| {
+        s.port_edit.replace_text("80");
+    });
+    rt.frame(0.02);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.03);
+    assert_eq!(rt.state.port_edit.text, "17890");
+    assert_eq!(
+        rt.state.app.settings.mixed_port,
+        Port::DEFAULT_MIXED,
+        "invalid port submission must not mutate saved settings.mixed_port"
+    );
+    assert!(cmd_rx.try_recv().is_err());
+    // Dismiss validation toast before testing takeover card visibility.
+    rt.update(|s, _| {
+        s.app.toast = None;
+    });
+    rt.frame(0.04);
 
     // OtherApp badge, inline status, and toolbar conflict indicator are visible proactively.
     assert!(rt.find("set-sysproxy-other-badge").is_some());

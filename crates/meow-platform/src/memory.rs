@@ -3,15 +3,45 @@
 //! On macOS this reads `RUsageInfoV4::ri_phys_footprint` via `libproc` (`proc_pid_rusage`),
 //! matching macOS Activity Monitor's Memory column without spawning external commands.
 
+/// Outcome of sampling a process's physical memory footprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessMemorySample {
+    /// Physical memory footprint in bytes.
+    Bytes(u64),
+    /// Process could not be inspected due to OS permissions (`EPERM` / `EACCES`),
+    /// such as a privileged helper-managed process.
+    PermissionDenied,
+    /// Process does not exist, has exited (`ESRCH`), or OS sampling is unsupported on this target.
+    Unavailable,
+}
+
+impl ProcessMemorySample {
+    /// Returns the sampled byte count if available.
+    #[must_use]
+    pub const fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::PermissionDenied | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Samples the physical memory usage of `pid` in bytes, distinguishing permission errors from
+/// exited/missing processes so callers never mistake a crashed child for a permission denial.
+#[must_use]
+pub fn sample_process_memory(pid: u32) -> ProcessMemorySample {
+    if pid == 0 {
+        return ProcessMemorySample::Unavailable;
+    }
+    sample_process_memory_impl(pid)
+}
+
 /// Samples the physical memory usage of `pid` in bytes.
 ///
 /// Returns `None` if `pid` is invalid, no longer exists, or cannot be inspected by the current user.
 #[must_use]
 pub fn process_memory_bytes(pid: u32) -> Option<u64> {
-    if pid == 0 {
-        return None;
-    }
-    process_memory_bytes_impl(pid)
+    sample_process_memory(pid).bytes()
 }
 
 /// Samples the physical memory usage of the current process in bytes.
@@ -21,22 +51,58 @@ pub fn current_process_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_memory_bytes_impl(pid: u32) -> Option<u64> {
-    let pid_i32 = i32::try_from(pid).ok()?;
-    let usage =
-        libproc::pid_rusage::pidrusage::<libproc::pid_rusage::RUsageInfoV4>(pid_i32).ok()?;
-    (usage.ri_phys_footprint > 0).then_some(usage.ri_phys_footprint)
+fn sample_process_memory_impl(pid: u32) -> ProcessMemorySample {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return ProcessMemorySample::Unavailable;
+    };
+    match libproc::pid_rusage::pidrusage::<libproc::pid_rusage::RUsageInfoV4>(pid_i32) {
+        Ok(usage) if usage.ri_phys_footprint > 0 => {
+            ProcessMemorySample::Bytes(usage.ri_phys_footprint)
+        }
+        Ok(_) => ProcessMemorySample::Unavailable,
+        Err(err) => classify_libproc_error(&err),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn process_memory_bytes_impl(pid: u32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    parse_linux_vmrss_bytes(&status).filter(|&bytes| bytes > 0)
+fn sample_process_memory_impl(pid: u32) -> ProcessMemorySample {
+    match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => match parse_linux_vmrss_bytes(&status) {
+            Some(bytes) if bytes > 0 => ProcessMemorySample::Bytes(bytes),
+            _ => ProcessMemorySample::Unavailable,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            ProcessMemorySample::PermissionDenied
+        }
+        Err(_) => ProcessMemorySample::Unavailable,
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_memory_bytes_impl(_pid: u32) -> Option<u64> {
-    None
+fn sample_process_memory_impl(_pid: u32) -> ProcessMemorySample {
+    ProcessMemorySample::Unavailable
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_libproc_error(err: &str) -> ProcessMemorySample {
+    // `libproc` formats errors as `return code = -1, errno = <code>, message = '...'`.
+    // On Darwin/BSD: EPERM = 1, EACCES = 13.
+    const DARWIN_EPERM: i32 = 1;
+    const DARWIN_EACCES: i32 = 13;
+
+    if let Some(code) = parse_libproc_errno(err)
+        && matches!(code, DARWIN_EPERM | DARWIN_EACCES)
+    {
+        return ProcessMemorySample::PermissionDenied;
+    }
+    ProcessMemorySample::Unavailable
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_libproc_errno(err: &str) -> Option<i32> {
+    let (_, rest) = err.split_once("errno = ")?;
+    let digits = rest.split(',').next()?.trim();
+    digits.parse().ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -59,6 +125,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn current_process_memory_returns_plausible_byte_count() {
         let bytes = current_process_memory_bytes()
@@ -75,9 +142,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_exited_pid_returns_none() {
+    fn invalid_or_exited_pid_returns_unavailable() {
+        assert_eq!(sample_process_memory(0), ProcessMemorySample::Unavailable);
+        assert_eq!(
+            sample_process_memory(u32::MAX),
+            ProcessMemorySample::Unavailable
+        );
         assert_eq!(process_memory_bytes(0), None);
-        assert_eq!(process_memory_bytes(u32::MAX), None);
 
         #[cfg(unix)]
         {
@@ -87,11 +158,33 @@ mod tests {
             let exited_pid = child.id();
             let _ = child.wait();
             assert_eq!(
-                process_memory_bytes(exited_pid),
-                None,
-                "reaped child pid {exited_pid} should return None"
+                sample_process_memory(exited_pid),
+                ProcessMemorySample::Unavailable,
+                "reaped child pid {exited_pid} must return Unavailable, not PermissionDenied"
             );
         }
+    }
+
+    #[test]
+    fn classifies_darwin_libproc_errno_for_permission_vs_missing_process() {
+        assert_eq!(
+            classify_libproc_error(
+                "return code = -1, errno = 1, message = 'Operation not permitted'"
+            ),
+            ProcessMemorySample::PermissionDenied
+        );
+        assert_eq!(
+            classify_libproc_error("return code = -1, errno = 13, message = 'Permission denied'"),
+            ProcessMemorySample::PermissionDenied
+        );
+        assert_eq!(
+            classify_libproc_error("return code = -1, errno = 3, message = 'No such process'"),
+            ProcessMemorySample::Unavailable
+        );
+        assert_eq!(
+            classify_libproc_error("unrecognized error"),
+            ProcessMemorySample::Unavailable
+        );
     }
 
     #[cfg(target_os = "macos")]

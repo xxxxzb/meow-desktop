@@ -90,6 +90,9 @@ jobs:
           rustup show active-toolchain
           rustc --version
           cargo --version
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=${SDKROOT}" >> "$GITHUB_ENV"
+          echo "Resolved SDKROOT=${SDKROOT}"
 
       - name: Cache Cargo artifacts
         uses: actions/cache@v6

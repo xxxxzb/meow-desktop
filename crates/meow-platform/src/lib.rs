@@ -12,7 +12,9 @@ pub use exit_ip::{ExitIpLookup, lookup_exit_ip};
 pub use finder::{open_directory, reveal_in_file_manager};
 pub use keychain::{CredentialStore, InMemoryCredentialStore, KeychainError, PlatformKeychain};
 pub use login_item::{LoginItemError, set_launch_at_login};
-pub use memory::{current_process_memory_bytes, process_memory_bytes};
+pub use memory::{
+    ProcessMemorySample, current_process_memory_bytes, process_memory_bytes, sample_process_memory,
+};
 pub use sysproxy::{
     MacSystemProxy, SystemProxyBackend, SystemProxyError, SystemProxyService, parse_scutil_proxy,
 };

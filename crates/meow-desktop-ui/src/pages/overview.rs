@@ -259,12 +259,13 @@ fn memory_stat_cell(s: &UiState, p: Palette) -> El {
 
     let val_row = row().w_full().items_end().gap(8.0).child(total_part).child(
         el().grow(1.0).min_w(0.0).child(
-            row().w_full().justify_end().child(
+            row().w_full().min_w(0.0).justify_end().child(
                 text(peak_label)
                     .key("ov-mem-peak")
                     .font(sans(11.0, 400.0))
                     .color(p.ink3)
                     .pb(2.0)
+                    .min_w(0.0)
                     .truncate(),
             ),
         ),

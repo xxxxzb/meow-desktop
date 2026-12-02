@@ -22,9 +22,9 @@ use meow_desktop_model::{
     ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
 };
 use meow_platform::{
-    CredentialStore as _, MacSystemProxy, PlatformKeychain, SystemProxyService,
-    current_process_memory_bytes, lookup_exit_ip, open_directory, process_memory_bytes,
-    reveal_in_file_manager, set_launch_at_login,
+    CredentialStore as _, MacSystemProxy, PlatformKeychain, ProcessMemorySample,
+    SystemProxyService, current_process_memory_bytes, lookup_exit_ip, open_directory,
+    reveal_in_file_manager, sample_process_memory as sample_os_process_memory, set_launch_at_login,
 };
 use tokio::sync::mpsc as async_mpsc;
 use tokio_util::sync::CancellationToken;
@@ -44,12 +44,18 @@ struct Emitter {
 
 impl Emitter {
     fn send(&self, ev: BackendEvent) {
-        let _ = self.tx.try_send(ev);
-        if let Ok(guard) = self.waker.lock()
+        let _ = self.try_send(ev);
+    }
+
+    fn try_send(&self, ev: BackendEvent) -> bool {
+        let sent = self.tx.try_send(ev).is_ok();
+        if sent
+            && let Ok(guard) = self.waker.lock()
             && let Some(wake) = guard.as_ref()
         {
             wake();
         }
+        sent
     }
 
     fn toast(&self, level: ToastLevel, title: impl Into<String>, detail: Option<String>) {
@@ -155,13 +161,13 @@ pub async fn run_backend(
             _ = ticker.tick() => {
                 // Drain UI commands
                 let mut should_quit = false;
-                let mut handled_any_cmd = false;
+                let mut should_sample_memory = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if matches!(cmd, UiCommand::Quit) {
                         should_quit = true;
                         break;
                     }
-                    handled_any_cmd = true;
+                    should_sample_memory = true;
                     handle_command(
                         cmd,
                         &dirs,
@@ -184,17 +190,9 @@ pub async fn run_backend(
                 if should_quit {
                     break;
                 }
-                if handled_any_cmd {
-                    sample_and_emit_memory(
-                        machine.status.is_running(),
-                        managed_core.as_ref(),
-                        streams.as_ref(),
-                        &mut last_emitted_memory,
-                        &emit,
-                    );
-                }
 
-                // Supervise running core child process
+                // Supervise running core child process BEFORE sampling memory so exited children
+                // are reaped and never fall back to stale memory readings.
                 if let Some(core) = managed_core.as_mut()
                     && let Ok(Some(exit)) = core.try_wait()
                 {
@@ -218,13 +216,7 @@ pub async fn run_backend(
                         &mut backoff_deadline,
                         &internal_tx,
                     ).await;
-                    sample_and_emit_memory(
-                        machine.status.is_running(),
-                        managed_core.as_ref(),
-                        streams.as_ref(),
-                        &mut last_emitted_memory,
-                        &emit,
-                    );
+                    should_sample_memory = true;
                 }
 
                 // Fire backoff timer if due
@@ -248,18 +240,16 @@ pub async fn run_backend(
                         &mut backoff_deadline,
                         &internal_tx,
                     ).await;
-                    sample_and_emit_memory(
-                        machine.status.is_running(),
-                        managed_core.as_ref(),
-                        streams.as_ref(),
-                        &mut last_emitted_memory,
-                        &emit,
-                    );
+                    should_sample_memory = true;
                 }
 
                 // Low-frequency OS memory sampling (every 2.5s regardless of core status so client memory stays live)
                 slow_poll_ticks = slow_poll_ticks.wrapping_add(1);
                 if slow_poll_ticks.is_multiple_of(MEMORY_POLL_TICKS) {
+                    should_sample_memory = true;
+                }
+
+                if should_sample_memory {
                     sample_and_emit_memory(
                         machine.status.is_running(),
                         managed_core.as_ref(),
@@ -1742,9 +1732,16 @@ fn sample_process_memory(
 ) -> ProcessMemorySnapshot {
     let client_bytes = current_process_memory_bytes();
     let core_bytes = if core_running {
-        core_pid
-            .and_then(process_memory_bytes)
-            .or_else(|| ws_fallback_bytes.filter(|&b| b > 0))
+        match core_pid {
+            Some(pid) => match sample_os_process_memory(pid) {
+                ProcessMemorySample::Bytes(bytes) => Some(bytes),
+                // Only fall back to `/memory` WS when OS denied inspection (e.g. privileged helper);
+                // never fall back to stale RSS when the managed core PID has already exited.
+                ProcessMemorySample::PermissionDenied => ws_fallback_bytes.filter(|&b| b > 0),
+                ProcessMemorySample::Unavailable => None,
+            },
+            None => ws_fallback_bytes.filter(|&b| b > 0),
+        }
     } else {
         None
     };
@@ -1754,15 +1751,20 @@ fn sample_process_memory(
     }
 }
 
-fn should_emit_memory(
+fn emit_memory_if_changed(
     last_emitted: &mut Option<ProcessMemorySnapshot>,
     next: ProcessMemorySnapshot,
+    emit: &Emitter,
 ) -> bool {
     if *last_emitted == Some(next) {
         return false;
     }
-    *last_emitted = Some(next);
-    true
+    if emit.try_send(BackendEvent::ProcessMemory(next)) {
+        *last_emitted = Some(next);
+        true
+    } else {
+        false
+    }
 }
 
 fn sample_and_emit_memory(
@@ -1777,9 +1779,7 @@ fn sample_and_emit_memory(
         managed_core.and_then(ManagedCore::pid),
         streams.and_then(ActiveStreams::last_ws_memory_bytes),
     );
-    if should_emit_memory(last_emitted, snapshot) {
-        emit.send(BackendEvent::ProcessMemory(snapshot));
-    }
+    emit_memory_if_changed(last_emitted, snapshot, emit);
 }
 
 fn connect_streams(
@@ -1933,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn process_memory_sampler_handles_stopped_fallback_and_change_dedup() {
+    fn process_memory_sampler_handles_stopped_dead_pid_os_priority_and_channel_dedup() {
         let stopped = sample_process_memory(false, Some(std::process::id()), Some(12_345_678));
         assert!(
             stopped.client_bytes.is_some_and(|b| b >= 256 * 1024),
@@ -1944,19 +1944,61 @@ mod tests {
             "core memory must be None when core is not running"
         );
 
+        // Live owned PID must prefer OS `phys_footprint` over `/memory` WS fallback.
+        let huge_fake_ws_rss = 999_999_999u64;
+        let os_priority =
+            sample_process_memory(true, Some(std::process::id()), Some(huge_fake_ws_rss));
+        assert!(
+            os_priority
+                .core_bytes
+                .is_some_and(|b| b != huge_fake_ws_rss && b >= 256 * 1024),
+            "live PID must prefer OS phys_footprint over WS RSS fallback: {os_priority:?}"
+        );
+
+        // Exited/dead managed PID must NEVER fall back to stale WS RSS and poison peak memory.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("/usr/bin/true")
+                .spawn()
+                .expect("spawn /usr/bin/true");
+            let dead_pid = child.id();
+            let _ = child.wait();
+            let dead = sample_process_memory(true, Some(dead_pid), Some(huge_fake_ws_rss));
+            assert_eq!(
+                dead.core_bytes, None,
+                "exited child pid {dead_pid} must return None instead of falling back to stale WS RSS"
+            );
+        }
+
+        // Only when no local PID is known (e.g. privileged helper) or permission denied does WS fallback apply.
         let fallback = sample_process_memory(true, None, Some(12_345_678));
         assert_eq!(fallback.core_bytes, Some(12_345_678));
 
         let no_fallback = sample_process_memory(true, None, Some(0));
         assert_eq!(no_fallback.core_bytes, None);
 
+        // Deduplication suppresses identical frames and does NOT advance `last_emitted` on channel drop.
+        let (tx, rx) = mpsc::sync_channel::<BackendEvent>(1);
+        let emit = Emitter {
+            tx,
+            waker: Arc::new(Mutex::new(None)),
+        };
         let mut last = None;
-        assert!(should_emit_memory(&mut last, stopped));
+        assert!(emit_memory_if_changed(&mut last, stopped, &emit));
         assert!(
-            !should_emit_memory(&mut last, stopped),
+            !emit_memory_if_changed(&mut last, stopped, &emit),
             "identical memory snapshot must not trigger redundant UI redraws"
         );
-        assert!(should_emit_memory(&mut last, fallback));
+        // Channel is now full (cap = 1); a changed snapshot must fail send WITHOUT caching `last`.
+        assert!(
+            !emit_memory_if_changed(&mut last, fallback, &emit),
+            "full channel must not mark unsent snapshot as emitted"
+        );
+        assert_eq!(last, Some(stopped));
+        let _ = rx.try_recv();
+        // Once space opens up, the exact same snapshot retries and succeeds.
+        assert!(emit_memory_if_changed(&mut last, fallback, &emit));
+        assert_eq!(last, Some(fallback));
     }
 
     #[tokio::test]
@@ -2123,26 +2165,39 @@ mod tests {
         }
         assert!(running, "core did not start");
 
-        // 1. Test real mixed-port rebinding via restart + dial check
+        // 1. Test real mixed-port rebinding via restart + dial check + refreshed new-PID dual memory
         cmd_tx
             .send(UiCommand::SetMixedPort(port_b))
             .expect("send port");
         let port_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let mut port_synced = false;
+        let mut saw_post_rebind_memory = false;
         while tokio::time::Instant::now() < port_deadline {
             while let Ok(ev) = ev_rx.try_recv() {
-                if let BackendEvent::Config(cfg) = ev
-                    && cfg.mixed_port == port_b.get()
-                {
-                    port_synced = true;
+                match ev {
+                    BackendEvent::Config(cfg) if cfg.mixed_port == port_b.get() => {
+                        port_synced = true;
+                    }
+                    BackendEvent::ProcessMemory(mem)
+                        if port_synced
+                            && mem.client_bytes.is_some_and(|b| b >= 256 * 1024)
+                            && mem.core_bytes.is_some_and(|b| b >= 256 * 1024) =>
+                    {
+                        saw_post_rebind_memory = true;
+                    }
+                    _ => {}
                 }
             }
-            if port_synced {
+            if port_synced && saw_post_rebind_memory {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(port_synced, "SetMixedPort did not emit synced Config");
+        assert!(
+            saw_post_rebind_memory,
+            "SetMixedPort restart did not sample dual memory for the newly spawned core PID"
+        );
         assert!(
             tokio::net::TcpStream::connect(("127.0.0.1", port_b.get()))
                 .await

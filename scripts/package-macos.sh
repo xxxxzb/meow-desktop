@@ -114,6 +114,10 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+if [[ -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+  export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+fi
+
 # Read workspace version from Cargo.toml unless overridden via --version.
 if [[ -n "$VERSION_OVERRIDE" ]]; then
   APP_VERSION="${VERSION_OVERRIDE#v}"

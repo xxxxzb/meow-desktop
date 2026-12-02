@@ -435,6 +435,16 @@ fn assert_dual_memory_geometry(rt: &Runtime<UiState>, label: &str) {
     );
 }
 
+fn texts_under_key(rt: &Runtime<UiState>, key: &str) -> Vec<String> {
+    let exact_suffix = format!("/{key}");
+    let nested_segment = format!("/{key}/");
+    rt.elements()
+        .into_iter()
+        .filter(|el| el.path.ends_with(&exact_suffix) || el.path.contains(&nested_segment))
+        .filter_map(|el| el.text)
+        .collect()
+}
+
 #[test]
 fn overview_dual_memory_fits_292pt_column_across_sizes_themes_and_large_values() {
     let cases = [
@@ -458,6 +468,12 @@ fn overview_dual_memory_fits_292pt_column_across_sizes_themes_and_large_values()
             None,
         ),
         (
+            "tiny-bytes-kb-960",
+            ThemePreference::Dark,
+            (960.0, 640.0),
+            Some((512u64, 983_040u64, 983_552u64)),
+        ),
+        (
             "hundreds-mb-960",
             ThemePreference::Dark,
             (960.0, 640.0),
@@ -468,6 +484,12 @@ fn overview_dual_memory_fits_292pt_column_across_sizes_themes_and_large_values()
             ThemePreference::Light,
             (960.0, 640.0),
             Some((1_331_439_861u64, 1_127_428_915u64, 2_684_354_560u64)),
+        ),
+        (
+            "over-10gb-960",
+            ThemePreference::Dark,
+            (960.0, 640.0),
+            Some((13_250_000_000u64, 11_005_853_696u64, 25_000_000_000u64)),
         ),
     ];
 
@@ -510,6 +532,10 @@ fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
     );
     rt.frame(0.0);
     assert_dual_memory_geometry(&rt, "initial-placeholder");
+    assert_eq!(texts_under_key(&rt, "ov-mem-total"), vec!["—"]);
+    assert_eq!(texts_under_key(&rt, "ov-mem-peak"), vec!["峰值 —"]);
+    assert_eq!(texts_under_key(&rt, "ov-mem-client"), vec!["界面", "—"]);
+    assert_eq!(texts_under_key(&rt, "ov-mem-core"), vec!["内核", "—"]);
 
     ev_tx
         .send(BackendEvent::CoreStatus(CoreStatus::Running {
@@ -533,6 +559,13 @@ fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
     assert_eq!(rt.state.app.core_memory_bytes, Some(9_227_469));
     assert_eq!(rt.state.app.memory_peak_bytes, 94_162_125 + 9_227_469);
     assert_dual_memory_geometry(&rt, "live-running");
+    assert_eq!(texts_under_key(&rt, "ov-mem-total"), vec!["98.6", "MB"]);
+    assert_eq!(texts_under_key(&rt, "ov-mem-peak"), vec!["峰值 98.6 MB"]);
+    assert_eq!(
+        texts_under_key(&rt, "ov-mem-client"),
+        vec!["界面", "89.8 MB"]
+    );
+    assert_eq!(texts_under_key(&rt, "ov-mem-core"), vec!["内核", "8.8 MB"]);
 
     ev_tx
         .send(BackendEvent::CoreStatus(CoreStatus::Stopped))
@@ -545,4 +578,11 @@ fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
     assert_eq!(rt.state.app.core_memory_bytes, None);
     assert!(rt.state.app.memory_peak_bytes >= rt.state.app.total_memory_bytes());
     assert_dual_memory_geometry(&rt, "core-stopped");
+    assert_eq!(texts_under_key(&rt, "ov-mem-total"), vec!["89.8", "MB"]);
+    assert_eq!(texts_under_key(&rt, "ov-mem-peak"), vec!["峰值 98.6 MB"]);
+    assert_eq!(
+        texts_under_key(&rt, "ov-mem-client"),
+        vec!["界面", "89.8 MB"]
+    );
+    assert_eq!(texts_under_key(&rt, "ov-mem-core"), vec!["内核", "—"]);
 }

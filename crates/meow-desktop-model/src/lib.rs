@@ -1,0 +1,27 @@
+//! Pure domain types, state machines, lenient API schemas, and formatters for Meow desktop.
+//!
+//! This crate has zero network, filesystem, async runtime, or UI dependencies.
+
+pub mod api;
+pub mod app_state;
+pub mod core_machine;
+pub mod format;
+pub mod settings;
+pub mod types;
+
+pub use api::{
+    ConnectionEntry, ConnectionMetadata, ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot,
+    DelayHistoryEntry, DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry, MemorySample,
+    ProxiesSnapshot, ProxyNode, ProxyTrafficTotals, RuleEntry, RuleExtra, RuleProviderEntry,
+    RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample, VersionInfo,
+};
+pub use app_state::{
+    AppState, BackendEvent, CoreUpdateInfo, ExitInfo, HostTrafficSummary, QuickSwitchNode,
+    RuleHitSummary, ToastLevel, ToastNotice, UiCommand,
+};
+pub use core_machine::{CoreEffect, CoreEvent, CoreMachine, CoreStatus, UpgradeStage};
+pub use settings::{AppSettings, SubscriptionKind, SubscriptionMeta, SystemProxyState, TunStatus};
+pub use types::{
+    CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
+    Port, ProxySort, RegionCode, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,
+};

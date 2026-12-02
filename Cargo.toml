@@ -1,0 +1,79 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/meow-desktop-model",
+    "crates/meow-helper-proto",
+    "crates/meow-core-client",
+    "crates/meow-core-manager",
+    "crates/meow-platform",
+    "crates/meow-helper",
+    "crates/meow-desktop-ui",
+    "crates/meow-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+redundant_clone = "warn"
+manual_let_else = "warn"
+uninlined_format_args = "warn"
+
+[workspace.dependencies]
+# Workspace crates
+meow-desktop-model = { path = "crates/meow-desktop-model" }
+meow-helper-proto = { path = "crates/meow-helper-proto" }
+meow-core-client = { path = "crates/meow-core-client" }
+meow-core-manager = { path = "crates/meow-core-manager" }
+meow-platform = { path = "crates/meow-platform" }
+meow-desktop-ui = { path = "crates/meow-desktop-ui" }
+
+# Rune UI (ONLY meow-desktop-ui may depend on this; pinned locally to anomalyco/rune dev@3993b5c)
+rune = { path = "../../grok-desktop-rune/rune/crates/rune", features = ["native-file-dialog"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+
+# Async & networking
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "process", "fs", "macros", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+http = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+url = "2"
+
+# Archive & hashing
+sha2 = "0.10"
+hex = "0.4"
+flate2 = "1"
+tar = "0.4"
+base64 = "0.22"
+
+# Errors & logging
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+tempfile = "3"

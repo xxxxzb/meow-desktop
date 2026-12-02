@@ -1,0 +1,748 @@
+//! Settings page: Appearance thumbnails, Subscriptions, Network, DNS, Core updates, and General.
+
+use meow_desktop_model::format::format_bytes;
+use meow_desktop_model::{
+    CompatibilityStatus, DnsMode, LogLevel, Port, SubscriptionKind, ThemePreference, ToastLevel,
+    UiCommand, UpdateChannel,
+};
+use rune::{Cursor, El, col, el, icon, row, text, text_input};
+
+use crate::icons;
+use crate::state::UiState;
+use crate::theme::{Palette, mono, sans};
+use crate::widgets::{
+    button_ghost, button_primary, button_tonal, card, pill, progress_bar, seg_container, seg_item,
+    switch_control, tag,
+};
+
+const UPSTREAM_PRESETS: &[&str] = &[
+    "https://1.1.1.1/dns-query",
+    "https://dns.google/dns-query",
+    "https://223.5.5.5/dns-query",
+];
+
+pub fn view(s: &UiState, p: Palette) -> El {
+    let mut inner = col()
+        .w_full()
+        .max_w(760.0)
+        .min_w(0.0)
+        .gap(26.0)
+        .pb(28.0)
+        .child(appearance_section(s, p))
+        .child(subscriptions_section(s, p))
+        .child(network_section(s, p))
+        .child(dns_section(s, p))
+        .child(core_section(s, p))
+        .child(general_section(s, p));
+
+    if let Some(reason) = match &s.app.core_status {
+        meow_desktop_model::CoreStatus::GaveUp { reason } => Some(reason.as_str()),
+        _ => None,
+    } {
+        inner = inner.child(
+            card(p).w_full().padding(16.0).child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(4.0)
+                            .child(text("内核已停止重试").font(sans(13.0, 500.0)).color(p.bad))
+                            .child(text(reason).font(mono(11.0, 400.0)).color(p.ink3)),
+                    )
+                    .child(button_primary("core-retry", None, "重试启动", p, |st| {
+                        st.dispatch(UiCommand::RetryCore);
+                    })),
+            ),
+        );
+    }
+
+    row().w_full().justify_center().child(inner)
+}
+
+fn section(title: &str, trailing: Option<El>, body: El, p: Palette) -> El {
+    let mut head = row()
+        .w_full()
+        .px(4.0)
+        .items_center()
+        .justify_between()
+        .child(text(title).font(sans(12.0, 500.0)).color(p.ink2));
+    if let Some(tr) = trailing {
+        head = head.child(tr);
+    }
+    col().w_full().gap(10.0).child(head).child(body)
+}
+
+fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: Palette) -> El {
+    let mut r = row()
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(title).font(sans(13.0, 500.0)).color(p.ink))
+                .child(text(subtitle).font(sans(12.0, 400.0)).color(p.ink3)),
+        )
+        .child(control);
+    if !last {
+        r = r.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+    }
+    r
+}
+
+fn appearance_section(s: &UiState, p: Palette) -> El {
+    let dark_p = Palette::dark();
+    let light_p = Palette::light();
+    let swatch = |pref: ThemePreference, label: &str| {
+        let active = s.app.settings.theme == pref;
+        let (bg, side_bg, accent_bar, bar_bg) = match pref {
+            ThemePreference::Dark => (
+                dark_p.win,
+                dark_p.side_top,
+                dark_p.accent_fill,
+                dark_p.seg_on,
+            ),
+            ThemePreference::Light => (
+                light_p.win,
+                light_p.side_top,
+                light_p.accent_fill,
+                light_p.line2,
+            ),
+            ThemePreference::System => (dark_p.win, light_p.win, dark_p.accent_fill, dark_p.seg_on),
+        };
+
+        let preview = el()
+            .size(84.0, 56.0)
+            .radius(8.0)
+            .padding(2.0)
+            .border(
+                if active { 2.0 } else { 1.0 },
+                if active { p.accent_fill } else { p.line2 },
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .radius(6.0)
+                    .fill(bg)
+                    .child(
+                        el().w(24.0)
+                            .h_full()
+                            .corners([6.0, 0.0, 0.0, 6.0])
+                            .fill(side_bg)
+                            .border_sides([0.0, 1.0, 0.0, 0.0], p.line),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .px(6.0)
+                            .py(7.0)
+                            .gap(4.0)
+                            .child(el().size(28.0, 5.0).radius(2.0).fill(accent_bar))
+                            .child(el().w_full().h(5.0).radius(2.0).fill(bar_bg))
+                            .child(el().w_full().h(5.0).radius(2.0).fill(bar_bg)),
+                    ),
+            );
+
+        col()
+            .key(format!("theme-{label}"))
+            .items_center()
+            .gap(8.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |st: &mut UiState| {
+                st.app.settings.theme = pref;
+                let cfg = st.app.settings.clone();
+                st.dispatch(UiCommand::SaveSettings(cfg));
+            })
+            .child(preview)
+            .child(
+                text(label)
+                    .font(sans(12.0, if active { 500.0 } else { 400.0 }))
+                    .color(if active { p.ink } else { p.ink2 }),
+            )
+    };
+
+    let picker = row()
+        .gap(12.0)
+        .child(swatch(ThemePreference::System, "跟随系统"))
+        .child(swatch(ThemePreference::Dark, "深色"))
+        .child(swatch(ThemePreference::Light, "浅色"));
+
+    section(
+        "外观",
+        None,
+        card(p).w_full().child(setting_row(
+            "主题",
+            "深色适合长时间盯着流量，浅色在白天更清爽",
+            picker,
+            true,
+            p,
+        )),
+        p,
+    )
+}
+
+fn subscriptions_section(s: &UiState, p: Palette) -> El {
+    let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
+        st.app.add_sub_open = !st.app.add_sub_open;
+    });
+
+    let mut cards_col = card(p).w_full();
+    if s.app.add_sub_open {
+        cards_col = cards_col.child(
+            col()
+                .key("sub-add-form")
+                .w_full()
+                .px(18.0)
+                .py(14.0)
+                .gap(10.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(10.0)
+                        .child(
+                            el().w(160.0)
+                                .h(32.0)
+                                .px(10.0)
+                                .radius(7.0)
+                                .clip_rounded(7.0)
+                                .fill(p.field_bg)
+                                .border(1.0, p.line2)
+                                .items_center()
+                                .child(
+                                    text_input(&s.sub_name_edit, sans(12.0, 400.0))
+                                        .key("sub-name-in")
+                                        .single_line()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .color(p.ink)
+                                        .placeholder("订阅名称", p.ink3)
+                                        .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
+                                        .on_submit(|st: &mut UiState, _| submit_subscription(st)),
+                                ),
+                        )
+                        .child(
+                            el().grow(1.0)
+                                .shrink()
+                                .h(32.0)
+                                .px(10.0)
+                                .radius(7.0)
+                                .clip_rounded(7.0)
+                                .fill(p.field_bg)
+                                .border(1.0, p.line2)
+                                .items_center()
+                                .child(
+                                    text_input(&s.sub_source_edit, mono(12.0, 400.0))
+                                        .key("sub-url-in")
+                                        .single_line()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .color(p.ink)
+                                        .placeholder(
+                                            "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
+                                            p.ink3,
+                                        )
+                                        .on_edit(|st: &mut UiState| &mut st.sub_source_edit)
+                                        .on_submit(|st: &mut UiState, _| submit_subscription(st)),
+                                ),
+                        )
+                        .child(button_primary("sub-save", None, "保存", p, submit_subscription))
+                        .child(button_tonal("sub-cancel", None, "取消", p, |st| {
+                            st.app.add_sub_open = false;
+                        })),
+                ),
+        );
+    }
+
+    if s.app.settings.subscriptions.is_empty() {
+        cards_col = cards_col.child(
+            el().key("sub-empty").w_full().px(18.0).py(20.0).child(
+                text("尚未添加订阅。当前使用内置默认配置运行，点击右上角「添加订阅」导入链接或本地 YAML。")
+                    .font(sans(12.0, 400.0))
+                    .color(p.ink3),
+            ),
+        );
+    } else {
+        let len = s.app.settings.subscriptions.len();
+        for (i, sub) in s.app.settings.subscriptions.iter().enumerate() {
+            let active = s.app.settings.active_subscription_id.as_deref() == Some(sub.id.as_str());
+            let sub_id = sub.id.clone();
+            let sub_ic = match sub.kind {
+                SubscriptionKind::Remote => &icons::REFRESH,
+                SubscriptionKind::LocalFile => &icons::FILE,
+            };
+            let mut l1 = row()
+                .items_center()
+                .gap(8.0)
+                .child(text(&sub.name).font(sans(13.0, 500.0)).color(p.ink));
+            if active {
+                l1 = l1.child(pill("使用中", p.good, p.good_soft, false));
+            } else if sub.kind == SubscriptionKind::LocalFile {
+                l1 = l1.child(tag("本地文件", p));
+            }
+
+            let mut l2 = row().items_center().gap(10.0);
+            if let (Some(used), Some(total)) = (sub.used_bytes, sub.total_bytes) {
+                let ratio = if total > 0 {
+                    used as f32 / total as f32
+                } else {
+                    0.0
+                };
+                l2 = l2.child(progress_bar(ratio, 160.0, !active, p)).child(
+                    text(format!("{} / {}", format_bytes(used), format_bytes(total)))
+                        .font(mono(11.0, 400.0))
+                        .color(p.ink3),
+                );
+            } else {
+                l2 = l2.child(
+                    text(format!("{} 个节点", sub.node_count))
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3),
+                );
+            }
+            if let Some(exp) = &sub.expire_date {
+                l2 = l2
+                    .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
+                    .child(
+                        text(format!("{exp} 到期"))
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3),
+                    );
+            }
+            if let Some(upd) = &sub.updated_label {
+                l2 = l2
+                    .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
+                    .child(text(upd).font(sans(11.0, 400.0)).color(p.ink3));
+            }
+
+            let del_id = sub.id.clone();
+            let action_btn = if active && sub.kind == SubscriptionKind::Remote {
+                button_ghost(
+                    format!("sub-ref-{}", sub.id),
+                    None,
+                    "更新",
+                    false,
+                    false,
+                    p,
+                    move |st| st.dispatch(UiCommand::RefreshSubscription(sub_id.clone())),
+                )
+            } else if !active {
+                button_ghost(
+                    format!("sub-use-{}", sub.id),
+                    None,
+                    "使用",
+                    false,
+                    false,
+                    p,
+                    move |st| st.dispatch(UiCommand::SwitchSubscription(sub_id.clone())),
+                )
+            } else {
+                el()
+            };
+            let delete_btn = button_ghost(
+                format!("sub-del-{}", sub.id),
+                None,
+                "删除",
+                false,
+                true,
+                p,
+                move |st| st.dispatch(UiCommand::DeleteSubscription(del_id.clone())),
+            );
+
+            let mut row_el = row()
+                .key(format!("sub-row-{}", sub.id))
+                .w_full()
+                .px(18.0)
+                .py(15.0)
+                .gap(14.0)
+                .items_center()
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(9.0)
+                        .fill(if active { p.accent_soft } else { p.tag_bg })
+                        .border(1.0, if active { p.accent_line } else { p.line })
+                        .center()
+                        .child(icon(sub_ic, 16.0).color(if active { p.accent } else { p.ink2 })),
+                )
+                .child(col().grow(1.0).min_w(0.0).gap(7.0).child(l1).child(l2))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(4.0)
+                        .child(action_btn)
+                        .child(delete_btn),
+                );
+            if i + 1 < len {
+                row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+            }
+            cards_col = cards_col.child(row_el);
+        }
+    }
+
+    section("订阅", Some(add_btn), cards_col, p)
+}
+
+fn submit_subscription(st: &mut UiState) {
+    let name = st.sub_name_edit.text.trim().to_string();
+    let src = st.sub_source_edit.text.trim().to_string();
+    if src.is_empty() {
+        st.show_toast(
+            ToastLevel::Info,
+            "请输入订阅链接、节点链接或本地 YAML 路径",
+            None,
+        );
+        return;
+    }
+    let label = if name.is_empty() {
+        "自定义订阅".into()
+    } else {
+        name
+    };
+    let lower = src.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        st.dispatch(UiCommand::AddRemoteSubscription {
+            name: label,
+            url: src,
+        });
+    } else if [
+        "ss://",
+        "trojan://",
+        "vless://",
+        "vmess://",
+        "hysteria2://",
+        "hy2://",
+        "anytls://",
+    ]
+    .iter()
+    .any(|scheme| lower.starts_with(scheme))
+    {
+        st.dispatch(UiCommand::AddProxyLinks {
+            name: label,
+            content: src,
+        });
+    } else {
+        st.dispatch(UiCommand::AddLocalProfile {
+            name: label,
+            path: src,
+        });
+    }
+    st.sub_name_edit.text.clear();
+    st.sub_source_edit.text.clear();
+    st.app.add_sub_open = false;
+}
+
+fn network_section(s: &UiState, p: Palette) -> El {
+    let sys_on = s.app.system_proxy.is_ours();
+    let tun_on = s.app.tun_status.is_active();
+    let lan_on = s.app.settings.allow_lan;
+
+    let port_field = row().items_center().gap(8.0).child(
+        el().w(96.0)
+            .h(28.0)
+            .px(10.0)
+            .radius(7.0)
+            .clip_rounded(7.0)
+            .fill(p.field_bg)
+            .border(1.0, p.line2)
+            .items_center()
+            .child(
+                text_input(&s.port_edit, mono(12.0, 400.0))
+                    .key("set-port-in")
+                    .single_line()
+                    .w_full()
+                    .min_w(0.0)
+                    .color(p.ink)
+                    .on_edit(|st: &mut UiState| &mut st.port_edit)
+                    .on_submit(|st: &mut UiState, _| apply_port(st)),
+            ),
+    );
+
+    let body = card(p)
+        .w_full()
+        .child(setting_row(
+            "系统代理",
+            "让浏览器和大多数应用经 Meow 上网",
+            switch_control("set-sysproxy", sys_on, false, p, |st| {
+                st.dispatch(UiCommand::ToggleSystemProxy);
+            }),
+            false,
+            p,
+        ))
+        .child(setting_row(
+            "TUN 模式",
+            "接管所有应用的流量，包括不认系统代理的命令行工具",
+            switch_control("set-tun", tun_on, false, p, |st| {
+                st.dispatch(UiCommand::ToggleTun);
+            }),
+            false,
+            p,
+        ))
+        .child(setting_row(
+            "代理端口",
+            "HTTP 与 SOCKS5 共用（回车应用）",
+            port_field,
+            false,
+            p,
+        ))
+        .child(setting_row(
+            "允许局域网连接",
+            "同一网络内的手机、电视可以把这台电脑当代理（仅限内网段）",
+            switch_control("set-lan", lan_on, false, p, move |st| {
+                st.dispatch(UiCommand::SetAllowLan(!lan_on));
+            }),
+            true,
+            p,
+        ));
+
+    section("网络", None, body, p)
+}
+
+fn apply_port(st: &mut UiState) {
+    match st.port_edit.text.trim().parse::<u16>() {
+        Ok(raw) => match Port::try_new(raw) {
+            Ok(port) => st.dispatch(UiCommand::SetMixedPort(port)),
+            Err(_) => {
+                st.port_edit.text = st.app.settings.mixed_port.to_string();
+                st.show_toast(
+                    ToastLevel::Error,
+                    "端口号无效",
+                    Some("请输入 1024 到 65535 之间的非特权端口。".into()),
+                );
+            }
+        },
+        Err(_) => {
+            st.port_edit.text = st.app.settings.mixed_port.to_string();
+            st.show_toast(
+                ToastLevel::Error,
+                "端口号格式不正确",
+                Some("请输入纯数字端口（1024–65535）。".into()),
+            );
+        }
+    }
+}
+
+fn dns_section(s: &UiState, p: Palette) -> El {
+    let mode_seg = seg_container(
+        p,
+        vec![
+            seg_item(
+                "dns-mode-fakeip",
+                "Fake-IP",
+                s.app.settings.dns_mode == DnsMode::FakeIp,
+                p,
+                |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::FakeIp)),
+            ),
+            seg_item(
+                "dns-mode-redir",
+                "Redir-Host",
+                s.app.settings.dns_mode == DnsMode::RedirHost,
+                p,
+                |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::RedirHost)),
+            ),
+        ],
+    );
+
+    let current_up = s.app.settings.dns_upstream.clone();
+    let upstream_btn = el()
+        .key("set-dns-upstream")
+        .h(28.0)
+        .px(10.0)
+        .radius(7.0)
+        .fill(p.field_bg)
+        .border(1.0, p.line2)
+        .hover(p.nav_hover)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(move |st: &mut UiState| {
+            let idx = UPSTREAM_PRESETS
+                .iter()
+                .position(|&u| u == st.app.settings.dns_upstream)
+                .unwrap_or(0);
+            let next = UPSTREAM_PRESETS[(idx + 1) % UPSTREAM_PRESETS.len()];
+            st.dispatch(UiCommand::SetDnsUpstream(next.into()));
+        })
+        .child(text(current_up).font(mono(12.0, 400.0)).color(p.ink));
+
+    let body = card(p)
+        .w_full()
+        .child(setting_row(
+            "解析方式",
+            "Fake-IP 更快；Redir-Host 兼容性更好",
+            mode_seg,
+            false,
+            p,
+        ))
+        .child(setting_row(
+            "上游服务器",
+            "加密 DNS，点击切换预设",
+            upstream_btn,
+            true,
+            p,
+        ));
+
+    section("DNS", None, body, p)
+}
+
+fn core_section(s: &UiState, p: Palette) -> El {
+    let ver = s.app.core_version_display();
+    let compat_tag = match s.app.core_compatibility {
+        CompatibilityStatus::Supported => "",
+        CompatibilityStatus::UnverifiedHigher => " · 未验证版本",
+        CompatibilityStatus::BelowMinimum => " · 低于最低支持版本",
+    };
+    let ver_sub = match &s.app.core_update {
+        Some(info) if info.is_newer => {
+            format!("{ver}{compat_tag} · 发现新版本 {}", info.latest_version)
+        }
+        Some(_) => format!("{ver}{compat_tag} · 已是最新版本"),
+        None => format!("{ver}{compat_tag} · 独立版本化内核"),
+    };
+
+    let mut core_actions = row().items_center().gap(8.0).child(seg_container(
+        p,
+        vec![
+            seg_item(
+                "ch-stable",
+                "稳定版",
+                s.app.settings.update_channel == UpdateChannel::Stable,
+                p,
+                |st| st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Stable)),
+            ),
+            seg_item(
+                "ch-alpha",
+                "Alpha",
+                s.app.settings.update_channel == UpdateChannel::Alpha,
+                p,
+                |st| st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Alpha)),
+            ),
+        ],
+    ));
+
+    if let Some(info) = &s.app.core_update
+        && info.is_newer
+    {
+        let target = info.latest_version.clone();
+        let ch = info.channel;
+        core_actions = core_actions.child(button_primary(
+            "core-upgrade",
+            None,
+            "升级内核",
+            p,
+            move |st| {
+                st.dispatch(UiCommand::StartCoreUpgrade {
+                    version: target.clone(),
+                    channel: ch,
+                });
+            },
+        ));
+    } else {
+        core_actions = core_actions.child(button_ghost(
+            "core-check-update",
+            None,
+            "检查更新",
+            false,
+            false,
+            p,
+            |st| st.dispatch(UiCommand::CheckCoreUpdate),
+        ));
+    }
+
+    let lv_seg = seg_container(
+        p,
+        vec![
+            seg_item(
+                "set-lv-dbg",
+                "调试",
+                s.app.settings.log_level == LogLevel::Debug,
+                p,
+                |st| {
+                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Debug));
+                },
+            ),
+            seg_item(
+                "set-lv-inf",
+                "信息",
+                s.app.settings.log_level == LogLevel::Info,
+                p,
+                |st| {
+                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Info));
+                },
+            ),
+            seg_item(
+                "set-lv-wrn",
+                "警告",
+                s.app.settings.log_level == LogLevel::Warning,
+                p,
+                |st| {
+                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Warning));
+                },
+            ),
+            seg_item(
+                "set-lv-err",
+                "错误",
+                s.app.settings.log_level == LogLevel::Error,
+                p,
+                |st| {
+                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Error));
+                },
+            ),
+        ],
+    );
+
+    let body = card(p)
+        .w_full()
+        .child(setting_row("meow-rs", &ver_sub, core_actions, false, p))
+        .child(setting_row(
+            "配置文件",
+            &s.app.config_path_display,
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(button_ghost(
+                    "set-reveal-cfg",
+                    None,
+                    "在访达中显示",
+                    false,
+                    false,
+                    p,
+                    |st| st.dispatch(UiCommand::RevealConfigFile),
+                ))
+                .child(button_tonal(
+                    "set-reload-cfg",
+                    None,
+                    "重新载入",
+                    p,
+                    |st| {
+                        st.dispatch(UiCommand::ReloadConfig);
+                    },
+                )),
+            false,
+            p,
+        ))
+        .child(setting_row("日志级别", "排查问题时再调高", lv_seg, true, p));
+
+    section("内核", None, body, p)
+}
+
+fn general_section(s: &UiState, p: Palette) -> El {
+    let login = s.app.settings.launch_at_login;
+    let body = card(p).w_full().child(setting_row(
+        "登录时打开",
+        "开机后在菜单栏静默运行",
+        switch_control("set-login-item", login, false, p, move |st| {
+            st.dispatch(UiCommand::SetLaunchAtLogin(!login));
+        }),
+        true,
+        p,
+    ));
+    section("通用", None, body, p)
+}

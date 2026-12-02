@@ -1,0 +1,514 @@
+//! Rune desktop UI for Meow.
+//!
+//! This is the ONLY crate in the workspace allowed to depend on `rune`.
+
+mod chart;
+mod icons;
+mod menubar;
+mod pages;
+mod shell;
+pub mod state;
+mod theme;
+mod widgets;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use meow_desktop_model::{
+    AppState, Page, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyState,
+    ThemePreference, UiCommand,
+};
+use rune::{App, AppSpec, Chrome, Key, KeyEvent, Tx, Waker};
+
+pub use state::{UiBridge, UiState};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+type SceneSpec = (&'static str, fn(&mut UiState));
+
+static SCENES: &[SceneSpec] = &[
+    ("overview", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Dark, false)
+    }),
+    ("overview-light", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Light, false)
+    }),
+    ("proxies", |s| {
+        load_scene(s, Page::Proxies, ThemePreference::Dark, false)
+    }),
+    ("proxies-light", |s| {
+        load_scene(s, Page::Proxies, ThemePreference::Light, false)
+    }),
+    ("proxies-empty", |s| {
+        load_empty_proxies_scene(s, ThemePreference::Dark)
+    }),
+    ("proxies-empty-light", |s| {
+        load_empty_proxies_scene(s, ThemePreference::Light)
+    }),
+    ("proxies-empty-error", |s| {
+        load_empty_proxies_scene(s, ThemePreference::Light);
+        s.empty_sub_url_edit.replace_text("sub.nebula.cloud/abc");
+        s.app.empty_sub_error = Some("订阅链接需要以 http:// 或 https:// 开头".into());
+    }),
+    ("proxies-empty-busy", |s| {
+        load_empty_proxies_scene(s, ThemePreference::Dark);
+        s.empty_sub_url_edit
+            .replace_text("https://sub.nebula.cloud/api/v1/client?token=demo");
+        s.app.sub_importing = true;
+    }),
+    ("proxies-nomatch", |s| {
+        load_nomatch_proxies_scene(s, ThemePreference::Dark)
+    }),
+    ("proxies-nomatch-light", |s| {
+        load_nomatch_proxies_scene(s, ThemePreference::Light)
+    }),
+    ("connections", |s| {
+        load_scene(s, Page::Connections, ThemePreference::Dark, false)
+    }),
+    ("drawer", |s| {
+        load_scene(s, Page::Connections, ThemePreference::Dark, false);
+        s.app.selected_conn_id = Some("c2".into());
+    }),
+    ("drawer-light", |s| {
+        load_scene(s, Page::Connections, ThemePreference::Light, false);
+        s.app.selected_conn_id = Some("c2".into());
+    }),
+    ("rules", |s| {
+        load_scene(s, Page::Rules, ThemePreference::Dark, false)
+    }),
+    ("rules-light", |s| {
+        load_scene(s, Page::Rules, ThemePreference::Light, false)
+    }),
+    ("dns", |s| {
+        load_scene(s, Page::Dns, ThemePreference::Dark, false)
+    }),
+    ("dns-light", |s| {
+        load_scene(s, Page::Dns, ThemePreference::Light, false)
+    }),
+    ("dns-caps", |s| {
+        load_scene(s, Page::Dns, ThemePreference::Dark, true)
+    }),
+    ("logs", |s| {
+        load_scene(s, Page::Logs, ThemePreference::Dark, false)
+    }),
+    ("logs-light", |s| {
+        load_scene(s, Page::Logs, ThemePreference::Light, false)
+    }),
+    ("settings", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Dark, false)
+    }),
+    ("settings-light", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Light, false)
+    }),
+    ("menubar", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Dark, false);
+        s.menubar_only = true;
+    }),
+    ("menubar-light", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Light, false);
+        s.menubar_only = true;
+    }),
+    ("menubar-off", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Dark, false);
+        s.app.system_proxy = SystemProxyState::Off;
+        s.menubar_only = true;
+    }),
+];
+
+fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: bool) {
+    s.app = AppState::demo_fixture(theme, dns_caps);
+    s.app.page = page;
+    s.dns_query_edit.replace_text(&s.app.dns_query_draft);
+    s.port_edit.replace_text(&s.app.port_draft);
+}
+
+fn builtin_only_proxies() -> ProxiesSnapshot {
+    let mut proxies = BTreeMap::new();
+    for (name, kind) in [("DIRECT", "Direct"), ("REJECT", "Reject")] {
+        proxies.insert(
+            name.into(),
+            ProxyNode {
+                name: name.into(),
+                proxy_type: kind.into(),
+                alive: true,
+                ..Default::default()
+            },
+        );
+    }
+    proxies.insert(
+        "GLOBAL".into(),
+        ProxyNode {
+            name: "GLOBAL".into(),
+            proxy_type: "Selector".into(),
+            alive: true,
+            all: Some(vec!["DIRECT".into(), "REJECT".into()]),
+            now: Some("DIRECT".into()),
+            ..Default::default()
+        },
+    );
+    ProxiesSnapshot { proxies }
+}
+
+fn load_empty_proxies_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Proxies, theme, false);
+    s.app.proxies = builtin_only_proxies();
+    s.app.selected_group = None;
+    s.app.settings.subscriptions.clear();
+    s.app.settings.active_subscription_id = None;
+    s.empty_sub_url_edit.clear();
+    s.app.empty_sub_error = None;
+    s.app.sub_importing = false;
+}
+
+fn load_nomatch_proxies_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Proxies, theme, false);
+    s.app.selected_group = Some("自动选择".into());
+    s.app.proxy_region = RegionFilter::Region(RegionCode::Us);
+    s.app.proxy_search = "东京".into();
+    s.proxy_search_edit.replace_text("东京");
+}
+
+/// Returns whether the process was launched in Rune headless tooling mode (`--snap`, `--tree`, etc.).
+#[must_use]
+pub fn is_headless_invocation() -> bool {
+    rune::is_headless()
+}
+
+/// Enforces single-instance locking outside headless snapshot runs.
+#[must_use]
+pub fn acquire_single_instance(app_id: &str) -> bool {
+    if rune::is_headless() {
+        return true;
+    }
+    rune::single_instance(app_id)
+}
+
+/// Launches the native Rune desktop application (or runs Rune's headless snapshot/script tooling).
+pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>) {
+    let mut on_ready_cb = bridge.as_mut().and_then(|b| b.on_ready.take());
+
+    let spec = AppSpec {
+        title: "Meow",
+        size: (1280.0, 820.0),
+        min_size: Some((960.0, 640.0)),
+        init: || UiState::new(AppState::default(), None),
+        view: shell::view,
+        scenes: SCENES,
+        fonts: &[],
+        families: ("Inter", "ui-monospace"),
+        setup: Some(on_setup),
+        poll: Some(on_poll),
+        on_key: Some(on_key),
+    };
+
+    let mut app = App::new(spec)
+        .chrome(Chrome {
+            full_size_content: true,
+            traffic_lights: Some((16.0, 18.0)),
+            drag_regions: true,
+        })
+        .keep_running()
+        .on_quit(on_quit)
+        .init(move || UiState::new(initial_state, bridge));
+
+    if on_ready_cb.is_some() {
+        app = app.on_ready(move |_| {
+            if let Some(cb) = on_ready_cb.take() {
+                cb();
+            }
+        });
+    }
+
+    app.run();
+}
+
+fn on_setup(s: &mut UiState, waker: Waker) {
+    if let Some(bridge) = &mut s.bridge
+        && let Some(cb) = bridge.on_waker_ready.take()
+    {
+        cb(Box::new(move || waker()));
+    }
+}
+
+fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = s.drain_backend_events();
+    if s.maybe_auto_dismiss_toast() {
+        changed = true;
+    }
+    if s.bridge.is_some() || s.has_auto_dismissing_toast() {
+        tx.wake_after(POLL_INTERVAL);
+    }
+    changed
+}
+
+fn on_quit(s: &mut UiState, _tx: &mut Tx) {
+    s.dispatch(UiCommand::Quit);
+    if let Some(bridge) = &s.bridge
+        && let Some(cb) = &bridge.on_quit
+    {
+        cb();
+    }
+}
+
+fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Command('1') => {
+            s.go(Page::Overview);
+            return true;
+        }
+        Key::Command('2') => {
+            s.go(Page::Proxies);
+            return true;
+        }
+        Key::Command('3') => {
+            s.go(Page::Connections);
+            return true;
+        }
+        Key::Command('4') => {
+            s.go(Page::Rules);
+            return true;
+        }
+        Key::Command('5') => {
+            s.go(Page::Dns);
+            return true;
+        }
+        Key::Command('6') => {
+            s.go(Page::Logs);
+            return true;
+        }
+        Key::Command(',') | Key::Command('7') => {
+            s.go(Page::Settings);
+            return true;
+        }
+        Key::Command('f') => {
+            let target = match s.app.page {
+                Page::Proxies if s.app.proxies.leaf_node_count() > 0 => Some("px-search"),
+                Page::Proxies => None,
+                Page::Connections => Some("cx-search"),
+                Page::Rules => Some("rule-search"),
+                Page::Dns => Some("dns-search"),
+                Page::Logs => Some("log-search"),
+                Page::Overview | Page::Settings => None,
+            };
+            if let Some(key) = target {
+                tx.focus(key, true);
+                return true;
+            }
+        }
+        Key::Command('o') => {
+            s.show_menubar_preview = false;
+            s.go(Page::Overview);
+            return true;
+        }
+        Key::Command('q') => {
+            s.dispatch(UiCommand::Quit);
+            tx.quit();
+            return true;
+        }
+        _ => {}
+    }
+    if matches!(ev.key, Key::Escape) {
+        if s.app.selected_conn_id.is_some() {
+            s.app.selected_conn_id = None;
+            return true;
+        }
+        if s.show_menubar_preview {
+            s.show_menubar_preview = false;
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn headless_runtime_renders_all_pages_and_switches_navigation() {
+        let state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        let mut rt = Runtime::new(state, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Navigate across all 7 pages via sidebar clicks
+        for page in Page::ALL {
+            let key = format!("nav-{page:?}");
+            let (x, y) = rt.find(&key).expect("nav button present");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+            assert_eq!(rt.state.app.page, page);
+        }
+
+        // Toggle theme from toolbar
+        let (tx, ty) = rt.find("tb-theme").expect("theme button present");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.05);
+        assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
+    }
+
+    #[test]
+    fn proxies_empty_state_validates_submits_pastes_and_imports_file() {
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+
+        use meow_desktop_model::BackendEvent;
+        use rune::{FileDialogKind, clipboard};
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.page = Page::Proxies;
+        app.proxies = builtin_only_proxies();
+        app.selected_group = None;
+
+        let mut rt = Runtime::new(
+            UiState::new(app, Some(bridge)),
+            shell::view,
+            (1280.0, 820.0),
+            Env::new(true, 2.0),
+        );
+        let clip = clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.frame(0.0);
+
+        assert!(rt.find("px-empty").is_some(), "empty state should render");
+        assert!(rt.find("px-search").is_none(), "normal proxies UI hidden");
+
+        // 1. Submitting empty input triggers inline error.
+        let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.app.empty_sub_error.as_deref(),
+            Some("先粘贴一个订阅链接")
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 2. Non-http(s) URL triggers format error.
+        rt.update(|s, _| {
+            s.empty_sub_url_edit.replace_text("sub.nebula.cloud/abc");
+        });
+        rt.frame(0.10);
+        let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.app.empty_sub_error.as_deref(),
+            Some("订阅链接需要以 http:// 或 https:// 开头")
+        );
+
+        // 3. Clipboard paste populates URL and clears inline error.
+        clip.set_text("https://sub.nebula.cloud/api/v1/client?token=demo");
+        let (px, py) = rt.find("pe-paste").expect("paste button present");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.20);
+        rt.frame(0.25);
+        assert_eq!(
+            rt.state.empty_sub_url_edit.text,
+            "https://sub.nebula.cloud/api/v1/client?token=demo"
+        );
+        assert!(rt.state.app.empty_sub_error.is_none());
+
+        // 4. Valid submit enters busy state and dispatches AddRemoteSubscription.
+        let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.30);
+        assert!(rt.state.app.sub_importing);
+        assert_eq!(
+            cmd_rx.try_recv().expect("AddRemoteSubscription dispatched"),
+            UiCommand::AddRemoteSubscription {
+                name: "sub.nebula.cloud".into(),
+                url: "https://sub.nebula.cloud/api/v1/client?token=demo".into(),
+            }
+        );
+
+        // 5. Failed import clears busy state and surfaces inline error; then local file import works.
+        ev_tx
+            .send(BackendEvent::SubscriptionImportFinished {
+                ok: false,
+                error: Some("拉取订阅失败".into()),
+            })
+            .expect("send failure");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.35);
+        assert!(!rt.state.app.sub_importing);
+        assert_eq!(
+            rt.state.app.empty_sub_error.as_deref(),
+            Some("拉取订阅失败")
+        );
+
+        let (ix, iy) = rt.find("pe-import-file").expect("import file button");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(0.40);
+        let (kind, _) = rt.file_dialog().expect("file dialog opened");
+        assert_eq!(kind, FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(PathBuf::from("/tmp/office.yaml")))
+            .expect("resolve dialog");
+        rt.frame(0.45);
+        assert!(rt.state.app.sub_importing);
+        assert_eq!(
+            cmd_rx.try_recv().expect("AddLocalProfile dispatched"),
+            UiCommand::AddLocalProfile {
+                name: "office".into(),
+                path: "/tmp/office.yaml".into(),
+            }
+        );
+
+        // 6. Successful import with real proxies transitions to populated Proxies page.
+        let populated = AppState::demo_fixture(ThemePreference::Dark, false).proxies;
+        ev_tx
+            .send(BackendEvent::Proxies(populated))
+            .expect("send proxies");
+        ev_tx
+            .send(BackendEvent::SubscriptionImportFinished {
+                ok: true,
+                error: None,
+            })
+            .expect("send finish");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.50);
+        assert!(!rt.state.app.sub_importing);
+        assert!(rt.state.empty_sub_url_edit.text.is_empty());
+        assert!(rt.find("px-empty").is_none());
+        assert!(rt.find("px-search").is_some());
+    }
+
+    #[test]
+    fn proxies_nomatch_state_clears_region_and_search_filters() {
+        let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        load_nomatch_proxies_scene(&mut state, ThemePreference::Dark);
+
+        let mut rt = Runtime::new(state, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("px-nodes-empty").is_some(), "no-match box rendered");
+        let (cx, cy) = rt.find("px-clear-filter").expect("clear filter button");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.05);
+
+        assert_eq!(rt.state.app.proxy_region, RegionFilter::All);
+        assert!(rt.state.app.proxy_search.is_empty());
+        assert!(rt.state.proxy_search_edit.text.is_empty());
+        assert!(rt.find("px-nodes-empty").is_none(), "nodes restored");
+    }
+}

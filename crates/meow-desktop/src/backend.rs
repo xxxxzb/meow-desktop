@@ -1,0 +1,2056 @@
+//! Tokio backend actor: drives `CoreMachine`, manages live `meow` core process,
+//! coalesces 4 WebSocket streams, executes user commands, and guarantees clean shutdown order.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use meow_core_client::{ControlEndpoint, CoreClient, StreamHandle};
+use meow_core_manager::paths::{AppDirs, atomic_write_private, atomic_write_public};
+use meow_core_manager::process::{
+    ManagedCore, ensure_secret_file, health_check, reap_stale_pid, validate_config,
+    validate_version,
+};
+use meow_core_manager::{
+    CoreStore, ReleaseClient, SubscriptionFetcher, build_runtime_config, normalize_profile_content,
+};
+use meow_desktop_model::format::redact_subscription_url;
+use meow_desktop_model::{
+    AppSettings, BackendEvent, CoreEffect, CoreEvent, CoreMachine, LogEntry, OutboundMode, Port,
+    SubscriptionKind, SubscriptionMeta, SystemProxyState, ToastLevel, ToastNotice, TunStatus,
+    UiCommand, UpdateChannel, UpgradeStage,
+};
+use meow_platform::{
+    CredentialStore as _, MacSystemProxy, PlatformKeychain, SystemProxyService, lookup_exit_ip,
+    open_directory, reveal_in_file_manager, set_launch_at_login,
+};
+use tokio::sync::mpsc as async_mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+const DELAY_TIMEOUT_MS: u16 = 5000;
+
+pub type SharedWaker = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+struct Emitter {
+    tx: mpsc::SyncSender<BackendEvent>,
+    waker: SharedWaker,
+}
+
+impl Emitter {
+    fn send(&self, ev: BackendEvent) {
+        let _ = self.tx.try_send(ev);
+        if let Ok(guard) = self.waker.lock()
+            && let Some(wake) = guard.as_ref()
+        {
+            wake();
+        }
+    }
+
+    fn toast(&self, level: ToastLevel, title: impl Into<String>, detail: Option<String>) {
+        self.send(BackendEvent::Toast(ToastNotice {
+            level,
+            title: title.into(),
+            detail,
+        }));
+    }
+}
+
+struct ActiveStreams {
+    _traffic: StreamHandle,
+    _memory: StreamHandle,
+    _connections: StreamHandle,
+    _logs: StreamHandle,
+    _pump_cancel: CancellationToken,
+}
+
+impl Drop for ActiveStreams {
+    fn drop(&mut self) {
+        self._pump_cancel.cancel();
+    }
+}
+
+pub async fn run_backend(
+    dirs: AppDirs,
+    mut settings: AppSettings,
+    cmd_rx: mpsc::Receiver<UiCommand>,
+    ev_tx: mpsc::SyncSender<BackendEvent>,
+    waker: SharedWaker,
+) {
+    let emit = Arc::new(Emitter { tx: ev_tx, waker });
+    emit.send(BackendEvent::ConfigPath(
+        dirs.config_yaml.to_string_lossy().into_owned(),
+    ));
+
+    let bundled = detect_bundled_core();
+    let store = CoreStore::new(dirs.clone(), bundled);
+    let sysproxy = SystemProxyService::new(MacSystemProxy);
+    let keychain = PlatformKeychain;
+
+    // Never collide with another proxy already holding the saved mixed port on startup,
+    // and never overwrite `settings.mixed_port` with a temporary fallback port.
+    let mut active_port = pick_startup_port(settings.mixed_port, &emit);
+
+    let mut mode = OutboundMode::Rule;
+    let mut machine = CoreMachine::new();
+    let mut managed_core: Option<ManagedCore> = None;
+    let mut client: Option<CoreClient> = None;
+    let mut streams: Option<ActiveStreams> = None;
+    let mut delay_cancel: Option<CancellationToken> = None;
+    let mut backoff_deadline: Option<tokio::time::Instant> = None;
+
+    if let Ok(sp_state) = sysproxy.inspect(active_port.get()) {
+        emit.send(BackendEvent::SystemProxy(sp_state));
+    }
+
+    // Channel for internal async completion callbacks (e.g. upgrade or health check).
+    let (internal_tx, mut internal_rx) = async_mpsc::channel::<CoreEvent>(32);
+
+    // Kick off initial core start.
+    let start_fx = machine.step(CoreEvent::StartRequested);
+    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+    let eff = effective_settings(&settings, active_port);
+    execute_effects(
+        start_fx,
+        &dirs,
+        &store,
+        &eff,
+        mode,
+        &emit,
+        &mut managed_core,
+        &mut client,
+        &mut streams,
+        &mut backoff_deadline,
+        &internal_tx,
+    )
+    .await;
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    let mut slow_poll_ticks: u32 = 0;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                // Drain UI commands
+                let mut should_quit = false;
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if matches!(cmd, UiCommand::Quit) {
+                        should_quit = true;
+                        break;
+                    }
+                    handle_command(
+                        cmd,
+                        &dirs,
+                        &store,
+                        &sysproxy,
+                        &keychain,
+                        &mut settings,
+                        &mut active_port,
+                        &mut mode,
+                        &mut machine,
+                        &mut managed_core,
+                        &mut client,
+                        &mut streams,
+                        &mut delay_cancel,
+                        &mut backoff_deadline,
+                        &internal_tx,
+                        &emit,
+                    ).await;
+                }
+                if should_quit {
+                    break;
+                }
+
+                // Supervise running core child process
+                if let Some(core) = managed_core.as_mut()
+                    && let Ok(Some(exit)) = core.try_wait()
+                {
+                    managed_core = None;
+                    let fx = machine.step(CoreEvent::ProcessExited {
+                        code: exit.code(),
+                        reason: format!("核心进程意外退出 ({exit})"),
+                    });
+                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    let eff = effective_settings(&settings, active_port);
+                    execute_effects(
+                        fx,
+                        &dirs,
+                        &store,
+                        &eff,
+                        mode,
+                        &emit,
+                        &mut managed_core,
+                        &mut client,
+                        &mut streams,
+                        &mut backoff_deadline,
+                        &internal_tx,
+                    ).await;
+                }
+
+                // Fire backoff timer if due
+                if let Some(due) = backoff_deadline
+                    && tokio::time::Instant::now() >= due
+                {
+                    backoff_deadline = None;
+                    let fx = machine.step(CoreEvent::BackoffElapsed);
+                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    let eff = effective_settings(&settings, active_port);
+                    execute_effects(
+                        fx,
+                        &dirs,
+                        &store,
+                        &eff,
+                        mode,
+                        &emit,
+                        &mut managed_core,
+                        &mut client,
+                        &mut streams,
+                        &mut backoff_deadline,
+                        &internal_tx,
+                    ).await;
+                }
+
+                // Periodic light refresh (every 4s while core is running)
+                slow_poll_ticks = slow_poll_ticks.wrapping_add(1);
+                if slow_poll_ticks.is_multiple_of(16)
+                    && machine.status.is_running()
+                    && let Some(c) = client.as_ref()
+                {
+                    refresh_snapshots(c, &emit).await;
+                    if let Ok(sp) = sysproxy.inspect(active_port.get()) {
+                        emit.send(BackendEvent::SystemProxy(sp));
+                    }
+                }
+            }
+            Some(ev) = internal_rx.recv() => {
+                let fx = machine.step(ev);
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                let eff = effective_settings(&settings, active_port);
+                execute_effects(
+                    fx,
+                    &dirs,
+                    &store,
+                    &eff,
+                    mode,
+                    &emit,
+                    &mut managed_core,
+                    &mut client,
+                    &mut streams,
+                    &mut backoff_deadline,
+                    &internal_tx,
+                ).await;
+            }
+        }
+    }
+
+    // Strict §7.3 teardown order: restore system proxy -> stop core -> exit.
+    info!("shutting down Meow desktop backend");
+    if let Some(cancel) = delay_cancel.take() {
+        cancel.cancel();
+    }
+    let _ = sysproxy.disable_if_ours(active_port.get());
+    drop(streams);
+    if let Some(mut core) = managed_core.take() {
+        core.stop_gracefully().await;
+    }
+    let _ = machine.step(CoreEvent::StopRequested);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_effects(
+    effects: Vec<CoreEffect>,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    emit: &Arc<Emitter>,
+    managed_core: &mut Option<ManagedCore>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+) {
+    for effect in effects {
+        match effect {
+            CoreEffect::ReapStalePid => {
+                reap_stale_pid(dirs);
+            }
+            CoreEffect::SpawnCore => {
+                if let Err(err) =
+                    prepare_and_spawn_core(dirs, store, settings, mode, managed_core, client).await
+                {
+                    let _ = internal_tx
+                        .send(CoreEvent::HealthCheckFailed { reason: err })
+                        .await;
+                }
+            }
+            CoreEffect::StartHealthCheck => {
+                if let Some(c) = client.clone() {
+                    let port = settings.mixed_port.get();
+                    let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+                    let tx = internal_tx.clone();
+                    tokio::spawn(async move {
+                        match health_check(&c, port, Duration::from_secs(5)).await {
+                            Ok(version) => {
+                                let started = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let _ = tx
+                                    .send(CoreEvent::HealthCheckPassed {
+                                        version,
+                                        pid,
+                                        started_at_unix: started,
+                                        under_helper: false,
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(CoreEvent::HealthCheckFailed {
+                                        reason: e.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+            CoreEffect::ScheduleBackoff { wait_secs, .. } => {
+                *backoff_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(wait_secs));
+            }
+            CoreEffect::StopCore => {
+                if let Some(mut core) = managed_core.take() {
+                    core.stop_gracefully().await;
+                }
+            }
+            CoreEffect::DisconnectStreams => {
+                *streams = None;
+            }
+            CoreEffect::ConnectStreams => {
+                if let Some(c) = client.clone() {
+                    *streams = Some(connect_streams(&c, settings.log_level, Arc::clone(emit)));
+                    let emit_c = Arc::clone(emit);
+                    let mixed_port = settings.mixed_port.get();
+                    tokio::spawn(async move {
+                        let (caps, dns_stats) = c.probe_capabilities().await;
+                        emit_c.send(BackendEvent::Capabilities {
+                            capabilities: caps,
+                            dns_stats,
+                        });
+                        refresh_snapshots(&c, &emit_c).await;
+                        if let Ok(cfg) = c.configs().await {
+                            emit_c.send(BackendEvent::Config(cfg));
+                        }
+                        if let Some(exit) = lookup_exit_ip(mixed_port).await {
+                            emit_c.send(BackendEvent::ExitIp {
+                                ip: exit.ip,
+                                location: exit.location_label,
+                            });
+                        }
+                    });
+                }
+            }
+            CoreEffect::RunUpgrade { target_version } => {
+                run_upgrade_flow(
+                    dirs,
+                    store,
+                    settings,
+                    mode,
+                    &target_version,
+                    emit,
+                    managed_core,
+                    client,
+                    streams,
+                    internal_tx,
+                )
+                .await;
+            }
+            CoreEffect::SpawnPreviousCore => {
+                if let Err(err) = store.rollback() {
+                    let _ = internal_tx
+                        .send(CoreEvent::RollbackFailed {
+                            reason: err.to_string(),
+                        })
+                        .await;
+                    continue;
+                }
+                match prepare_and_spawn_core(dirs, store, settings, mode, managed_core, client)
+                    .await
+                {
+                    Ok(()) => {
+                        if let Some(c) = client.as_ref() {
+                            match health_check(c, settings.mixed_port.get(), Duration::from_secs(5))
+                                .await
+                            {
+                                Ok(ver) => {
+                                    let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+                                    let _ = internal_tx
+                                        .send(CoreEvent::RollbackSucceeded {
+                                            version: ver,
+                                            pid,
+                                            started_at_unix: unix_now(),
+                                            under_helper: false,
+                                        })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = internal_tx
+                                        .send(CoreEvent::RollbackFailed {
+                                            reason: e.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = internal_tx
+                            .send(CoreEvent::RollbackFailed { reason: e })
+                            .await;
+                    }
+                }
+            }
+            CoreEffect::NotifyError { title, detail } => {
+                emit.toast(ToastLevel::Error, title, Some(detail));
+            }
+        }
+    }
+}
+
+async fn prepare_and_spawn_core(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    managed_core: &mut Option<ManagedCore>,
+    client: &mut Option<CoreClient>,
+) -> Result<(), String> {
+    dirs.ensure_layout().map_err(|e| e.to_string())?;
+    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
+
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let yaml = build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
+        .map_err(|e| e.to_string())?;
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
+
+    validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let secret = ensure_secret_file(dirs).map_err(|e| e.to_string())?;
+    let core = ManagedCore::spawn(&binary, dirs).map_err(|e| e.to_string())?;
+    *managed_core = Some(core);
+
+    #[cfg(unix)]
+    let endpoint = ControlEndpoint::Unix(dirs.control_sock.clone());
+    #[cfg(not(unix))]
+    let endpoint = ControlEndpoint::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 19090)));
+    *client = Some(CoreClient::new(endpoint, Some(secret)));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_upgrade_flow(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    target_version: &str,
+    emit: &Arc<Emitter>,
+    managed_core: &mut Option<ManagedCore>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+) {
+    let channel = settings.update_channel;
+    let rel_client = match ReleaseClient::new(Some(settings.mixed_port.get())) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+
+    emit.toast(
+        ToastLevel::Info,
+        format!("开始升级内核到 {target_version}"),
+        Some(UpgradeStage::Downloading.label().into()),
+    );
+
+    let asset = match rel_client.fetch_latest_asset(channel).await {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+
+    let (bytes, expected_sha) = match rel_client.download_verified_archive(&asset).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+
+    let staged_bin = match store.stage_verified_archive(
+        &asset.version,
+        &asset.archive_name,
+        &bytes,
+        &expected_sha,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+
+    // Step 3 & 4: verify `-v` and `-t` before stopping the running core.
+    match validate_version(&staged_bin).await {
+        Ok(v) if channel == UpdateChannel::Alpha || v.to_string() == asset.version => {}
+        Ok(v) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: format!("版本不匹配：预期 {}，实际 {v}", asset.version),
+                })
+                .await;
+            return;
+        }
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    }
+
+    if let Err(e) = validate_config(&staged_bin, &dirs.home_dir, &dirs.config_yaml).await {
+        let _ = internal_tx
+            .send(CoreEvent::UpgradeAborted {
+                reason: format!("当前配置无法通过新内核校验：{e}"),
+            })
+            .await;
+        return;
+    }
+
+    // Step 5-7: stop old core, start new core on identical port, health check within 5s.
+    *streams = None;
+    if let Some(mut old) = managed_core.take() {
+        old.stop_gracefully().await;
+    }
+
+    let core = match ManagedCore::spawn(&staged_bin, dirs) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeFailed {
+                    reason: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+    let pid = core.pid();
+    *managed_core = Some(core);
+
+    let Some(c) = client.as_ref() else {
+        let _ = internal_tx
+            .send(CoreEvent::UpgradeFailed {
+                reason: "control client missing".into(),
+            })
+            .await;
+        return;
+    };
+
+    match health_check(c, settings.mixed_port.get(), Duration::from_secs(5)).await {
+        Ok(ver) => {
+            let _ = store.commit_version(&asset.version, &expected_sha);
+            let _ = mode;
+            emit.toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeSucceeded {
+                    version: ver,
+                    pid,
+                    started_at_unix: unix_now(),
+                    under_helper: false,
+                })
+                .await;
+        }
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeFailed {
+                    reason: e.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_command(
+    cmd: UiCommand,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    sysproxy: &SystemProxyService<MacSystemProxy>,
+    keychain: &PlatformKeychain,
+    settings: &mut AppSettings,
+    active_port: &mut Port,
+    mode: &mut OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    delay_cancel: &mut Option<CancellationToken>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    match cmd {
+        UiCommand::SetMode(next_mode) => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.set_mode(next_mode).await {
+                    emit.toast(ToastLevel::Error, "切换出站模式失败", Some(e.to_string()));
+                    if let Ok(cfg) = c.configs().await {
+                        emit.send(BackendEvent::Config(cfg));
+                    }
+                } else {
+                    *mode = next_mode;
+                    spawn_exit_ip_refresh(active_port.get(), emit);
+                }
+            } else {
+                *mode = next_mode;
+            }
+        }
+        UiCommand::ToggleSystemProxy => {
+            let port = active_port.get();
+            match sysproxy.inspect(port) {
+                Ok(SystemProxyState::Ours { .. }) => match sysproxy.disable_if_ours(port) {
+                    Ok(st) => emit.send(BackendEvent::SystemProxy(st)),
+                    Err(e) => {
+                        emit.toast(ToastLevel::Error, "关闭系统代理失败", Some(e.to_string()))
+                    }
+                },
+                Ok(_) => match sysproxy.enable(port) {
+                    Ok(st) => emit.send(BackendEvent::SystemProxy(st)),
+                    Err(e) => {
+                        emit.toast(ToastLevel::Error, "开启系统代理被拒绝", Some(e.to_string()))
+                    }
+                },
+                Err(e) => emit.toast(
+                    ToastLevel::Error,
+                    "读取系统代理状态失败",
+                    Some(e.to_string()),
+                ),
+            }
+        }
+        UiCommand::ToggleTun => {
+            emit.send(BackendEvent::Tun(TunStatus::Off));
+            emit.toast(
+                ToastLevel::Info,
+                "TUN 模式需要安装特权助手",
+                Some("请通过 SMAppService 授权安装 meow-helper 后再开启 TUN；普通用户进程不会主动调用 sudo。".into()),
+            );
+        }
+        UiCommand::SelectProxy { group, node } => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.select_proxy(&group, &node).await {
+                    emit.toast(ToastLevel::Error, "切换节点失败", Some(e.to_string()));
+                    if let Ok(p) = c.proxies().await {
+                        emit.send(BackendEvent::Proxies(p));
+                    }
+                } else {
+                    if let Ok(p) = c.proxies().await {
+                        emit.send(BackendEvent::Proxies(p));
+                    }
+                    spawn_exit_ip_refresh(active_port.get(), emit);
+                }
+            }
+        }
+        UiCommand::TestGroupDelay { group } => {
+            spawn_group_delay_test(
+                client.as_ref(),
+                delay_cancel,
+                emit,
+                group,
+                DelayTestOrigin::Manual,
+            );
+        }
+        UiCommand::CloseConnection(id) => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.close_connection(&id).await {
+                    emit.toast(ToastLevel::Error, "断开连接失败", Some(e.to_string()));
+                } else if let Ok(snap) = c.connections().await {
+                    emit.send(BackendEvent::Connections(snap));
+                }
+            }
+        }
+        UiCommand::CloseAllConnections => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.close_all_connections().await {
+                    emit.toast(ToastLevel::Error, "断开全部连接失败", Some(e.to_string()));
+                } else if let Ok(snap) = c.connections().await {
+                    emit.send(BackendEvent::Connections(snap));
+                }
+            }
+        }
+        UiCommand::ToggleRule { index, disabled } => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.set_rule_disabled(index, disabled).await {
+                    emit.toast(ToastLevel::Error, "更新规则状态失败", Some(e.to_string()));
+                }
+                if let Ok(r) = c.rules().await {
+                    emit.send(BackendEvent::Rules(r));
+                }
+            }
+        }
+        UiCommand::ReorderRule { from, to } => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.reorder_rule(from, to).await {
+                    emit.toast(ToastLevel::Error, "调整规则顺序失败", Some(e.to_string()));
+                }
+                if let Ok(r) = c.rules().await {
+                    emit.send(BackendEvent::Rules(r));
+                }
+            }
+        }
+        UiCommand::AppendRule { rule } => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.append_rule(&rule).await {
+                    emit.toast(ToastLevel::Error, "添加规则失败", Some(e.to_string()));
+                } else {
+                    emit.toast(ToastLevel::Success, "已添加规则", None);
+                    if let Ok(r) = c.rules().await {
+                        emit.send(BackendEvent::Rules(r));
+                    }
+                }
+            }
+        }
+        UiCommand::RefreshRuleProvider(name) => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.refresh_rule_provider(&name).await {
+                    emit.toast(ToastLevel::Error, "更新规则集失败", Some(e.to_string()));
+                } else {
+                    if let Ok(rp) = c.rule_providers().await {
+                        emit.send(BackendEvent::RuleProviders(rp));
+                    }
+                    emit.toast(ToastLevel::Success, format!("规则集 {name} 已更新"), None);
+                }
+            }
+        }
+        UiCommand::RefreshAllRuleProviders => {
+            if let Some(c) = client.as_ref() {
+                match c.rule_providers().await {
+                    Ok(rp) => {
+                        let mut failed = Vec::new();
+                        let total = rp.providers.len();
+                        for name in rp.providers.keys() {
+                            if let Err(e) = c.refresh_rule_provider(name).await {
+                                failed.push(format!("{name}: {e}"));
+                            }
+                        }
+                        if let Ok(updated) = c.rule_providers().await {
+                            emit.send(BackendEvent::RuleProviders(updated));
+                        }
+                        if failed.is_empty() {
+                            emit.toast(
+                                ToastLevel::Success,
+                                format!("已更新全部 {total} 个规则集"),
+                                None,
+                            );
+                        } else {
+                            emit.toast(
+                                ToastLevel::Error,
+                                format!("{} 个规则集更新失败", failed.len()),
+                                Some(failed.join("\n")),
+                            );
+                        }
+                    }
+                    Err(e) => emit.toast(ToastLevel::Error, "读取规则集失败", Some(e.to_string())),
+                }
+            }
+        }
+        UiCommand::QueryDns(domain) => {
+            if let Some(c) = client.as_ref() {
+                match c.dns_query(&domain).await {
+                    Ok(ans) => {
+                        emit.send(BackendEvent::DnsQueryAnswer(ans));
+                        if let Ok(list) = c.dns_results(None, 256).await {
+                            emit.send(BackendEvent::DnsResults(list));
+                        }
+                    }
+                    Err(e) => emit.toast(ToastLevel::Error, "DNS 解析失败", Some(e.to_string())),
+                }
+            }
+        }
+        UiCommand::FlushDnsCache => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.flush_dns_cache().await {
+                    emit.toast(ToastLevel::Error, "清空 DNS 缓存失败", Some(e.to_string()));
+                } else {
+                    if let Ok(list) = c.dns_results(None, 256).await {
+                        emit.send(BackendEvent::DnsResults(list));
+                    }
+                    emit.toast(ToastLevel::Success, "已清空 DNS 缓存", None);
+                }
+            }
+        }
+        UiCommand::FlushFakeIp => {
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.flush_fakeip_cache().await {
+                    emit.toast(ToastLevel::Error, "清空 Fake-IP 失败", Some(e.to_string()));
+                } else {
+                    if let Ok(list) = c.dns_results(None, 256).await {
+                        emit.send(BackendEvent::DnsResults(list));
+                    }
+                    emit.toast(ToastLevel::Success, "已清空 Fake-IP 缓存", None);
+                }
+            }
+        }
+        UiCommand::SetMixedPort(new_port) => {
+            let old_port = *active_port;
+            if new_port == old_port {
+                settings.mixed_port = new_port;
+                save_settings(dirs, settings);
+                return;
+            }
+            if !is_loopback_port_free(new_port.get()) {
+                emit.toast(
+                    ToastLevel::Error,
+                    format!("端口 {} 已被占用", new_port.get()),
+                    None,
+                );
+                if let Some(c) = client.as_ref()
+                    && let Ok(cfg) = c.configs().await
+                {
+                    emit.send(BackendEvent::Config(cfg));
+                }
+                return;
+            }
+
+            // `meow 0.30.0` does not rebind mixed-port on PUT /configs; restart core safely and verify dial.
+            match restart_core_on_port(
+                dirs,
+                store,
+                settings,
+                *mode,
+                new_port,
+                old_port,
+                managed_core,
+                client,
+                streams,
+                emit,
+            )
+            .await
+            {
+                Ok(()) => {
+                    *active_port = new_port;
+                    settings.mixed_port = new_port;
+                    save_settings(dirs, settings);
+                    if let Ok(sp) = sysproxy.follow_port(old_port.get(), new_port.get()) {
+                        emit.send(BackendEvent::SystemProxy(sp));
+                    }
+                    if let Some(c) = client.as_ref() {
+                        if let Ok(cfg) = c.configs().await {
+                            emit.send(BackendEvent::Config(cfg));
+                        }
+                        refresh_snapshots(c, emit).await;
+                    }
+                    emit.toast(
+                        ToastLevel::Success,
+                        format!("代理端口已切换为 {}", new_port.get()),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    emit.toast(ToastLevel::Error, "修改代理端口失败（已回滚）", Some(err));
+                    if let Some(c) = client.as_ref()
+                        && let Ok(cfg) = c.configs().await
+                    {
+                        emit.send(BackendEvent::Config(cfg));
+                    }
+                }
+            }
+        }
+        UiCommand::SetAllowLan(v) => {
+            let prev = settings.allow_lan;
+            settings.allow_lan = v;
+            if !apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
+                .await
+            {
+                settings.allow_lan = prev;
+                if let Some(c) = client.as_ref()
+                    && let Ok(cfg) = c.configs().await
+                {
+                    emit.send(BackendEvent::Config(cfg));
+                }
+            }
+        }
+        UiCommand::SetDnsMode(m) => {
+            let prev = settings.dns_mode;
+            settings.dns_mode = m;
+            if !apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
+                .await
+            {
+                settings.dns_mode = prev;
+            }
+        }
+        UiCommand::SetDnsUpstream(up) => {
+            let prev = settings.dns_upstream.clone();
+            settings.dns_upstream = up;
+            if !apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
+                .await
+            {
+                settings.dns_upstream = prev;
+            }
+        }
+        UiCommand::SetLogLevel(level) => {
+            settings.log_level = level;
+            save_settings(dirs, settings);
+            if let Some(c) = client.as_ref() {
+                if let Err(e) = c.set_log_level(level).await {
+                    emit.toast(ToastLevel::Error, "切换日志级别失败", Some(e.to_string()));
+                } else {
+                    *streams = Some(connect_streams(c, level, Arc::clone(emit)));
+                }
+            }
+        }
+        UiCommand::SetLaunchAtLogin(enabled) => match set_launch_at_login(enabled) {
+            Ok(()) => {
+                settings.launch_at_login = enabled;
+                save_settings(dirs, settings);
+            }
+            Err(e) => emit.toast(ToastLevel::Info, "无法修改登录项", Some(e.to_string())),
+        },
+        UiCommand::SetUpdateChannel(ch) => {
+            settings.update_channel = ch;
+            save_settings(dirs, settings);
+        }
+        UiCommand::CheckCoreUpdate => {
+            let cur = machine
+                .status
+                .running_version()
+                .unwrap_or("0.30.0")
+                .to_string();
+            let ch = settings.update_channel;
+            let port = active_port.get();
+            let emit_c = Arc::clone(emit);
+            tokio::spawn(async move {
+                match ReleaseClient::new(Some(port)) {
+                    Ok(rc) => match rc.check_update(&cur, ch).await {
+                        Ok(info) => emit_c.send(BackendEvent::CoreUpdateChecked(info)),
+                        Err(e) => {
+                            emit_c.toast(ToastLevel::Error, "检查内核更新失败", Some(e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        emit_c.toast(ToastLevel::Error, "检查内核更新失败", Some(e.to_string()))
+                    }
+                }
+            });
+        }
+        UiCommand::StartCoreUpgrade { version, channel } => {
+            settings.update_channel = channel;
+            let fx = machine.step(CoreEvent::UpgradeRequested {
+                target_version: version,
+            });
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+            let eff = effective_settings(settings, *active_port);
+            execute_effects(
+                fx,
+                dirs,
+                store,
+                &eff,
+                *mode,
+                emit,
+                managed_core,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+            )
+            .await;
+        }
+        UiCommand::ReloadConfig => {
+            if apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit).await
+            {
+                emit.toast(ToastLevel::Success, "配置已重新载入", None);
+            }
+        }
+        UiCommand::AddRemoteSubscription { name, url } => {
+            let id = format!("sub-{}", unix_now());
+            let host_label = redact_subscription_url(&url);
+            let fetcher = match SubscriptionFetcher::new() {
+                Ok(f) => f,
+                Err(e) => {
+                    emit.toast(ToastLevel::Error, "初始化下载器失败", Some(e.to_string()));
+                    emit.send(BackendEvent::SubscriptionImportFinished {
+                        ok: false,
+                        error: Some("初始化下载器失败".into()),
+                    });
+                    return;
+                }
+            };
+            let res = match fetcher.fetch(&url).await {
+                Ok(r) => r,
+                Err(e) => {
+                    emit.toast(ToastLevel::Error, "下载订阅失败", Some(e.to_string()));
+                    emit.send(BackendEvent::SubscriptionImportFinished {
+                        ok: false,
+                        error: Some("拉取订阅失败，请检查链接或网络连接".into()),
+                    });
+                    return;
+                }
+            };
+            // Validate candidate YAML via `meow -t` BEFORE persisting keychain, profile, or settings.json.
+            if let Err(err) =
+                validate_candidate_profile(dirs, store, settings, *active_port, *mode, &res.body)
+                    .await
+            {
+                emit.toast(ToastLevel::Error, "订阅配置校验失败（未保存）", Some(err));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("订阅配置校验失败，请确认格式为 Clash / mihomo 配置".into()),
+                });
+                return;
+            }
+            if let Err(e) = keychain.store(&format!("subscription:{id}"), &url) {
+                emit.toast(ToastLevel::Error, "写入系统钥匙串失败", Some(e.to_string()));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("写入系统钥匙串失败".into()),
+                });
+                return;
+            }
+            let profile_path = dirs.profile_path(&id);
+            if let Err(e) = atomic_write_private(&profile_path, res.body.as_bytes()) {
+                let _ = keychain.delete(&format!("subscription:{id}"));
+                emit.toast(ToastLevel::Error, "保存订阅失败", Some(e.to_string()));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("保存订阅文件失败".into()),
+                });
+                return;
+            }
+            let meta = SubscriptionMeta {
+                id: id.clone(),
+                name,
+                kind: SubscriptionKind::Remote,
+                source_label: host_label,
+                node_count: res.node_count,
+                used_bytes: res.userinfo.used_bytes,
+                total_bytes: res.userinfo.total_bytes,
+                expire_date: None,
+                updated_label: Some("刚刚更新".into()),
+            };
+            commit_new_subscription(
+                meta,
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                client,
+                delay_cancel,
+                emit,
+            )
+            .await;
+        }
+        UiCommand::AddLocalProfile { name, path } => {
+            let src = expand_local_path(&path);
+            let Ok(raw_body) = std::fs::read_to_string(&src) else {
+                emit.toast(
+                    ToastLevel::Error,
+                    "无法读取本地配置文件",
+                    Some(src.to_string_lossy().into_owned()),
+                );
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("无法读取选中的配置文件".into()),
+                });
+                return;
+            };
+            let (normalized, node_count) = match normalize_profile_content(&raw_body) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit.toast(
+                        ToastLevel::Error,
+                        "配置文件格式不受支持",
+                        Some(e.to_string()),
+                    );
+                    emit.send(BackendEvent::SubscriptionImportFinished {
+                        ok: false,
+                        error: Some(
+                            "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".into(),
+                        ),
+                    });
+                    return;
+                }
+            };
+            if let Err(err) =
+                validate_candidate_profile(dirs, store, settings, *active_port, *mode, &normalized)
+                    .await
+            {
+                emit.toast(ToastLevel::Error, "本地配置校验失败（未保存）", Some(err));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("本地配置校验失败，请检查 YAML 内容".into()),
+                });
+                return;
+            }
+            let id = format!("local-{}", unix_now());
+            let profile_path = dirs.profile_path(&id);
+            if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
+                emit.toast(ToastLevel::Error, "保存本地配置失败", Some(e.to_string()));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("保存本地配置文件失败".into()),
+                });
+                return;
+            }
+            let file_name = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("profile.yaml")
+                .to_string();
+            let meta = SubscriptionMeta {
+                id,
+                name,
+                kind: SubscriptionKind::LocalFile,
+                source_label: file_name,
+                node_count,
+                used_bytes: None,
+                total_bytes: None,
+                expire_date: None,
+                updated_label: Some("不自动更新".into()),
+            };
+            commit_new_subscription(
+                meta,
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                client,
+                delay_cancel,
+                emit,
+            )
+            .await;
+        }
+        UiCommand::AddProxyLinks { name, content } => {
+            let (normalized, node_count) = match normalize_profile_content(&content) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit.toast(
+                        ToastLevel::Error,
+                        "无法解析代理链接",
+                        Some(format!(
+                            "支持 ss/trojan/vless/vmess/hysteria2/anytls 链接或 Clash YAML ({e})"
+                        )),
+                    );
+                    emit.send(BackendEvent::SubscriptionImportFinished {
+                        ok: false,
+                        error: Some("剪贴板内容无法解析为节点或 Clash 配置".into()),
+                    });
+                    return;
+                }
+            };
+            if let Err(err) =
+                validate_candidate_profile(dirs, store, settings, *active_port, *mode, &normalized)
+                    .await
+            {
+                emit.toast(ToastLevel::Error, "节点配置校验失败（未保存）", Some(err));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("节点配置校验失败".into()),
+                });
+                return;
+            }
+            let id = format!("links-{}", unix_now());
+            let profile_path = dirs.profile_path(&id);
+            if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
+                emit.toast(ToastLevel::Error, "保存节点配置失败", Some(e.to_string()));
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("保存节点配置失败".into()),
+                });
+                return;
+            }
+            let meta = SubscriptionMeta {
+                id,
+                name,
+                kind: SubscriptionKind::LocalFile,
+                source_label: format!("{node_count} 个导入节点"),
+                node_count,
+                used_bytes: None,
+                total_bytes: None,
+                expire_date: None,
+                updated_label: Some("本地导入".into()),
+            };
+            commit_new_subscription(
+                meta,
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                client,
+                delay_cancel,
+                emit,
+            )
+            .await;
+        }
+        UiCommand::SwitchSubscription(id) => {
+            let prev_active = settings.active_subscription_id.clone();
+            if let Ok(yaml) = std::fs::read_to_string(dirs.profile_path(&id))
+                && let Err(err) =
+                    validate_candidate_profile(dirs, store, settings, *active_port, *mode, &yaml)
+                        .await
+            {
+                emit.toast(ToastLevel::Error, "切换订阅失败（配置无效）", Some(err));
+                emit.send(BackendEvent::Subscriptions(
+                    settings.subscriptions.clone(),
+                    prev_active,
+                ));
+                return;
+            }
+            settings.active_subscription_id = Some(id);
+            if apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit).await
+            {
+                emit.send(BackendEvent::Subscriptions(
+                    settings.subscriptions.clone(),
+                    settings.active_subscription_id.clone(),
+                ));
+                emit.toast(ToastLevel::Success, "已切换订阅", None);
+            } else {
+                settings.active_subscription_id = prev_active.clone();
+                emit.send(BackendEvent::Subscriptions(
+                    settings.subscriptions.clone(),
+                    prev_active,
+                ));
+            }
+        }
+        UiCommand::RefreshSubscription(id) => {
+            let Ok(Some(url)) = keychain.load(&format!("subscription:{id}")) else {
+                emit.toast(ToastLevel::Error, "钥匙串中未找到该订阅链接", None);
+                return;
+            };
+            if let Ok(fetcher) = SubscriptionFetcher::new() {
+                match fetcher.fetch(&url).await {
+                    Ok(res) => {
+                        if let Err(err) = validate_candidate_profile(
+                            dirs,
+                            store,
+                            settings,
+                            *active_port,
+                            *mode,
+                            &res.body,
+                        )
+                        .await
+                        {
+                            emit.toast(
+                                ToastLevel::Error,
+                                "新订阅内容校验失败（已保留旧版）",
+                                Some(err),
+                            );
+                            return;
+                        }
+                        if let Err(e) =
+                            atomic_write_private(&dirs.profile_path(&id), res.body.as_bytes())
+                        {
+                            emit.toast(ToastLevel::Error, "写入订阅文件失败", Some(e.to_string()));
+                            return;
+                        }
+                        if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
+                            sub.node_count = res.node_count;
+                            sub.used_bytes = res.userinfo.used_bytes;
+                            sub.total_bytes = res.userinfo.total_bytes;
+                            sub.updated_label = Some("刚刚更新".into());
+                        }
+                        emit.send(BackendEvent::Subscriptions(
+                            settings.subscriptions.clone(),
+                            settings.active_subscription_id.clone(),
+                        ));
+                        if apply_settings_change(
+                            dirs,
+                            store,
+                            settings,
+                            *active_port,
+                            *mode,
+                            client,
+                            emit,
+                        )
+                        .await
+                        {
+                            emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        }
+                    }
+                    Err(e) => emit.toast(ToastLevel::Error, "更新订阅失败", Some(e.to_string())),
+                }
+            }
+        }
+        UiCommand::DeleteSubscription(id) => {
+            let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
+            settings.subscriptions.retain(|s| s.id != id);
+            let _ = std::fs::remove_file(dirs.profile_path(&id));
+            let _ = keychain.delete(&format!("subscription:{id}"));
+            if was_active {
+                settings.active_subscription_id =
+                    settings.subscriptions.first().map(|s| s.id.clone());
+            }
+            emit.send(BackendEvent::Subscriptions(
+                settings.subscriptions.clone(),
+                settings.active_subscription_id.clone(),
+            ));
+            if was_active {
+                if apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
+                    .await
+                {
+                    emit.toast(ToastLevel::Success, "已删除订阅", None);
+                }
+            } else {
+                save_settings(dirs, settings);
+                emit.toast(ToastLevel::Success, "已删除订阅", None);
+            }
+        }
+        UiCommand::RetryCore => {
+            let fx = machine.step(CoreEvent::RetryRequested);
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+            let eff = effective_settings(settings, *active_port);
+            execute_effects(
+                fx,
+                dirs,
+                store,
+                &eff,
+                *mode,
+                emit,
+                managed_core,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+            )
+            .await;
+        }
+        UiCommand::OpenLogFolder => open_directory(&dirs.logs_dir),
+        UiCommand::RevealConfigFile => reveal_in_file_manager(&dirs.config_yaml),
+        UiCommand::SaveSettings(next) => {
+            settings.theme = next.theme;
+            save_settings(dirs, settings);
+        }
+        UiCommand::Quit => {}
+    }
+}
+
+fn effective_settings(settings: &AppSettings, active_port: Port) -> AppSettings {
+    let mut eff = settings.clone();
+    eff.mixed_port = active_port;
+    eff
+}
+
+fn spawn_exit_ip_refresh(port: u16, emit: &Arc<Emitter>) {
+    let emit_c = Arc::clone(emit);
+    tokio::spawn(async move {
+        if let Some(exit) = lookup_exit_ip(port).await {
+            emit_c.send(BackendEvent::ExitIp {
+                ip: exit.ip,
+                location: exit.location_label,
+            });
+        }
+    });
+}
+
+fn expand_local_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    if let Some(rest) = unquoted.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(unquoted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DelayTestOrigin {
+    Manual,
+    Auto,
+}
+
+fn spawn_group_delay_test(
+    client: Option<&CoreClient>,
+    delay_cancel: &mut Option<CancellationToken>,
+    emit: &Arc<Emitter>,
+    group: String,
+    origin: DelayTestOrigin,
+) {
+    // Latest-wins cancellation for repeated speed-test requests.
+    if let Some(prev) = delay_cancel.take() {
+        prev.cancel();
+    }
+    let token = CancellationToken::new();
+    *delay_cancel = Some(token.clone());
+    if let Some(c) = client.cloned() {
+        let emit_c = Arc::clone(emit);
+        tokio::spawn(async move {
+            emit_c.send(BackendEvent::GroupDelayTesting {
+                group: group.clone(),
+                testing: true,
+            });
+            tokio::select! {
+                _ = token.cancelled() => {}
+                res = c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS) => {
+                    if let Err(e) = res && origin == DelayTestOrigin::Manual {
+                        emit_c.toast(ToastLevel::Error, "测速失败", Some(e.to_string()));
+                    }
+                    if let Ok(proxies) = c.proxies().await {
+                        emit_c.send(BackendEvent::Proxies(proxies));
+                    }
+                }
+            }
+            emit_c.send(BackendEvent::GroupDelayTesting {
+                group,
+                testing: false,
+            });
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_new_subscription(
+    meta: SubscriptionMeta,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &mut AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    client: &Option<CoreClient>,
+    delay_cancel: &mut Option<CancellationToken>,
+    emit: &Arc<Emitter>,
+) {
+    let id = meta.id.clone();
+    let count = meta.node_count;
+    let prev_active = settings.active_subscription_id.clone();
+    settings.subscriptions.push(meta);
+    settings.active_subscription_id = Some(id.clone());
+    if let Some(proxies) =
+        apply_settings_change_inner(dirs, store, settings, active_port, mode, client, emit).await
+    {
+        emit.send(BackendEvent::Subscriptions(
+            settings.subscriptions.clone(),
+            settings.active_subscription_id.clone(),
+        ));
+        emit.send(BackendEvent::SubscriptionImportFinished {
+            ok: true,
+            error: None,
+        });
+        emit.toast(
+            ToastLevel::Success,
+            format!("订阅已导入并启用（{count} 个节点）"),
+            None,
+        );
+        // Automatically run a latency test on the primary strategy group once nodes are loaded.
+        if let Some(snap) = proxies
+            && snap.leaf_node_count() > 0
+            && let Some(first_group) = snap.visible_groups().first().map(|g| g.name.clone())
+        {
+            spawn_group_delay_test(
+                client.as_ref(),
+                delay_cancel,
+                emit,
+                first_group,
+                DelayTestOrigin::Auto,
+            );
+        }
+    } else {
+        settings.subscriptions.retain(|s| s.id != id);
+        settings.active_subscription_id = prev_active;
+        let _ = std::fs::remove_file(dirs.profile_path(&id));
+        save_settings(dirs, settings);
+        emit.send(BackendEvent::Subscriptions(
+            settings.subscriptions.clone(),
+            settings.active_subscription_id.clone(),
+        ));
+        emit.send(BackendEvent::SubscriptionImportFinished {
+            ok: false,
+            error: Some("应用订阅配置失败".into()),
+        });
+    }
+}
+
+async fn validate_candidate_profile(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    profile_yaml: &str,
+) -> Result<(), String> {
+    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
+    let eff = effective_settings(settings, active_port);
+    let yaml =
+        build_runtime_config(&eff, mode, false, Some(profile_yaml)).map_err(|e| e.to_string())?;
+    let candidate_path = dirs.root.join("config.candidate.yaml");
+    atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+    let check = validate_config(&binary, &dirs.home_dir, &candidate_path).await;
+    let _ = std::fs::remove_file(&candidate_path);
+    check.map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restart_core_on_port(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    new_port: Port,
+    old_port: Port,
+    managed_core: &mut Option<ManagedCore>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    emit: &Arc<Emitter>,
+) -> Result<(), String> {
+    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let eff_new = effective_settings(settings, new_port);
+    let new_yaml = build_runtime_config(&eff_new, mode, false, active_sub_yaml.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let candidate_path = dirs.root.join("config.candidate.yaml");
+    atomic_write_private(&candidate_path, new_yaml.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(e) = validate_config(&binary, &dirs.home_dir, &candidate_path).await {
+        let _ = std::fs::remove_file(&candidate_path);
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_file(&candidate_path);
+
+    let prev_yaml = std::fs::read_to_string(&dirs.config_yaml).ok();
+
+    *streams = None;
+    if let Some(mut old_core) = managed_core.take() {
+        old_core.stop_gracefully().await;
+    }
+
+    atomic_write_private(&dirs.config_yaml, new_yaml.as_bytes()).map_err(|e| e.to_string())?;
+    let spawned = ManagedCore::spawn(&binary, dirs).map_err(|e| e.to_string());
+    let mut healthy = Err(String::new());
+    match spawned {
+        Ok(core) => {
+            *managed_core = Some(core);
+            if let Some(c) = client.as_ref() {
+                healthy = health_check(c, new_port.get(), Duration::from_secs(5))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+            }
+        }
+        Err(e) => {
+            healthy = Err(e);
+        }
+    }
+
+    if let Err(err) = healthy {
+        // Roll back to previous config and restart on `old_port`.
+        if let Some(mut bad) = managed_core.take() {
+            bad.stop_gracefully().await;
+        }
+        let rollback_yaml = prev_yaml.unwrap_or_else(|| {
+            let eff_old = effective_settings(settings, old_port);
+            build_runtime_config(&eff_old, mode, false, active_sub_yaml.as_deref())
+                .unwrap_or_default()
+        });
+        let _ = atomic_write_private(&dirs.config_yaml, rollback_yaml.as_bytes());
+        if let Ok(restored) = ManagedCore::spawn(&binary, dirs) {
+            *managed_core = Some(restored);
+            if let Some(c) = client.as_ref() {
+                let _ = health_check(c, old_port.get(), Duration::from_secs(5)).await;
+                *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+            }
+        }
+        return Err(err);
+    }
+
+    if let Some(c) = client.as_ref() {
+        *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+    }
+    Ok(())
+}
+
+async fn apply_settings_change(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    client: &Option<CoreClient>,
+    emit: &Arc<Emitter>,
+) -> bool {
+    apply_settings_change_inner(dirs, store, settings, active_port, mode, client, emit)
+        .await
+        .is_some()
+}
+
+async fn apply_settings_change_inner(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    client: &Option<CoreClient>,
+    emit: &Arc<Emitter>,
+) -> Option<Option<meow_desktop_model::ProxiesSnapshot>> {
+    let eff = effective_settings(settings, active_port);
+    if let Err(err) = hot_apply_config(dirs, store, &eff, mode, client).await {
+        emit.toast(ToastLevel::Error, "应用配置失败（已保留旧配置）", Some(err));
+        return None;
+    }
+    save_settings(dirs, settings);
+    let proxies = if let Some(c) = client.as_ref() {
+        refresh_snapshots(c, emit).await
+    } else {
+        None
+    };
+    Some(proxies)
+}
+
+async fn hot_apply_config(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    client: &Option<CoreClient>,
+) -> Result<(), String> {
+    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let yaml = build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let candidate_path = dirs.root.join("config.candidate.yaml");
+    atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(e) = validate_config(&binary, &dirs.home_dir, &candidate_path).await {
+        let _ = std::fs::remove_file(&candidate_path);
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_file(&candidate_path);
+
+    if let Some(c) = client.as_ref() {
+        c.reload_config_yaml(&yaml)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn connect_streams(
+    client: &CoreClient,
+    log_level: meow_desktop_model::LogLevel,
+    emit: Arc<Emitter>,
+) -> ActiveStreams {
+    let (traffic_tx, mut traffic_rx) = async_mpsc::channel(8);
+    let (memory_tx, mut memory_rx) = async_mpsc::channel(8);
+    let (conn_tx, mut conn_rx) = async_mpsc::channel(4);
+    let (log_tx, mut log_rx) = async_mpsc::channel::<LogEntry>(128);
+
+    let h_traffic = client.spawn_traffic_stream(traffic_tx);
+    let h_memory = client.spawn_memory_stream(memory_tx);
+    let h_conn = client.spawn_connections_stream(1000, conn_tx);
+    let h_logs = client.spawn_logs_stream(log_level, log_tx);
+
+    let cancel = CancellationToken::new();
+    let pump_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let mut log_batch = Vec::with_capacity(32);
+        let mut flush = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                _ = pump_cancel.cancelled() => break,
+                Some(sample) = traffic_rx.recv() => {
+                    emit.send(BackendEvent::Traffic(sample));
+                }
+                Some(mem) = memory_rx.recv() => {
+                    emit.send(BackendEvent::Memory(mem));
+                }
+                Some(conns) = conn_rx.recv() => {
+                    emit.send(BackendEvent::Connections(conns));
+                }
+                Some(entry) = log_rx.recv() => {
+                    log_batch.push(entry);
+                    if log_batch.len() >= 32 {
+                        emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
+                    }
+                }
+                _ = flush.tick() => {
+                    if !log_batch.is_empty() {
+                        emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
+                    }
+                }
+            }
+        }
+    });
+
+    ActiveStreams {
+        _traffic: h_traffic,
+        _memory: h_memory,
+        _connections: h_conn,
+        _logs: h_logs,
+        _pump_cancel: cancel,
+    }
+}
+
+async fn refresh_snapshots(
+    client: &CoreClient,
+    emit: &Arc<Emitter>,
+) -> Option<meow_desktop_model::ProxiesSnapshot> {
+    let proxies = match client.proxies().await {
+        Ok(p) => {
+            emit.send(BackendEvent::Proxies(p.clone()));
+            Some(p)
+        }
+        Err(_) => None,
+    };
+    if let Ok(rules) = client.rules().await {
+        emit.send(BackendEvent::Rules(rules));
+    }
+    if let Ok(rp) = client.rule_providers().await {
+        emit.send(BackendEvent::RuleProviders(rp));
+    }
+    if let Ok(dns) = client.dns_results(None, 256).await {
+        emit.send(BackendEvent::DnsResults(dns));
+    }
+    if let Ok(stats) = client.statistics().await {
+        emit.send(BackendEvent::Statistics(stats));
+    }
+    proxies
+}
+
+fn load_active_profile_yaml(dirs: &AppDirs, settings: &AppSettings) -> Option<String> {
+    let id = settings.active_subscription_id.as_deref()?;
+    std::fs::read_to_string(dirs.profile_path(id)).ok()
+}
+
+fn save_settings(dirs: &AppDirs, settings: &AppSettings) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+        let _ = atomic_write_public(&dirs.settings_json, &bytes);
+    }
+}
+
+fn pick_startup_port(preferred: Port, emit: &Arc<Emitter>) -> Port {
+    if is_loopback_port_free(preferred.get()) {
+        return preferred;
+    }
+    for candidate in [17890, 17893, 17894, 17895, 17896] {
+        if is_loopback_port_free(candidate)
+            && let Ok(port) = Port::try_new(candidate)
+        {
+            emit.toast(
+                ToastLevel::Info,
+                format!(
+                    "端口 {} 已被其他程序占用，本次临时使用 {candidate}",
+                    preferred.get()
+                ),
+                None,
+            );
+            return port;
+        }
+    }
+    preferred
+}
+
+fn is_loopback_port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn detect_bundled_core() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // Meow.app/Contents/MacOS/meow-desktop -> Meow.app/Contents/Resources/core/meow
+    let resources_core = exe.parent()?.parent()?.join("Resources/core/meow");
+    resources_core.is_file().then_some(resources_core)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meow_desktop_model::CoreStatus;
+
+    fn pick_free_port() -> Port {
+        let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = sock.local_addr().expect("local addr").port();
+        drop(sock);
+        Port::try_new(port).expect("ephemeral port >= 1024")
+    }
+
+    #[tokio::test]
+    async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly() {
+        if !std::path::Path::new("/opt/homebrew/bin/meow").is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+
+        let settings = AppSettings {
+            mixed_port: pick_free_port(),
+            ..AppSettings::default()
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+        let actor = tokio::spawn(run_backend(dirs.clone(), settings, cmd_rx, ev_tx, waker));
+
+        let mut saw_running = false;
+        let mut saw_caps = false;
+        let mut saw_proxies = false;
+        let mut saw_traffic = false;
+        let mut saw_dns_answer = false;
+        let mut sent_cmds = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::CoreStatus(CoreStatus::Running { version, .. }) => {
+                        let parsed = meow_desktop_model::CoreVersion::parse_api_version(&version)
+                            .expect("valid CoreVersion");
+                        assert_eq!(parsed.major, 0);
+                        assert!(parsed.minor >= 30);
+                        saw_running = true;
+                        if !sent_cmds {
+                            sent_cmds = true;
+                            cmd_tx
+                                .send(UiCommand::SetMode(OutboundMode::Global))
+                                .expect("send mode");
+                            cmd_tx
+                                .send(UiCommand::QueryDns("localhost".into()))
+                                .expect("send dns query");
+                        }
+                    }
+                    BackendEvent::Capabilities { capabilities, .. } => {
+                        assert!(capabilities.statistics);
+                        assert!(capabilities.rules_disable);
+                        assert!(capabilities.dns_results);
+                        assert!(!capabilities.dns_cache_stats);
+                        saw_caps = true;
+                    }
+                    BackendEvent::Proxies(_) => {
+                        saw_proxies = true;
+                    }
+                    BackendEvent::Traffic(_) => {
+                        saw_traffic = true;
+                    }
+                    BackendEvent::DnsQueryAnswer(ans) => {
+                        assert_eq!(ans.name, "localhost");
+                        saw_dns_answer = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_running && saw_caps && saw_proxies && saw_traffic && saw_dns_answer {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        assert!(saw_running, "backend never reported CoreStatus::Running");
+        assert!(saw_caps, "backend never probed CoreCapabilities");
+        assert!(saw_proxies, "backend never loaded /proxies snapshot");
+        assert!(
+            saw_traffic,
+            "backend never received live /traffic WebSocket sample"
+        );
+        assert!(saw_dns_answer, "backend never answered UiCommand::QueryDns");
+
+        cmd_tx.send(UiCommand::Quit).expect("send quit");
+        tokio::time::timeout(Duration::from_secs(5), actor)
+            .await
+            .expect("backend shutdown timed out")
+            .expect("backend task panicked");
+
+        assert!(
+            !dirs.pid_file.exists(),
+            "meow.pid was not cleaned up on quit"
+        );
+        assert!(
+            !dirs.control_sock.exists(),
+            "control.sock was not cleaned up on quit"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes() {
+        if !std::path::Path::new("/opt/homebrew/bin/meow").is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+
+        let port_a = pick_free_port();
+        let port_b = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port_a,
+            ..AppSettings::default()
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let actor = tokio::spawn(run_backend(dirs.clone(), settings, cmd_rx, ev_tx, waker));
+
+        // Wait for Running
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut running = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    running = true;
+                }
+            }
+            if running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(running, "core did not start");
+
+        // 1. Test real mixed-port rebinding via restart + dial check
+        cmd_tx
+            .send(UiCommand::SetMixedPort(port_b))
+            .expect("send port");
+        let port_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut port_synced = false;
+        while tokio::time::Instant::now() < port_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Config(cfg) = ev
+                    && cfg.mixed_port == port_b.get()
+                {
+                    port_synced = true;
+                }
+            }
+            if port_synced {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(port_synced, "SetMixedPort did not emit synced Config");
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port_b.get()))
+                .await
+                .is_ok(),
+            "meow did not actually bind new mixed port"
+        );
+
+        // 2. Reject invalid subscription without writing settings.json
+        cmd_tx
+            .send(UiCommand::AddProxyLinks {
+                name: "Bad".into(),
+                content: "not valid yaml or uri :::".into(),
+            })
+            .expect("send bad");
+
+        // 3. Import valid trojan:// node link, verify proxy loads, then delete it
+        cmd_tx
+            .send(UiCommand::AddProxyLinks {
+                name: "My Node".into(),
+                content: "trojan://pw@example.com:443?sni=example.com#JP%20Test".into(),
+            })
+            .expect("send valid uri");
+
+        let sub_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut imported_id: Option<String> = None;
+        let mut saw_node = false;
+        while tokio::time::Instant::now() < sub_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::Subscriptions(subs, active) => {
+                        assert!(
+                            !subs.iter().any(|s| s.name == "Bad"),
+                            "invalid profile leaked"
+                        );
+                        if let Some(sub) = subs.iter().find(|s| s.name == "My Node") {
+                            assert_eq!(sub.node_count, 1);
+                            assert_eq!(active.as_deref(), Some(sub.id.as_str()));
+                            imported_id = Some(sub.id.clone());
+                        }
+                    }
+                    BackendEvent::Proxies(p) if p.proxies.contains_key("JP Test") => {
+                        saw_node = true;
+                    }
+                    _ => {}
+                }
+            }
+            if imported_id.is_some() && saw_node {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let sub_id = imported_id.expect("valid trojan URI was not imported");
+        assert!(saw_node, "imported node JP Test did not appear in /proxies");
+
+        // 4. Delete subscription
+        cmd_tx
+            .send(UiCommand::DeleteSubscription(sub_id.clone()))
+            .expect("send delete");
+        let del_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut deleted = false;
+        while tokio::time::Instant::now() < del_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Subscriptions(subs, _) = ev
+                    && subs.is_empty()
+                {
+                    deleted = true;
+                }
+            }
+            if deleted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(deleted, "DeleteSubscription did not remove subscription");
+        assert!(!dirs.profile_path(&sub_id).exists());
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(5), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+    }
+}

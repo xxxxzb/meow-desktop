@@ -1,0 +1,173 @@
+//! Logs page: level filter + search + pause + open log folder + newest-first monospace stream.
+
+use meow_desktop_model::{LogLevel, UiCommand};
+use rune::{El, col, el, row, text};
+
+use crate::icons;
+use crate::state::UiState;
+use crate::theme::{Palette, mono, sans};
+use crate::widgets::{button_ghost, button_tonal, card, search_box, seg_container, seg_item};
+
+pub fn view(s: &UiState, p: Palette) -> El {
+    let lv = s.app.log_level_filter;
+    let level_seg = seg_container(
+        p,
+        vec![
+            seg_item("lv-all", "全部", lv.is_none(), p, |st| {
+                st.app.log_level_filter = None;
+            }),
+            seg_item("lv-dbg", "调试", lv == Some(LogLevel::Debug), p, |st| {
+                st.app.log_level_filter = Some(LogLevel::Debug);
+            }),
+            seg_item("lv-inf", "信息", lv == Some(LogLevel::Info), p, |st| {
+                st.app.log_level_filter = Some(LogLevel::Info);
+            }),
+            seg_item("lv-wrn", "警告", lv == Some(LogLevel::Warning), p, |st| {
+                st.app.log_level_filter = Some(LogLevel::Warning);
+            }),
+            seg_item("lv-err", "错误", lv == Some(LogLevel::Error), p, |st| {
+                st.app.log_level_filter = Some(LogLevel::Error);
+            }),
+        ],
+    );
+
+    let q = s.app.log_search.trim().to_ascii_lowercase();
+    let filtered: Vec<_> = s
+        .app
+        .logs
+        .iter()
+        .filter(|entry| {
+            let lv_ok = lv.is_none_or(|min| entry.level >= min);
+            let q_ok = q.is_empty()
+                || entry.message.to_ascii_lowercase().contains(&q)
+                || entry.module.to_ascii_lowercase().contains(&q);
+            lv_ok && q_ok
+        })
+        .collect();
+
+    let tools = row()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            row()
+                .flex_wrap()
+                .items_center()
+                .gap(12.0)
+                .child(level_seg)
+                .child(
+                    text(format!("显示 {} 条 · 最新在上", filtered.len()))
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(search_box(
+                    "log-search",
+                    &s.log_search_edit,
+                    "搜索日志",
+                    196.0,
+                    p,
+                    |st| &mut st.log_search_edit,
+                    |st, _| st.app.log_search = st.log_search_edit.text.clone(),
+                ))
+                .child(button_tonal(
+                    "log-pause",
+                    Some(if s.app.log_paused {
+                        &icons::PLAY
+                    } else {
+                        &icons::PAUSE
+                    }),
+                    if s.app.log_paused { "继续" } else { "暂停" },
+                    p,
+                    |st| st.app.log_paused = !st.app.log_paused,
+                ))
+                .child(button_ghost(
+                    "log-open-folder",
+                    None,
+                    "打开日志文件夹",
+                    false,
+                    false,
+                    p,
+                    |st| st.dispatch(UiCommand::OpenLogFolder),
+                )),
+        );
+
+    let rows: Vec<El> = if filtered.is_empty() {
+        vec![
+            el().w_full()
+                .py(36.0)
+                .center()
+                .child(text("暂无日志输出").font(sans(13.0, 400.0)).color(p.ink3)),
+        ]
+    } else {
+        filtered
+            .into_iter()
+            .take(150)
+            .map(|entry| {
+                let (fg, bg) = match entry.level {
+                    LogLevel::Debug => (p.ink3, p.tag_bg),
+                    LogLevel::Info => (p.info, p.info_soft),
+                    LogLevel::Warning => (p.warn, p.warn_soft),
+                    LogLevel::Error => (p.bad, p.bad_soft),
+                    LogLevel::Silent => (p.ink3, p.tag_bg),
+                };
+                let mut r = row()
+                    .key(format!("log-{}", entry.id))
+                    .w_full()
+                    .h(34.0)
+                    .px(16.0)
+                    .gap(12.0)
+                    .items_center()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+                    .child(
+                        text(if entry.timestamp.is_empty() {
+                            "—"
+                        } else {
+                            entry.timestamp.as_str()
+                        })
+                        .font(mono(11.0, 400.0))
+                        .color(p.ink3)
+                        .w(92.0),
+                    )
+                    .child(
+                        el().size(44.0, 18.0).radius(4.0).fill(bg).center().child(
+                            text(entry.level.short_tag())
+                                .font(mono(10.0, 600.0))
+                                .color(fg),
+                        ),
+                    )
+                    .child(
+                        text(&entry.module)
+                            .font(mono(11.0, 400.0))
+                            .color(p.ink3)
+                            .truncate()
+                            .w(114.0),
+                    )
+                    .child(
+                        text(&entry.message)
+                            .font(mono(12.0, 400.0))
+                            .color(p.ink2)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    );
+                if entry.level == LogLevel::Error {
+                    r = r.fill(p.bad_row);
+                }
+                r
+            })
+            .collect()
+    };
+
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(tools)
+        .child(card(p).w_full().children(rows))
+}

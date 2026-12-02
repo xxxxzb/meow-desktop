@@ -1,0 +1,245 @@
+//! Meow desktop executable: wires the Tokio backend actor, live `meow` core supervisor,
+//! platform services, and the Rune GUI without directly depending on `rune`.
+
+mod backend;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use meow_core_manager::paths::AppDirs;
+use meow_desktop_model::{AppSettings, AppState, BackendEvent, UiCommand};
+use meow_desktop_ui::{UiBridge, acquire_single_instance, is_headless_invocation, run_app};
+use tracing::{info, warn};
+
+const APP_ID: &str = "app.meow.desktop";
+const DEV_APP_ID: &str = "app.meow.desktop.dev";
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "meow_desktop=info,meow_core_manager=info,meow_core_client=info".into()
+            }),
+        )
+        .init();
+
+    // Headless Rune snapshot/script runs render scenes deterministically without touching live core or OS state.
+    if is_headless_invocation() {
+        run_app(AppState::default(), None);
+        return;
+    }
+
+    let app_id = if std::env::var_os("MEOW_DESKTOP_DEV").is_some() {
+        DEV_APP_ID
+    } else {
+        APP_ID
+    };
+    if !acquire_single_instance(app_id) {
+        info!("another Meow desktop instance is already running; exiting");
+        return;
+    }
+
+    let dirs = AppDirs::default_platform();
+    let settings = load_settings(&dirs);
+    let mut initial_state = AppState::default();
+    initial_state.port_draft = settings.mixed_port.to_string();
+    initial_state.settings = settings;
+    initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();
+
+    if std::env::var_os("MEOW_DESKTOP_DEMO").is_some() {
+        initial_state = AppState::demo_fixture(initial_state.settings.theme, false);
+        run_app(initial_state, None);
+        return;
+    }
+
+    let (bridge, shutdown) = build_live_bridge(dirs, initial_state.settings.clone());
+    run_app(initial_state, Some(bridge));
+    // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits & `--native --frames`).
+    shutdown.shutdown();
+}
+
+#[derive(Clone)]
+struct ShutdownHandle {
+    cmd_tx: mpsc::SyncSender<UiCommand>,
+    backend_started: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
+    done_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+}
+
+impl ShutdownHandle {
+    fn shutdown(&self) {
+        self.quitting.store(true, Ordering::Release);
+        let _ = self.cmd_tx.try_send(UiCommand::Quit);
+        if !self.backend_started.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.done_rx.lock()
+            && let Some(rx) = guard.take()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+        }
+    }
+}
+
+fn build_live_bridge(dirs: AppDirs, actor_settings: AppSettings) -> (UiBridge, ShutdownHandle) {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(128);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
+    let backend_started = Arc::new(AtomicBool::new(false));
+    let quitting = Arc::new(AtomicBool::new(false));
+
+    let shutdown = ShutdownHandle {
+        cmd_tx: cmd_tx.clone(),
+        backend_started: Arc::clone(&backend_started),
+        quitting: Arc::clone(&quitting),
+        done_rx: Arc::new(Mutex::new(Some(done_rx))),
+    };
+
+    let reg_slot = Arc::clone(&waker_slot);
+    let ready_waker = Arc::clone(&waker_slot);
+    let ready_started = Arc::clone(&backend_started);
+    let ready_quitting = Arc::clone(&quitting);
+    let quit_handle = shutdown.clone();
+
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: Some(Box::new(move |wake| {
+            if let Ok(mut guard) = reg_slot.lock() {
+                *guard = Some(wake);
+            }
+        })),
+        // Start Tokio runtime and `meow` core after the first frame paints so window launch stays instant.
+        on_ready: Some(Box::new(move || {
+            if ready_quitting.load(Ordering::Acquire) {
+                return;
+            }
+            ready_started.store(true, Ordering::Release);
+            let spawn_res = std::thread::Builder::new()
+                .name("meow-backend-rt".into())
+                .spawn(move || {
+                    if let Err(err) = dirs.ensure_layout() {
+                        warn!(error = %err, "failed to create app data directory");
+                    }
+                    match tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .thread_name("meow-backend")
+                        .build()
+                    {
+                        Ok(rt) => {
+                            rt.block_on(backend::run_backend(
+                                dirs,
+                                actor_settings,
+                                cmd_rx,
+                                ev_tx,
+                                ready_waker,
+                            ));
+                            rt.shutdown_timeout(Duration::from_secs(2));
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to create tokio runtime");
+                        }
+                    }
+                    let _ = done_tx.try_send(());
+                });
+            if let Err(err) = spawn_res {
+                warn!(error = %err, "failed to spawn backend thread");
+                ready_started.store(false, Ordering::Release);
+            }
+        })),
+        // Invoked from AppKit `applicationWillTerminate:` (non-unwinding FFI); must never call Tokio directly.
+        on_quit: Some(Box::new(move || {
+            quit_handle.shutdown();
+        })),
+    };
+
+    (bridge, shutdown)
+}
+
+fn load_settings(dirs: &AppDirs) -> AppSettings {
+    if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+        && let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw)
+    {
+        return parsed;
+    }
+    let mut defaults = AppSettings::default();
+    if std::env::var_os("MEOW_DESKTOP_DEV").is_some() {
+        defaults.mixed_port = meow_desktop_model::Port::DEV_MIXED;
+    }
+    defaults
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meow_desktop_model::Port;
+
+    fn pick_free_port() -> Port {
+        let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = sock.local_addr().expect("local addr").port();
+        drop(sock);
+        Port::try_new(port).expect("ephemeral port >= 1024")
+    }
+
+    #[test]
+    fn on_quit_from_non_tokio_main_thread_stops_backend_without_panicking() {
+        if !std::path::Path::new("/opt/homebrew/bin/meow").is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        let settings = AppSettings {
+            mixed_port: pick_free_port(),
+            ..AppSettings::default()
+        };
+
+        let (mut bridge, shutdown) = build_live_bridge(dirs.clone(), settings);
+        // Simulate Rune launching backend in `on_ready` on the main thread (no Tokio context).
+        bridge.on_ready.take().expect("on_ready")();
+
+        // Wait until core starts so quit exercises real core teardown.
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut running = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(BackendEvent::CoreStatus(meow_desktop_model::CoreStatus::Running {
+                ..
+            })) = bridge.event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                running = true;
+                break;
+            }
+        }
+        assert!(running, "backend did not reach Running state via on_ready");
+
+        // Call on_quit AND post-run shutdown on a plain non-Tokio thread to prove idempotence and zero panic.
+        let on_quit = bridge.on_quit.take().expect("on_quit");
+        on_quit();
+        shutdown.shutdown();
+
+        assert!(
+            !dirs.pid_file.exists(),
+            "meow.pid left behind after on_quit"
+        );
+        assert!(
+            !dirs.control_sock.exists(),
+            "control.sock left behind after on_quit"
+        );
+    }
+
+    #[test]
+    fn on_quit_before_on_ready_returns_immediately() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        let (mut bridge, shutdown) = build_live_bridge(dirs, AppSettings::default());
+
+        let start = std::time::Instant::now();
+        bridge.on_quit.take().expect("on_quit")();
+        shutdown.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "on_quit blocked when backend had not started"
+        );
+    }
+}

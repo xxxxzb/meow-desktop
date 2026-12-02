@@ -1,0 +1,507 @@
+//! Reusable precision-instrument widgets: cards, champagne switch, segmented controls, pills,
+//! signal meters, search boxes, buttons, and error toasts.
+
+use meow_desktop_model::ToastLevel;
+use rune::{Color, Cursor, El, Icon, Shadow, TextEdit, col, el, icon, row, text, text_input};
+
+use crate::icons;
+use crate::state::UiState;
+use crate::theme::{Palette, R_LG, R_MD, R_SM, mono, sans};
+
+pub fn card(p: Palette) -> El {
+    let mut c = col()
+        .radius(R_LG)
+        .gradient(p.card_top, p.card_bot)
+        .border(1.0, p.line)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: p.hl,
+            inset: true,
+        });
+    if let Some(sh) = p.card_shadow {
+        c = c.box_shadow(sh);
+    }
+    c
+}
+
+pub fn brand_mark(p: Palette, size: f32) -> El {
+    el().size(size, size)
+        .radius(if size >= 28.0 { 8.0 } else { 7.0 })
+        .gradient(p.brand_top(), p.brand_bot())
+        .center()
+        .child(icon(&icons::BRAND_M, size * 0.62).color(p.brand_stroke()))
+}
+
+pub fn switch_control(
+    key: impl Into<String>,
+    on: bool,
+    compact: bool,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let (w, h, knob) = if compact {
+        (26.0, 15.0, 11.0)
+    } else {
+        (32.0, 18.0, 14.0)
+    };
+    let left = if on { w - knob - 2.0 } else { 2.0 };
+    el().key(key)
+        .role("switch")
+        .checked(on)
+        .size(w, h)
+        .radius(h * 0.5)
+        .fill(if on { p.accent_fill } else { p.switch_off })
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(
+            el().size(knob, knob)
+                .radius(knob * 0.5)
+                .fill(if on { p.knob_on } else { p.knob })
+                .absolute(left, 2.0)
+                .shadow(1.0, 2.0, Color::BLACK.alpha(0.28)),
+        )
+}
+
+pub fn seg_container(p: Palette, items: Vec<El>) -> El {
+    row()
+        .padding(2.0)
+        .radius(8.0)
+        .fill(p.seg_bg)
+        .border(1.0, p.line)
+        .children(items)
+}
+
+pub fn seg_item(
+    key: impl Into<String>,
+    label: &str,
+    active: bool,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut b = el()
+        .key(key)
+        .h(26.0)
+        .px(12.0)
+        .radius(6.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(sans(12.0, 500.0))
+                .color(if active { p.ink } else { p.ink2 }),
+        );
+    if active {
+        b = b.fill(p.seg_on).shadow(
+            1.0,
+            2.0,
+            Color::BLACK.alpha(if p.dark { 0.35 } else { 0.12 }),
+        );
+    } else {
+        b = b.hover(p.nav_hover);
+    }
+    b
+}
+
+pub fn pill(label: impl Into<String>, fg: Color, bg: Color, is_mono: bool) -> El {
+    let font = if is_mono {
+        mono(11.0, 500.0)
+    } else {
+        sans(11.0, 500.0)
+    };
+    el().h(22.0)
+        .px(8.0)
+        .radius(11.0)
+        .fill(bg)
+        .center()
+        .child(text(label).font(font).color(fg))
+}
+
+pub fn tag(label: impl Into<String>, p: Palette) -> El {
+    el().h(20.0)
+        .px(6.0)
+        .radius(5.0)
+        .fill(p.tag_bg)
+        .border(1.0, p.line)
+        .center()
+        .child(text(label).font(sans(11.0, 400.0)).color(p.ink2))
+}
+
+pub fn country_badge_box(code: &str, accented: bool, large: bool, p: Palette) -> El {
+    let (w, h, fs, r) = if large {
+        (36.0, 26.0, 12.0, 6.0)
+    } else {
+        (26.0, 18.0, 10.0, 4.0)
+    };
+    el().size(w, h)
+        .radius(r)
+        .fill(if accented { p.accent_soft } else { p.tag_bg })
+        .border(1.0, if accented { p.accent_line } else { p.line2 })
+        .center()
+        .child(
+            text(code)
+                .font(mono(fs, 600.0))
+                .color(if accented { p.accent } else { p.ink2 }),
+        )
+}
+
+pub fn button_primary(
+    key: impl Into<String>,
+    ic: Option<&'static Icon>,
+    label: &str,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut inner = row().items_center().gap(6.0);
+    if let Some(ic) = ic {
+        inner = inner.child(icon(ic, 14.0).color(p.accent_ink));
+    }
+    inner = inner.child(text(label).font(sans(12.0, 500.0)).color(p.accent_ink));
+    el().key(key)
+        .h(28.0)
+        .px(12.0)
+        .radius(7.0)
+        .fill(p.accent_fill)
+        .hover(p.accent_2)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_press)
+        .child(inner)
+}
+
+pub fn button_tonal(
+    key: impl Into<String>,
+    ic: Option<&'static Icon>,
+    label: &str,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut inner = row().items_center().gap(6.0);
+    if let Some(ic) = ic {
+        inner = inner.child(icon(ic, 14.0).color(p.ink2));
+    }
+    inner = inner.child(text(label).font(sans(12.0, 500.0)).color(p.ink));
+    el().key(key)
+        .h(28.0)
+        .px(12.0)
+        .radius(7.0)
+        .fill(p.tag_bg)
+        .border(1.0, p.line2)
+        .hover(p.nav_active)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_press)
+        .child(inner)
+}
+
+pub fn button_ghost(
+    key: impl Into<String>,
+    ic: Option<&'static Icon>,
+    label: &str,
+    active: bool,
+    danger: bool,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let fg = if danger {
+        p.bad
+    } else if active {
+        p.accent
+    } else {
+        p.ink2
+    };
+    let mut inner = row().items_center().gap(6.0);
+    if let Some(ic) = ic {
+        inner = inner.child(icon(ic, 14.0).color(fg));
+    }
+    inner = inner.child(text(label).font(sans(12.0, 500.0)).color(fg));
+    let mut b = el()
+        .key(key)
+        .h(28.0)
+        .px(10.0)
+        .radius(7.0)
+        .hover(p.nav_hover)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_press)
+        .child(inner);
+    if active {
+        b = b.fill(p.accent_soft).border(1.0, p.accent_line);
+    }
+    b
+}
+
+pub fn chip(
+    key: impl Into<String>,
+    label: &str,
+    count: Option<usize>,
+    active: bool,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut content =
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(
+                text(label)
+                    .font(sans(12.0, 500.0))
+                    .color(if active { p.ink } else { p.ink2 }),
+            );
+    if let Some(c) = count {
+        content = content.child(text(c.to_string()).font(mono(11.0, 400.0)).color(p.ink3));
+    }
+    el().key(key)
+        .h(26.0)
+        .px(10.0)
+        .radius(13.0)
+        .fill(if active {
+            p.chip_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, if active { p.line3 } else { p.line2 })
+        .hover(p.nav_hover)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_press)
+        .child(content)
+}
+
+pub fn search_box(
+    key: impl Into<String>,
+    edit: &TextEdit,
+    placeholder: &str,
+    width: f32,
+    p: Palette,
+    edit_access: fn(&mut UiState) -> &mut TextEdit,
+    on_change: fn(&mut UiState, &mut rune::Tx),
+) -> El {
+    row()
+        .h(28.0)
+        .w(width)
+        .px(10.0)
+        .radius(7.0)
+        .clip_rounded(7.0)
+        .fill(p.field_bg)
+        .border(1.0, p.line)
+        .items_center()
+        .gap(8.0)
+        .child(icon(&icons::SEARCH, 13.0).color(p.ink3))
+        .child(
+            text_input(edit, sans(12.0, 400.0))
+                .key(key)
+                .single_line()
+                .grow(1.0)
+                .shrink()
+                .color(p.ink)
+                .placeholder(placeholder, p.ink3)
+                .on_edit(edit_access)
+                .on_input_change(on_change),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .border(1.0, p.line2)
+                .child(text("⌘F").font(mono(10.0, 400.0)).color(p.ink3)),
+        )
+}
+
+/// Four-bar signal strength meter + colored latency readout (`<100ms` good, `<180ms` warn, else bad).
+pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: Palette) -> El {
+    let (label, color, lit_bars) = if testing {
+        ("测速中".into(), p.ink3, 2usize)
+    } else if let Some(ms) = delay_ms {
+        let (c, bars) = if ms < 100 {
+            (p.good, 4)
+        } else if ms < 180 {
+            (p.warn, 3)
+        } else {
+            (p.bad, 2)
+        };
+        (format!("{ms} ms"), c, bars)
+    } else {
+        ("超时".into(), p.ink3, 0)
+    };
+
+    let bars: Vec<El> = [4.0, 6.0, 8.0, 10.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| {
+            el().size(3.0, h)
+                .radius(1.0)
+                .fill(if i < lit_bars { color } else { p.switch_off })
+        })
+        .collect();
+
+    row()
+        .items_center()
+        .gap(8.0)
+        .child(text(label).font(mono(12.0, 400.0)).color(color))
+        .child(row().items_end().gap(2.0).h(10.0).children(bars))
+}
+
+pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: Palette) -> El {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fill_w = (width * clamped).max(if clamped > 0.0 { 2.0 } else { 0.0 });
+    el().size(width, 4.0).radius(2.0).fill(p.bar_track).child(
+        el().size(fill_w, 4.0).radius(2.0).fill(if muted {
+            p.ink3.alpha(0.55)
+        } else {
+            p.accent_fill
+        }),
+    )
+}
+
+/// Full-width fluid progress bar that scales cleanly to its container at any window size.
+pub fn progress_bar_fluid(ratio: f32, muted: bool, p: Palette) -> El {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fill_color = if muted {
+        p.ink3.alpha(0.55)
+    } else {
+        p.accent_fill
+    };
+    let mut track = el().w_full().h(4.0).radius(2.0).fill(p.bar_track);
+    if clamped > 0.0 {
+        track = track.child(
+            el().w_frac(clamped.max(0.015))
+                .h(4.0)
+                .radius(2.0)
+                .fill(fill_color),
+        );
+    }
+    track
+}
+
+pub fn app_avatar(letter: &str, app_name: &str, size: f32, p: Palette) -> El {
+    el().size(size, size)
+        .radius(if size >= 32.0 { 9.0 } else { R_SM })
+        .fill(p.app_badge_color(app_name))
+        .border(1.0, Color::WHITE.alpha(0.14))
+        .center()
+        .child(
+            text(letter)
+                .font(sans(if size >= 32.0 { 13.0 } else { 10.0 }, 600.0))
+                .color(Color::WHITE),
+        )
+}
+
+pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
+    let toast = s.app.toast.as_ref()?;
+    let dot_color = match toast.level {
+        ToastLevel::Info => p.info,
+        ToastLevel::Success => p.good,
+        ToastLevel::Error => p.bad,
+    };
+    let mut body = col()
+        .key("toast-card")
+        .w(380.0)
+        .padding(14.0)
+        .gap(8.0)
+        .radius(R_MD)
+        .fill(p.pop)
+        .border(1.0, p.line2)
+        .shadow(
+            10.0,
+            28.0,
+            Color::BLACK.alpha(if p.dark { 0.55 } else { 0.18 }),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+                .child(
+                    text(&toast.title)
+                        .font(sans(13.0, 500.0))
+                        .color(p.ink)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key("toast-close")
+                        .size(22.0, 22.0)
+                        .radius(5.0)
+                        .hover(p.nav_hover)
+                        .cursor(Cursor::Pointer)
+                        .center()
+                        .on_press(|st: &mut UiState| {
+                            st.app.toast = None;
+                            st.toast_shown_at = None;
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),
+                ),
+        );
+    if let Some(detail) = &toast.detail {
+        if s.app.toast_details_open {
+            let copy_text = detail.clone();
+            body = body
+                .child(
+                    el().w_full()
+                        .padding(8.0)
+                        .radius(6.0)
+                        .fill(p.field_bg)
+                        .border(1.0, p.line)
+                        .child(
+                            text(detail)
+                                .font(mono(11.0, 400.0))
+                                .color(p.ink2)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(
+                            el().key("toast-copy")
+                                .px(6.0)
+                                .py(2.0)
+                                .cursor(Cursor::Pointer)
+                                .on_press_tx(move |_: &mut UiState, tx| {
+                                    tx.copy(copy_text.clone());
+                                })
+                                .child(text("复制详情").font(sans(11.0, 500.0)).color(p.ink2)),
+                        )
+                        .child(
+                            el().key("toast-collapse")
+                                .px(6.0)
+                                .py(2.0)
+                                .cursor(Cursor::Pointer)
+                                .on_press(|st: &mut UiState| st.app.toast_details_open = false)
+                                .child(text("收起").font(sans(11.0, 500.0)).color(p.accent)),
+                        ),
+                );
+        } else {
+            body = body.child(
+                row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(detail)
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        el().key("toast-more")
+                            .px(6.0)
+                            .py(2.0)
+                            .cursor(Cursor::Pointer)
+                            .on_press(|st: &mut UiState| st.app.toast_details_open = true)
+                            .child(text("详情").font(sans(11.0, 500.0)).color(p.accent)),
+                    ),
+            );
+        }
+    }
+    Some(body)
+}

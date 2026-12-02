@@ -1,0 +1,16 @@
+//! Platform integrations: safe macOS system proxy, OS keychain credentials, login item,
+//! Finder reveal/open helpers, and privacy-safe exit IP lookup.
+
+pub mod exit_ip;
+pub mod finder;
+pub mod keychain;
+pub mod login_item;
+pub mod sysproxy;
+
+pub use exit_ip::{ExitIpLookup, lookup_exit_ip};
+pub use finder::{open_directory, reveal_in_file_manager};
+pub use keychain::{CredentialStore, InMemoryCredentialStore, KeychainError, PlatformKeychain};
+pub use login_item::{LoginItemError, set_launch_at_login};
+pub use sysproxy::{
+    MacSystemProxy, SystemProxyBackend, SystemProxyError, SystemProxyService, parse_scutil_proxy,
+};

@@ -10,6 +10,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ "$(uname -s)" == "Darwin" && -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+  export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+fi
+
 REPORT=false
 PUSH=false
 CONTEXT="${CI_STATUS_CONTEXT:-local-ci}"

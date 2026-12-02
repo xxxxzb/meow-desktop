@@ -7,6 +7,7 @@ Navigation and theme let a user switch across all seven desktop pages (Overview,
 - `nav-sidebar` switches pages when clicking `nav-Overview`, `nav-Proxies`, `nav-Connections`, `nav-Rules`, `nav-Dns`, `nav-Logs`, and `nav-Settings`.
 - `nav-shortcuts` switches pages via `Cmd+1` through `Cmd+7` (and `Cmd+,` for Settings).
 - `theme-toggle` toggles the active theme via toolbar button `tb-theme` and re-renders the active page in the new palette.
+- `overview-dual-memory` displays combined memory total (`ov-mem-total`), combined peak (`ov-mem-peak`), and client (`ov-mem-client`) + core (`ov-mem-core`) breakdown inside the 292pt Overview stats column (`ov-mem-cell`) cleanly across `1280x820` and `960x640` in dark and light themes.
 - `chrome-clearance` keeps sidebar and toolbar controls clear of macOS traffic lights (`--chrome`).
 
 ## How to get to it (user POV)
@@ -22,7 +23,7 @@ Preconditions:
 - `verify-meow.sh doctor` reports `READY`.
 - Scratch directory `/tmp/meow-verify-$RUN_ID` exists.
 
-- **Capture baseline Overview.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature navigation --scene overview --label before-overview --chrome`. Verify `page-Overview` is present: `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/navigation/before-overview.tree.json" --present page-Overview --present nav-Proxies --present tb-theme`.
+- **Capture baseline Overview (dark & light, 1280x820 & 960x640) and dual-memory keys.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature navigation --scene overview --label before-overview --chrome` (and repeat for `--scene overview-light`, plus `--size 960x640` and `--crop ov-mem-cell`). Verify Overview and dual-memory keys are present: `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/navigation/before-overview.tree.json" --present page-Overview --present nav-Proxies --present tb-theme --present ov-mem-cell --present ov-mem-total --present ov-mem-peak --present ov-mem-client --present ov-mem-core`.
 - **Click sidebar to Proxies and toggle theme.** Write `/tmp/meow-verify-$RUN_ID/nav-and-theme.json` containing `[{"t": 0.1, "type": "tap", "key": "nav-Proxies"}, {"t": 0.3, "type": "tap", "key": "tb-theme"}, {"t": 0.5, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature navigation --scene overview --label after-proxies-light --script "/tmp/meow-verify-$RUN_ID/nav-and-theme.json" --at mark:end --chrome`.
 - **Verify state transition.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/navigation/after-proxies-light.tree.json" --present page-Proxies --present px-test --absent page-Overview`.
 - **Verify keyboard shortcut to Settings.** Write `/tmp/meow-verify-$RUN_ID/cmd-settings.json` containing `[{"t": 0.1, "type": "key", "name": ",", "cmd": true}, {"t": 0.3, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature navigation --scene overview --label after-cmd-settings --script "/tmp/meow-verify-$RUN_ID/cmd-settings.json" --at mark:end`. Assert `page-Settings` and `theme-深色` are present.

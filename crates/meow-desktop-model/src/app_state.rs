@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::api::{
     ConnectionEntry, ConnectionMetadata, ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot,
-    DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry, MemorySample, ProxiesSnapshot,
-    ProxyNode, RuleEntry, RuleExtra, RuleProviderEntry, RuleProvidersSnapshot, RulesSnapshot,
-    StatisticsSnapshot, TrafficSample,
+    DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry, ProcessMemorySnapshot,
+    ProxiesSnapshot, ProxyNode, RuleEntry, RuleExtra, RuleProviderEntry, RuleProvidersSnapshot,
+    RulesSnapshot, StatisticsSnapshot, TrafficSample,
 };
 use crate::core_machine::CoreStatus;
 use crate::format::{classify_region, country_badge, is_fake_ip};
@@ -158,7 +158,7 @@ pub enum BackendEvent {
         dns_stats: Option<DnsCacheStats>,
     },
     Traffic(TrafficSample),
-    Memory(MemorySample),
+    ProcessMemory(ProcessMemorySnapshot),
     Statistics(StatisticsSnapshot),
     Proxies(ProxiesSnapshot),
     GroupDelayTesting {
@@ -213,7 +213,8 @@ pub struct AppState {
     pub down_history: VecDeque<u64>,
     pub up_history: VecDeque<u64>,
     pub traffic_window: TrafficWindow,
-    pub memory_inuse_bytes: u64,
+    pub client_memory_bytes: Option<u64>,
+    pub core_memory_bytes: Option<u64>,
     pub memory_peak_bytes: u64,
     pub uptime_secs: u64,
 
@@ -290,7 +291,8 @@ impl Default for AppState {
             down_history: VecDeque::from(vec![0; 60]),
             up_history: VecDeque::from(vec![0; 60]),
             traffic_window: TrafficWindow::Seconds60,
-            memory_inuse_bytes: 0,
+            client_memory_bytes: None,
+            core_memory_bytes: None,
             memory_peak_bytes: 0,
             uptime_secs: 0,
             proxies: ProxiesSnapshot::default(),
@@ -346,6 +348,9 @@ impl AppState {
                 {
                     self.core_compatibility = v.compatibility();
                 }
+                if !status.is_running() {
+                    self.core_memory_bytes = None;
+                }
                 self.core_status = status;
             }
             BackendEvent::Capabilities {
@@ -376,11 +381,14 @@ impl AppState {
                     self.uptime_secs = self.uptime_secs.saturating_add(1);
                 }
             }
-            BackendEvent::Memory(mem) => {
-                self.memory_inuse_bytes = mem.inuse;
-                if mem.inuse > self.memory_peak_bytes {
-                    self.memory_peak_bytes = mem.inuse;
-                }
+            BackendEvent::ProcessMemory(mem) => {
+                self.client_memory_bytes = mem.client_bytes;
+                self.core_memory_bytes = if self.core_status.is_running() {
+                    mem.core_bytes
+                } else {
+                    None
+                };
+                self.update_memory_peak();
             }
             BackendEvent::Statistics(stats) => {
                 if stats.download_total > 0 {
@@ -429,12 +437,6 @@ impl AppState {
                 }
                 if snap.upload_total > 0 {
                     self.session_up_bytes = snap.upload_total;
-                }
-                if snap.memory > 0 {
-                    self.memory_inuse_bytes = snap.memory;
-                    if snap.memory > self.memory_peak_bytes {
-                        self.memory_peak_bytes = snap.memory;
-                    }
                 }
                 if let Some(sel) = &self.selected_conn_id
                     && !snap.connections.iter().any(|c| &c.id == sel)
@@ -538,6 +540,27 @@ impl AppState {
     pub fn is_taking_over_traffic(&self) -> bool {
         self.core_status.is_running()
             && (self.system_proxy.is_ours() || self.tun_status.is_active())
+    }
+
+    /// Combined live memory usage in bytes (client + supervised core when running).
+    #[must_use]
+    pub fn total_memory_bytes(&self) -> u64 {
+        self.client_memory_bytes
+            .unwrap_or(0)
+            .saturating_add(self.core_memory_bytes.unwrap_or(0))
+    }
+
+    /// Whether at least one of client or core memory has a live sample.
+    #[must_use]
+    pub fn has_memory_sample(&self) -> bool {
+        self.client_memory_bytes.is_some() || self.core_memory_bytes.is_some()
+    }
+
+    fn update_memory_peak(&mut self) {
+        let total = self.total_memory_bytes();
+        if total > self.memory_peak_bytes {
+            self.memory_peak_bytes = total;
+        }
     }
 
     #[must_use]
@@ -796,8 +819,9 @@ impl AppState {
         state.uptime_secs = 3 * 3600 + 12 * 60 + 49;
         state.session_down_bytes = 3_446_711_255;
         state.session_up_bytes = 432_013_312;
-        state.memory_inuse_bytes = 40_475_033;
-        state.memory_peak_bytes = 54_630_809;
+        state.client_memory_bytes = Some(94_162_125);
+        state.core_memory_bytes = Some(9_227_469);
+        state.memory_peak_bytes = 117_440_512;
         state.exit_ip = Some("203.0.113.24".into());
         state.exit_location = Some("日本 · 东京".into());
         state.capabilities = CoreCapabilities {
@@ -1038,7 +1062,7 @@ impl AppState {
         state.connections = ConnectionsSnapshot {
             upload_total: state.session_up_bytes,
             download_total: state.session_down_bytes,
-            memory: state.memory_inuse_bytes,
+            memory: state.core_memory_bytes.unwrap_or(0),
             connections: conn_defs
                 .into_iter()
                 .map(
@@ -1367,6 +1391,120 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::settings::{PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind};
+
+    fn running_status(pid: Option<u32>) -> CoreStatus {
+        CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid,
+            started_at_unix: 1_764_640_000,
+            under_helper: false,
+        }
+    }
+
+    #[test]
+    fn dual_memory_tracks_combined_total_and_monotonic_peak_across_core_lifecycle() {
+        let mut state = AppState::default();
+        assert!(!state.has_memory_sample());
+        assert_eq!(state.total_memory_bytes(), 0);
+        assert_eq!(state.memory_peak_bytes, 0);
+
+        // Before core runs: client memory updates live, core memory stays None even if payload is Some.
+        state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(80_000_000),
+            core_bytes: Some(12_000_000),
+        }));
+        assert!(state.has_memory_sample());
+        assert_eq!(state.client_memory_bytes, Some(80_000_000));
+        assert_eq!(state.core_memory_bytes, None);
+        assert_eq!(state.total_memory_bytes(), 80_000_000);
+        assert_eq!(state.memory_peak_bytes, 80_000_000);
+        assert!(state.memory_peak_bytes >= state.total_memory_bytes());
+
+        // Core starts running: combined total and peak include both client + core.
+        state.apply_event(BackendEvent::CoreStatus(running_status(Some(4242))));
+        state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(90_000_000),
+            core_bytes: Some(10_000_000),
+        }));
+        assert_eq!(state.client_memory_bytes, Some(90_000_000));
+        assert_eq!(state.core_memory_bytes, Some(10_000_000));
+        assert_eq!(state.total_memory_bytes(), 100_000_000);
+        assert_eq!(state.memory_peak_bytes, 100_000_000);
+
+        // Subsequent drop preserves peak >= current.
+        state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(85_000_000),
+            core_bytes: Some(8_000_000),
+        }));
+        assert_eq!(state.total_memory_bytes(), 93_000_000);
+        assert_eq!(state.memory_peak_bytes, 100_000_000);
+        assert!(state.memory_peak_bytes >= state.total_memory_bytes());
+
+        // Core crashes into Backoff: core memory clears immediately, client memory stays live, peak holds.
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Backoff {
+            attempt: 1,
+            wait_secs: 1,
+            reason: "exit".into(),
+        }));
+        assert_eq!(state.core_memory_bytes, None);
+        assert_eq!(state.client_memory_bytes, Some(85_000_000));
+        assert_eq!(state.total_memory_bytes(), 85_000_000);
+        assert_eq!(state.memory_peak_bytes, 100_000_000);
+
+        // Client grows above old combined peak even while core is stopped.
+        state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(110_000_000),
+            core_bytes: None,
+        }));
+        assert_eq!(state.total_memory_bytes(), 110_000_000);
+        assert_eq!(state.memory_peak_bytes, 110_000_000);
+        assert!(state.memory_peak_bytes >= state.total_memory_bytes());
+    }
+
+    #[test]
+    fn connections_snapshot_memory_does_not_clobber_dual_phys_footprint() {
+        let mut state = AppState::default();
+        state.apply_event(BackendEvent::CoreStatus(running_status(Some(4242))));
+        state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(94_162_125),
+            core_bytes: Some(9_227_469),
+        }));
+
+        state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            upload_total: 100,
+            download_total: 200,
+            memory: 250_000_000,
+            connections: Vec::new(),
+        }));
+
+        assert_eq!(state.client_memory_bytes, Some(94_162_125));
+        assert_eq!(state.core_memory_bytes, Some(9_227_469));
+        assert_eq!(state.memory_peak_bytes, 94_162_125 + 9_227_469);
+    }
+
+    #[test]
+    fn demo_fixture_provides_deterministic_dual_memory_with_valid_peak() {
+        let state = AppState::demo_fixture(ThemePreference::Dark, false);
+        assert!(state.client_memory_bytes.is_some_and(|b| b > 0));
+        assert!(state.core_memory_bytes.is_some_and(|b| b > 0));
+        assert!(state.memory_peak_bytes >= state.total_memory_bytes());
+        assert_eq!(
+            crate::format::format_bytes(state.total_memory_bytes()),
+            "98.6 MB"
+        );
+        assert_eq!(
+            crate::format::format_bytes(state.client_memory_bytes.unwrap_or(0)),
+            "89.8 MB"
+        );
+        assert_eq!(
+            crate::format::format_bytes(state.core_memory_bytes.unwrap_or(0)),
+            "8.8 MB"
+        );
+        assert_eq!(
+            crate::format::format_bytes(state.memory_peak_bytes),
+            "112 MB"
+        );
+    }
 
     #[test]
     fn sysproxy_events_track_active_port_and_takeover_prompt_lifecycle() {

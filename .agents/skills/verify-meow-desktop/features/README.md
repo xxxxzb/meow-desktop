@@ -25,7 +25,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Capture before and after (or the user action and resulting state), not only the final screen.
 - UI proof includes both the `.tree.json` accessibility snapshot and the `.png` screenshot (visually inspected).
-- Full-stack `live-e2e` proof confirms real UI status `内核运行中`, renders `.png` + `.tree.json`, and verifies `meow.pid` and `control.sock` are cleanly removed on exit.
+- Full-stack `live-e2e` proof confirms real UI status `内核运行中`, renders `.png` + `.tree.json`, and verifies `meow.pid` and `controller.sock` are cleanly removed on exit.
 - Backend proof includes the full command transcript (`transcript.log`) with exit code `0`.
 - If `live-backend` reports a skipped test because no `meow` binary is installed, report the skip explicitly rather than claiming it passed.
 - Record the feature ID and entry point used with every artifact.

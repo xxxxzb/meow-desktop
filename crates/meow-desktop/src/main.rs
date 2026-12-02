@@ -348,7 +348,7 @@ mod tests {
         );
         assert!(
             !dirs.control_sock.exists(),
-            "control.sock left behind after on_quit"
+            "controller.sock left behind after on_quit"
         );
     }
 
@@ -364,6 +364,44 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "on_quit blocked when backend had not started"
+        );
+    }
+
+    #[test]
+    fn verify_meow_live_e2e_checks_actual_pid_and_control_sock_names() {
+        let dirs = AppDirs::from_root(PathBuf::from("/tmp/meow-check"));
+        let pid_name = dirs
+            .pid_file
+            .file_name()
+            .and_then(OsStr::to_str)
+            .expect("pid filename");
+        let sock_name = dirs
+            .control_sock
+            .file_name()
+            .and_then(OsStr::to_str)
+            .expect("control socket filename");
+
+        let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .join(".agents/skills/verify-meow-desktop/scripts/verify-meow.sh");
+        let script = std::fs::read_to_string(&script_path).expect("read verify-meow.sh");
+
+        let expected_pid = format!("${{data_dir}}/{pid_name}");
+        let expected_sock = format!("${{data_dir}}/{sock_name}");
+        assert!(
+            script.contains(&expected_pid),
+            "verify-meow.sh must check stale pid file '{expected_pid}'"
+        );
+        assert!(
+            script.contains(&expected_sock),
+            "verify-meow.sh must check stale socket '{expected_sock}'"
+        );
+        assert!(
+            !script.contains("control.sock"),
+            "verify-meow.sh still references stale name 'control.sock'"
         );
     }
 }

@@ -1915,7 +1915,7 @@ mod tests {
         );
         assert!(
             !dirs.control_sock.exists(),
-            "control.sock was not cleaned up on quit"
+            "controller.sock was not cleaned up on quit"
         );
     }
 

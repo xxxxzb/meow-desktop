@@ -344,8 +344,8 @@ JSON
     "$BIN" --realtime --script "$script_file" --at "$at_time" \
     --tree "$tree_out" --snap "$snap_out" --chrome >"$log_out" 2>&1
 
-  if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/control.sock" ]]; then
-    echo "[live-e2e] FAIL: stale meow.pid or control.sock left in ${data_dir}" >&2
+  if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" ]]; then
+    echo "[live-e2e] FAIL: stale meow.pid or controller.sock left in ${data_dir}" >&2
     ls -la "$data_dir" >&2
     exit 1
   fi

@@ -21,7 +21,10 @@ pub use app_state::{
     RuleHitSummary, ToastLevel, ToastNotice, UiCommand,
 };
 pub use core_machine::{CoreEffect, CoreEvent, CoreMachine, CoreStatus, UpgradeStage};
-pub use settings::{AppSettings, SubscriptionKind, SubscriptionMeta, SystemProxyState, TunStatus};
+pub use settings::{
+    AppSettings, PAC_AUTO_CONFIG_ENDPOINT, SubscriptionKind, SubscriptionMeta,
+    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
+};
 pub use types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
     Port, ProxySort, RegionCode, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,

@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meow_desktop_model::{
-    AppState, Page, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyState,
+    AppState, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProxiesSnapshot, ProxyNode, RegionCode,
+    RegionFilter, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
     ThemePreference, UiCommand,
 };
 use rune::{
@@ -125,6 +126,42 @@ static SCENES: &[SceneSpec] = &[
     ("settings-light", |s| {
         load_scene(s, Page::Settings, ThemePreference::Light, false)
     }),
+    ("settings-other-app", |s| {
+        load_sysproxy_conflict_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            false,
+            false,
+        )
+    }),
+    ("settings-other-app-light", |s| {
+        load_sysproxy_conflict_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Light,
+            false,
+            false,
+            false,
+        )
+    }),
+    ("settings-takeover", |s| {
+        load_sysproxy_conflict_scene(s, Page::Settings, ThemePreference::Dark, false, true, false)
+    }),
+    ("settings-takeover-light", |s| {
+        load_sysproxy_conflict_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Light,
+            false,
+            true,
+            false,
+        )
+    }),
+    ("settings-takeover-pac", |s| {
+        load_sysproxy_conflict_scene(s, Page::Settings, ThemePreference::Dark, false, true, true)
+    }),
     ("menubar", |s| {
         load_scene(s, Page::Overview, ThemePreference::Dark, false);
         s.menubar_only = true;
@@ -138,6 +175,25 @@ static SCENES: &[SceneSpec] = &[
         s.app.system_proxy = SystemProxyState::Off;
         s.menubar_only = true;
     }),
+    ("menubar-other-app", |s| {
+        load_sysproxy_conflict_scene(s, Page::Overview, ThemePreference::Dark, true, false, false)
+    }),
+    ("menubar-other-app-light", |s| {
+        load_sysproxy_conflict_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            true,
+            false,
+            false,
+        )
+    }),
+    ("menubar-takeover", |s| {
+        load_sysproxy_conflict_scene(s, Page::Overview, ThemePreference::Dark, true, true, false)
+    }),
+    ("menubar-takeover-light", |s| {
+        load_sysproxy_conflict_scene(s, Page::Overview, ThemePreference::Light, true, true, false)
+    }),
 ];
 
 fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: bool) {
@@ -145,6 +201,44 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.app.page = page;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
+}
+
+fn load_sysproxy_conflict_scene(
+    s: &mut UiState,
+    page: Page,
+    theme: ThemePreference,
+    menubar_only: bool,
+    with_prompt: bool,
+    pac: bool,
+) {
+    load_scene(s, page, theme, false);
+    s.menubar_only = menubar_only;
+    if let Ok(port) = Port::try_new(17890) {
+        s.app.active_port = Some(port);
+        s.app.port_draft = port.to_string();
+        s.port_edit.replace_text(&s.app.port_draft);
+    }
+    let (endpoint, kind) = if pac {
+        (
+            PAC_AUTO_CONFIG_ENDPOINT.to_string(),
+            SystemProxyConflictKind::PacAutoConfig,
+        )
+    } else {
+        (
+            "127.0.0.1:7890".to_string(),
+            SystemProxyConflictKind::ActiveLocalProxy,
+        )
+    };
+    s.app.system_proxy = SystemProxyState::OtherApp {
+        endpoint: endpoint.clone(),
+    };
+    if with_prompt {
+        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+            endpoint,
+            our_port: 17890,
+            kind,
+        });
+    }
 }
 
 fn builtin_only_proxies() -> ProxiesSnapshot {
@@ -367,6 +461,11 @@ fn build_popover_event_handler(
                 s.dispatch(cmd);
             });
         }
+        PopoverEvent::DismissSysproxyTakeover => {
+            main_handle.update(|s, _| {
+                s.dismiss_sysproxy_takeover();
+            });
+        }
         PopoverEvent::OpenPage(page) => {
             main_handle.update(move |s, _| {
                 s.show_main_window(Some(page));
@@ -570,9 +669,15 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => {}
     }
-    if matches!(ev.key, Key::Escape) && s.app.selected_conn_id.is_some() {
-        s.app.selected_conn_id = None;
-        return true;
+    if matches!(ev.key, Key::Escape) {
+        if s.app.sysproxy_takeover.is_some() {
+            s.dismiss_sysproxy_takeover();
+            return true;
+        }
+        if s.app.selected_conn_id.is_some() {
+            s.app.selected_conn_id = None;
+            return true;
+        }
     }
     false
 }

@@ -16,5 +16,7 @@ pub use memory::{
     ProcessMemorySample, current_process_memory_bytes, process_memory_bytes, sample_process_memory,
 };
 pub use sysproxy::{
-    MacSystemProxy, SystemProxyBackend, SystemProxyError, SystemProxyService, parse_scutil_proxy,
+    EnableSystemProxyOutcome, MacSystemProxy, OsProxySnapshot, ProxyEndpoint, SystemProxyBackend,
+    SystemProxyError, SystemProxyService, ToggleSystemProxyOutcome, is_loopback_host,
+    parse_scutil_proxy, probe_loopback_endpoint_alive,
 };

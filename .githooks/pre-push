@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Skip when deleting remote branches (all local SHAs are zeros).
+ZERO_SHA="0000000000000000000000000000000000000000"
+HAS_PUSH_TARGET=false
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ -n "${local_sha:-}" && "$local_sha" != "$ZERO_SHA" ]]; then
+    HAS_PUSH_TARGET=true
+    break
+  fi
+done
+
+if [[ "$HAS_PUSH_TARGET" == false ]]; then
+  exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+exec "${ROOT_DIR}/scripts/ci.sh"

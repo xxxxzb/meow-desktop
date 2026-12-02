@@ -175,6 +175,16 @@ pub fn button_primary(
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
+    button_primary_for(key, ic, label, p, on_press)
+}
+
+pub fn button_primary_for<S: 'static>(
+    key: impl Into<String>,
+    ic: Option<&'static Icon>,
+    label: &str,
+    p: Palette,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
     let mut inner = row().items_center().gap(6.0);
     if let Some(ic) = ic {
         inner = inner.child(icon(ic, 14.0).color(p.accent_ink));
@@ -198,6 +208,16 @@ pub fn button_tonal(
     label: &str,
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    button_tonal_for(key, ic, label, p, on_press)
+}
+
+pub fn button_tonal_for<S: 'static>(
+    key: impl Into<String>,
+    ic: Option<&'static Icon>,
+    label: &str,
+    p: Palette,
+    on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let mut inner = row().items_center().gap(6.0);
     if let Some(ic) = ic {
@@ -524,4 +544,76 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
         }
     }
     Some(body)
+}
+
+pub fn sysproxy_takeover_card(s: &UiState, p: Palette) -> Option<El> {
+    let prompt = s.app.sysproxy_takeover.as_ref()?;
+    Some(
+        col()
+            .key("sysproxy-takeover-card")
+            .w(400.0)
+            .padding(14.0)
+            .gap(10.0)
+            .radius(R_MD)
+            .fill(p.pop)
+            .border(1.0, p.warn.alpha(0.55))
+            .shadow(
+                10.0,
+                28.0,
+                Color::BLACK.alpha(if p.dark { 0.55 } else { 0.18 }),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(el().size(7.0, 7.0).radius(3.5).fill(p.warn))
+                    .child(
+                        text(prompt.title())
+                            .font(sans(13.0, 600.0))
+                            .color(p.ink)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        el().key("sysproxy-takeover-close")
+                            .size(22.0, 22.0)
+                            .radius(5.0)
+                            .hover(p.nav_hover)
+                            .cursor(Cursor::Pointer)
+                            .center()
+                            .on_press(|st: &mut UiState| st.dismiss_sysproxy_takeover())
+                            .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),
+                    ),
+            )
+            .child(
+                text(prompt.summary())
+                    .font(sans(12.0, 400.0).lh(18.0))
+                    .color(p.ink2)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap(8.0)
+                    .child(button_tonal(
+                        "sysproxy-takeover-cancel",
+                        None,
+                        "取消",
+                        p,
+                        |st| st.dismiss_sysproxy_takeover(),
+                    ))
+                    .child(button_primary(
+                        "sysproxy-takeover-confirm",
+                        None,
+                        "仍然接管",
+                        p,
+                        |st| st.confirm_sysproxy_takeover(),
+                    )),
+            ),
+    )
 }

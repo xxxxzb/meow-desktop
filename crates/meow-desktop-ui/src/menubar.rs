@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use meow_desktop_model::format::{format_bytes, format_rate};
-use meow_desktop_model::{AppState, OutboundMode, Page, ThemePreference, UiCommand};
+use meow_desktop_model::{
+    AppState, OutboundMode, Page, SystemProxyState, ThemePreference, UiCommand,
+};
 use rune::{Color, Cursor, Cx, El, SystemMaterial, Tx, col, el, icon, row, text};
 
 use crate::chart::mini_sparkline;
@@ -11,8 +13,8 @@ use crate::icons;
 use crate::state::{UiState, apply_optimistic_command};
 use crate::theme::{FLYOUT_WIDTH, Palette, mono, sans};
 use crate::widgets::{
-    brand_mark, country_badge_box, pill, progress_bar, seg_container, seg_item_for,
-    switch_control_for,
+    brand_mark, button_primary_for, button_tonal_for, country_badge_box, pill, progress_bar,
+    seg_container, seg_item_for, switch_control_for,
 };
 
 /// Surface host for [`flyout_card`].
@@ -28,6 +30,7 @@ pub enum FlyoutSurface {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PopoverEvent {
     Command(UiCommand),
+    DismissSysproxyTakeover,
     OpenPage(Page),
     Dismiss,
     FocusLost,
@@ -69,6 +72,7 @@ impl PopoverState {
 pub(crate) trait FlyoutTarget: 'static {
     fn app_state(&self) -> &AppState;
     fn dispatch_command(&mut self, cmd: UiCommand);
+    fn dismiss_sysproxy_takeover(&mut self);
     fn open_page(&mut self, page: Page);
     fn request_quit(&mut self, tx: &mut Tx);
 }
@@ -80,6 +84,10 @@ impl FlyoutTarget for UiState {
 
     fn dispatch_command(&mut self, cmd: UiCommand) {
         self.dispatch(cmd);
+    }
+
+    fn dismiss_sysproxy_takeover(&mut self) {
+        UiState::dismiss_sysproxy_takeover(self);
     }
 
     fn open_page(&mut self, page: Page) {
@@ -102,6 +110,11 @@ impl FlyoutTarget for PopoverState {
         self.emit(PopoverEvent::Command(cmd));
     }
 
+    fn dismiss_sysproxy_takeover(&mut self) {
+        self.app.sysproxy_takeover = None;
+        self.emit(PopoverEvent::DismissSysproxyTakeover);
+    }
+
     fn open_page(&mut self, page: Page) {
         self.emit(PopoverEvent::OpenPage(page));
     }
@@ -110,6 +123,13 @@ impl FlyoutTarget for PopoverState {
         self.emit(PopoverEvent::Quit);
         tx.quit();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileVisualState {
+    Off,
+    Active,
+    Conflict,
 }
 
 /// Root view for the standalone `"menubar-popover"` window (no `h_full()` so
@@ -127,12 +147,18 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
     let (down_num, down_unit) = format_rate(app.current_down_bps);
     let (up_num, up_unit) = format_rate(app.current_up_bps);
 
-    let status_dot =
-        el().size(6.0, 6.0)
-            .radius(3.0)
-            .fill(if taking_over { p.good } else { p.ink3 });
+    let other_ep = app.system_proxy.other_app_display();
+    let status_dot = el().size(6.0, 6.0).radius(3.0).fill(if taking_over {
+        p.good
+    } else if other_ep.is_some() {
+        p.warn
+    } else {
+        p.ink3
+    });
     let status_text = if taking_over {
         format!("正在接管流量 · {}模式", app.mode.label())
+    } else if other_ep.is_some() {
+        "系统代理由其他应用控制".into()
     } else if app.core_status.is_running() {
         "未接管流量 · 代理已关闭".into()
     } else {
@@ -291,6 +317,26 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     ),
             )
             .child(mini_sparkline(&down_vec, &up_vec, p));
+    } else if let Some(ep) = &other_ep {
+        hero = hero.child(
+            col()
+                .key("mb-sysproxy-other-notice")
+                .w_full()
+                .min_w(0.0)
+                .pt(12.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+                .child(
+                    text(format!(
+                        "当前由其他应用控制（{ep}），Meow 当前监听端口 {}。点击下方「系统代理」可切换接管。",
+                        app.active_mixed_port()
+                    ))
+                    .font(sans(12.0, 400.0).lh(18.0))
+                    .color(p.warn)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+                ),
+        );
     } else {
         hero = hero.child(
             col()
@@ -309,15 +355,32 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         );
     }
 
-    let sys_on = app.system_proxy.is_ours();
-    let tun_on = app.tun_status.is_active();
+    let (sys_visual, sys_sub) = match &app.system_proxy {
+        SystemProxyState::Ours { port } => (TileVisualState::Active, format!("端口 {port}")),
+        SystemProxyState::OtherApp { .. } => (TileVisualState::Conflict, "由其他应用控制".into()),
+        SystemProxyState::Off => (
+            TileVisualState::Off,
+            format!("端口 {}", app.active_mixed_port()),
+        ),
+    };
+    let tun_visual = if app.tun_status.is_active() {
+        TileVisualState::Active
+    } else {
+        TileVisualState::Off
+    };
 
     let tile = |key: &str,
                 ic: &'static rune::Icon,
                 title: &str,
                 sub: String,
-                on: bool,
+                visual: TileVisualState,
                 on_press: fn(&mut S)| {
+        let on = visual == TileVisualState::Active;
+        let (badge_bg, badge_fg, sub_color) = match visual {
+            TileVisualState::Active => (p.accent_fill, p.accent_ink, p.ink3),
+            TileVisualState::Conflict => (p.warn_soft, p.warn, p.warn),
+            TileVisualState::Off => (p.tag_bg, p.ink2, p.ink3),
+        };
         col()
             .key(key)
             .grow(1.0)
@@ -327,7 +390,14 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             .radius(12.0)
             .fill(p.pop_tile)
             .hover(p.pop_tile_hover)
-            .border(1.0, p.line2)
+            .border(
+                1.0,
+                if visual == TileVisualState::Conflict {
+                    p.warn.alpha(0.45)
+                } else {
+                    p.line2
+                },
+            )
             .cursor(Cursor::Pointer)
             .on_press(on_press)
             .child(
@@ -338,9 +408,9 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     .child(
                         el().size(28.0, 28.0)
                             .radius(14.0)
-                            .fill(if on { p.accent_fill } else { p.tag_bg })
+                            .fill(badge_bg)
                             .center()
-                            .child(icon(ic, 14.0).color(if on { p.accent_ink } else { p.ink2 })),
+                            .child(icon(ic, 14.0).color(badge_fg)),
                     )
                     .child(switch_control_for(
                         format!("{key}-sw"),
@@ -352,9 +422,17 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             )
             .child(
                 col()
+                    .w_full()
+                    .min_w(0.0)
                     .gap(2.0)
                     .child(text(title).font(sans(13.0, 500.0)).color(p.ink))
-                    .child(text(sub).font(sans(11.0, 400.0)).color(p.ink3)),
+                    .child(
+                        text(sub)
+                            .font(sans(11.0, 400.0))
+                            .color(sub_color)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
             )
     };
 
@@ -365,8 +443,8 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             "mb-sysproxy",
             &icons::PROXIES,
             "系统代理",
-            format!("端口 {}", app.settings.mixed_port),
-            sys_on,
+            sys_sub,
+            sys_visual,
             |st: &mut S| st.dispatch_command(UiCommand::ToggleSystemProxy),
         ))
         .child(tile(
@@ -374,9 +452,64 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             &icons::SHIELD,
             "TUN 模式",
             "接管全部应用".into(),
-            tun_on,
+            tun_visual,
             |st: &mut S| st.dispatch_command(UiCommand::ToggleTun),
         ));
+
+    let takeover_banner = app.sysproxy_takeover.as_ref().map(|prompt| {
+        col()
+            .key("mb-sysproxy-takeover")
+            .w_full()
+            .min_w(0.0)
+            .padding(11.0)
+            .gap(8.0)
+            .radius(10.0)
+            .fill(p.pop_tile)
+            .border(1.0, p.warn.alpha(0.55))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(7.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(p.warn))
+                    .child(
+                        text(prompt.title())
+                            .font(sans(12.0, 600.0))
+                            .color(p.ink)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            )
+            .child(
+                text(prompt.summary())
+                    .font(sans(11.5, 400.0).lh(17.0))
+                    .color(p.ink2)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap(8.0)
+                    .child(button_tonal_for(
+                        "mb-sysproxy-takeover-cancel",
+                        None,
+                        "取消",
+                        p,
+                        |st: &mut S| st.dismiss_sysproxy_takeover(),
+                    ))
+                    .child(button_primary_for(
+                        "mb-sysproxy-takeover-confirm",
+                        None,
+                        "仍然接管",
+                        p,
+                        |st: &mut S| st.dispatch_command(UiCommand::ForceTakeoverSystemProxy),
+                    )),
+            )
+    });
 
     let mode_seg = seg_container(
         p,
@@ -641,7 +774,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                 ),
         );
 
-    let card_el = col()
+    let mut card_el = col()
         .key("menubar-flyout")
         .w(FLYOUT_WIDTH)
         .padding(14.0)
@@ -654,7 +787,11 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         .border(1.0, p.line2)
         .child(header)
         .child(hero)
-        .child(tiles)
+        .child(tiles);
+    if let Some(banner) = takeover_banner {
+        card_el = card_el.child(banner);
+    }
+    let card_el = card_el
         .child(mode_seg)
         .child(quick_section)
         .child(el().w_full().h(1.0).fill(p.line))

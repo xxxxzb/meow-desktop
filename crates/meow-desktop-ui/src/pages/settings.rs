@@ -2,8 +2,8 @@
 
 use meow_desktop_model::format::format_bytes;
 use meow_desktop_model::{
-    CompatibilityStatus, DnsMode, LogLevel, Port, SubscriptionKind, ThemePreference, ToastLevel,
-    UiCommand, UpdateChannel,
+    CompatibilityStatus, DnsMode, LogLevel, Port, SubscriptionKind, SystemProxyState,
+    ThemePreference, ToastLevel, UiCommand, UpdateChannel,
 };
 use rune::{Cursor, El, col, el, icon, row, text, text_input};
 
@@ -440,8 +440,76 @@ fn submit_subscription(st: &mut UiState) {
     st.app.add_sub_open = false;
 }
 
-fn network_section(s: &UiState, p: Palette) -> El {
+fn system_proxy_row(s: &UiState, p: Palette) -> El {
     let sys_on = s.app.system_proxy.is_ours();
+    let active_port = s.app.active_mixed_port().get();
+
+    let mut title_row = row()
+        .items_center()
+        .gap(8.0)
+        .child(text("系统代理").font(sans(13.0, 500.0)).color(p.ink));
+
+    let subtitle_el = match &s.app.system_proxy {
+        SystemProxyState::Off => text("让浏览器和大多数应用经 Meow 上网")
+            .font(sans(12.0, 400.0))
+            .color(p.ink3)
+            .w_full()
+            .min_w(0.0)
+            .wrap(),
+        SystemProxyState::Ours { port } => {
+            text(format!("已接管系统代理 · 指向 Meow 当前监听端口 {port}"))
+                .font(sans(12.0, 400.0))
+                .color(p.ink3)
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+        }
+        SystemProxyState::OtherApp { .. } => {
+            let ep = s.app.system_proxy.other_app_display().unwrap_or_default();
+            title_row = title_row.child(el().key("set-sysproxy-other-badge").child(pill(
+                "其他应用控制",
+                p.warn,
+                p.warn_soft,
+                false,
+            )));
+            el().key("set-sysproxy-other-status")
+                .w_full()
+                .min_w(0.0)
+                .child(
+                    text(format!(
+                        "当前由其他应用控制（{ep}）· Meow 当前监听端口 {active_port}"
+                    ))
+                    .font(sans(12.0, 400.0).lh(17.0))
+                    .color(p.warn)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+                )
+        }
+    };
+
+    row()
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(title_row)
+                .child(subtitle_el),
+        )
+        .child(switch_control("set-sysproxy", sys_on, false, p, |st| {
+            st.dispatch(UiCommand::ToggleSystemProxy);
+        }))
+}
+
+fn network_section(s: &UiState, p: Palette) -> El {
     let tun_on = s.app.tun_status.is_active();
     let lan_on = s.app.settings.allow_lan;
 
@@ -468,15 +536,7 @@ fn network_section(s: &UiState, p: Palette) -> El {
 
     let body = card(p)
         .w_full()
-        .child(setting_row(
-            "系统代理",
-            "让浏览器和大多数应用经 Meow 上网",
-            switch_control("set-sysproxy", sys_on, false, p, |st| {
-                st.dispatch(UiCommand::ToggleSystemProxy);
-            }),
-            false,
-            p,
-        ))
+        .child(system_proxy_row(s, p))
         .child(setting_row(
             "TUN 模式",
             "接管所有应用的流量，包括不认系统代理的命令行工具",
@@ -511,7 +571,8 @@ fn apply_port(st: &mut UiState) {
         Ok(raw) => match Port::try_new(raw) {
             Ok(port) => st.dispatch(UiCommand::SetMixedPort(port)),
             Err(_) => {
-                st.port_edit.text = st.app.settings.mixed_port.to_string();
+                st.port_edit
+                    .replace_text(st.app.active_mixed_port().to_string());
                 st.show_toast(
                     ToastLevel::Error,
                     "端口号无效",
@@ -520,7 +581,8 @@ fn apply_port(st: &mut UiState) {
             }
         },
         Err(_) => {
-            st.port_edit.text = st.app.settings.mixed_port.to_string();
+            st.port_edit
+                .replace_text(st.app.active_mixed_port().to_string());
             st.show_toast(
                 ToastLevel::Error,
                 "端口号格式不正确",

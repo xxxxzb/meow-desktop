@@ -47,6 +47,6 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Rules](./rules.md) covers target chip filtering, rule search, toggle/reorder controls, rule provider refresh, and add-rule entry.
 - [DNS](./dns.md) covers ad-hoc DNS lookup, cache/Fake-IP flush actions, record search, and capability-gated modes (`dns` vs `dns-caps`).
 - [Logs](./logs.md) covers severity level pills, log search, stream pause, and log folder reveal.
-- [Settings](./settings.md) covers appearance selection, subscription CRUD controls, network/port/DNS settings, core update channel, and log verbosity.
-- [Menubar flyout](./menubar.md) covers quick proxy/TUN toggles, outbound mode switching, quick node selection, and window/quit actions (`menubar`, `menubar-light`, `menubar-off`).
+- [Settings](./settings.md) covers appearance selection, subscription CRUD controls, network/port/DNS settings, system proxy OtherApp conflict & takeover confirmation, core update channel, and log verbosity.
+- [Menubar flyout](./menubar.md) covers quick proxy/TUN toggles, system proxy conflict & takeover confirmation, outbound mode switching, quick node selection, and window/quit actions (`menubar`, `menubar-light`, `menubar-off`, `menubar-other-app`, `menubar-takeover`).
 - [Core lifecycle and backend](./core-lifecycle-and-backend.md) covers isolated real `meow` core lifecycle tests (`live-backend`) and full-stack Rune GUI + real `meow` core verification (`live-e2e`).

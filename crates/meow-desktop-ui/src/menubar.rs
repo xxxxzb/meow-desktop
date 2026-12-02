@@ -498,13 +498,23 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                 .w_full()
                 .px(4.0)
                 .pb(2.0)
+                .gap(8.0)
                 .items_center()
                 .justify_between()
                 .child(
                     row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
                         .gap(4.0)
                         .child(text("快速切换").font(sans(11.0, 400.0)).color(p.ink3))
-                        .child(text(&primary_group).font(sans(11.0, 500.0)).color(p.ink2)),
+                        .child(
+                            text(&primary_group)
+                                .font(sans(11.0, 500.0))
+                                .color(p.ink2)
+                                .truncate()
+                                .min_w(0.0),
+                        ),
                 )
                 .child(
                     row()

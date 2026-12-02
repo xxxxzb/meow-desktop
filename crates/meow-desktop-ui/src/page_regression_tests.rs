@@ -334,3 +334,54 @@ fn menubar_popover_dispatches_toggles_mode_node_navigation_and_quit() {
     assert!(rt.find("mb-sysproxy").is_some());
     assert!(rt.find("mb-tun").is_some());
 }
+
+#[test]
+fn menubar_popover_long_primary_group_keeps_all_nodes_inside_340pt_card() {
+    const LONG_GROUP: &str = "🚀 全球高速低延迟专线节点自动负载均衡选择组";
+
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut primary = app
+        .proxies
+        .proxies
+        .remove("节点选择")
+        .expect("demo fixture contains 节点选择");
+    primary.name = LONG_GROUP.into();
+    app.proxies
+        .proxies
+        .retain(|k, p| k == "GLOBAL" || !p.is_group());
+    app.proxies.proxies.insert(LONG_GROUP.into(), primary);
+    assert_eq!(app.primary_group_name().as_deref(), Some(LONG_GROUP));
+
+    let mut rt = Runtime::new(
+        PopoverState::new(app, Some(sink)),
+        menubar::popover_view,
+        (340.0, 720.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let ([x, _y, w, _h], _opacity) = rt.presented("mb-all-nodes").expect("mb-all-nodes rendered");
+    let right_edge = x + w;
+    assert!(
+        right_edge <= 326.5,
+        "mb-all-nodes overflows 340pt popover inner margin: x={x}, w={w}, right_edge={right_edge}"
+    );
+
+    let (cx, cy) = rt.find("mb-all-nodes").expect("mb-all-nodes hit center");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.05);
+
+    assert_eq!(
+        *events.lock().expect("lock popover events"),
+        vec![PopoverEvent::OpenPage(Page::Proxies)]
+    );
+}

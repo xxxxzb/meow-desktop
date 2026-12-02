@@ -3,7 +3,7 @@
 
 use meow_desktop_model::AppState;
 
-use crate::tray_logic::RawTrayRect;
+use crate::tray_logic::{DisplayBounds, RawTrayRect};
 
 /// Actions routed from the native macOS menu bar icon and context menu back into the UI loop.
 pub enum NativeTrayEvent {
@@ -21,6 +21,8 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use meow_desktop_model::AppState;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -28,8 +30,8 @@ mod imp {
 
     use super::NativeTrayEvent;
     use crate::tray_logic::{
-        RawTrayRect, STATUS_ICON_SCALE, StatusBarPresentation, TrayMenuChecks,
-        rasterize_status_bar_icon,
+        AppKitScreenFrame, DisplayBounds, RawTrayRect, STATUS_ICON_SCALE, StatusBarPresentation,
+        TrayMenuChecks, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
     };
 
     const TRAY_ID: &str = "app.meow.desktop.status-item";
@@ -191,6 +193,26 @@ mod imp {
         });
     }
 
+    pub fn current_displays() -> Vec<DisplayBounds> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Vec::new();
+        };
+        let frames: Vec<AppKitScreenFrame> = NSScreen::screens(mtm)
+            .iter()
+            .map(|screen| {
+                let frame = screen.frame();
+                AppKitScreenFrame {
+                    x: frame.origin.x,
+                    y: frame.origin.y,
+                    width: frame.size.width,
+                    height: frame.size.height,
+                    scale: screen.backingScaleFactor(),
+                }
+            })
+            .collect();
+        display_bounds_from_appkit_screens(&frames)
+    }
+
     pub fn teardown() {
         if let Ok(mut guard) = sink_slot().lock() {
             *guard = None;
@@ -207,6 +229,7 @@ mod imp {
     use meow_desktop_model::AppState;
 
     use super::NativeTrayEvent;
+    use crate::tray_logic::DisplayBounds;
 
     pub fn install(
         _initial_app: &AppState,
@@ -215,6 +238,10 @@ mod imp {
     }
 
     pub fn sync(_app: &AppState, _force_checks: bool) {}
+
+    pub fn current_displays() -> Vec<DisplayBounds> {
+        Vec::new()
+    }
 
     pub fn teardown() {}
 }
@@ -227,6 +254,13 @@ pub fn install(initial_app: &AppState, on_event: impl Fn(NativeTrayEvent) + Send
 /// Updates the status bar bitmap and context-menu checkmarks only when state changed.
 pub fn sync(app: &AppState, force_checks: bool) {
     imp::sync(app, force_checks);
+}
+
+/// Queries live display bounds on the AppKit main thread (`NSScreen::screens`), returning an empty
+/// list off the main thread or on non-macOS platforms so callers can fall back cleanly.
+#[must_use]
+pub fn current_displays() -> Vec<DisplayBounds> {
+    imp::current_displays()
 }
 
 /// Removes the status item cleanly from `NSStatusBar` and drops event callbacks.

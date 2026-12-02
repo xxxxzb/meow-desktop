@@ -189,8 +189,14 @@ impl UiState {
                 desk.popover_handle.hide();
             }
             PopoverAction::Open => {
+                let live_displays = native_tray::current_displays();
+                let displays = if live_displays.is_empty() {
+                    &desk.displays
+                } else {
+                    &live_displays
+                };
                 let anchor =
-                    compute_popover_anchor(rect, &desk.displays, self.app.is_taking_over_traffic());
+                    compute_popover_anchor(rect, displays, self.app.is_taking_over_traffic());
                 let snapshot = self.app.clone();
                 desk.popover_handle.update(move |p, _| {
                     p.app = snapshot;

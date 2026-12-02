@@ -26,6 +26,8 @@ const SCREEN_MARGIN_PT: f64 = 8.0;
 const ANCHOR_GAP_PT: f64 = 6.0;
 const ACTIVE_ESTIMATED_HEIGHT_PT: f64 = 708.0;
 const INACTIVE_ESTIMATED_HEIGHT_PT: f64 = 668.0;
+/// Boundary separating 1x (`22..=38px`) and 2x Retina (`44..=76px`) macOS menu bars.
+const RETINA_BAR_HEIGHT_THRESHOLD_PX: f64 = 42.0;
 
 const INACTIVE_ALPHA_SCALE: f32 = 0.55;
 const RATE_TEXT_ALPHA_SCALE: f32 = 0.92;
@@ -39,6 +41,39 @@ pub struct DisplayBounds {
     pub height: f64,
     pub scale: f64,
     pub primary: bool,
+}
+
+/// Raw AppKit `NSScreen` frame in bottom-up global points (origin at the primary display's
+/// bottom-left corner, matching `NSScreen::screens` order where index `0` is primary).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppKitScreenFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+}
+
+/// Converts AppKit bottom-up `NSScreen` frames (`NSScreen::screens` order, index `0` = primary)
+/// into top-down global [`DisplayBounds`] matching `CGDisplayBounds`.
+#[must_use]
+pub fn display_bounds_from_appkit_screens(screens: &[AppKitScreenFrame]) -> Vec<DisplayBounds> {
+    let Some(primary_h) = screens.first().filter(|s| s.height > 0.0).map(|s| s.height) else {
+        return Vec::new();
+    };
+    screens
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.width > 0.0 && s.height > 0.0 && s.scale > 0.0)
+        .map(|(idx, s)| DisplayBounds {
+            x: s.x,
+            y: primary_h - s.y - s.height,
+            width: s.width,
+            height: s.height,
+            scale: s.scale,
+            primary: idx == 0,
+        })
+        .collect()
 }
 
 /// Raw physical rectangle reported by `tray-icon` on macOS (`get_tray_rect`).
@@ -142,14 +177,11 @@ fn resolve_tray_logical_rect(
         return (rect, Some(display));
     }
 
-    // Fallback when displays list is empty or monitor topology changed after startup.
-    let inferred_scale = if raw.height > 46.0 {
+    // Fallback when displays list is empty or monitor topology changed.
+    let inferred_scale = if raw.height >= RETINA_BAR_HEIGHT_THRESHOLD_PX {
         2.0
     } else {
-        displays
-            .iter()
-            .find(|d| d.primary && d.scale > 0.0)
-            .map_or(1.0, |d| d.scale)
+        1.0
     };
     let rect = LogicalRect {
         x: raw.x / inferred_scale,
@@ -159,12 +191,14 @@ fn resolve_tray_logical_rect(
     };
     let cx = rect.x + rect.width * 0.5;
     let cy = rect.y + rect.height * 0.5;
-    let fallback_display = displays
-        .iter()
-        .copied()
-        .find(|d| cx >= d.x && cx <= d.x + d.width && cy >= d.y && cy <= d.y + d.height)
-        .or_else(|| displays.iter().copied().find(|d| d.primary))
-        .or_else(|| displays.first().copied());
+    let fallback_display = displays.iter().copied().find(|d| {
+        d.width > 0.0
+            && d.height > 0.0
+            && cx >= d.x
+            && cx <= d.x + d.width
+            && cy >= d.y
+            && cy <= d.y + d.height
+    });
 
     (rect, fallback_display)
 }
@@ -714,6 +748,240 @@ mod tests {
         // NOT the 1x right monitor!
         assert!((resolved.left_x - (1200.0 + 27.0 - 170.0)).abs() < 0.01);
         assert!((resolved.top_y - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn popover_anchor_fallback_handles_hotplug_clamshell_mixed_dpi_and_22pt_status_bar() {
+        let laptop_2x = [DisplayBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+            scale: 2.0,
+            primary: true,
+        }];
+        let desktop_1x = [DisplayBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+            primary: true,
+        }];
+
+        let cases: &[(&str, RawTrayRect, &[DisplayBounds], f32, f32)] = &[
+            (
+                "hotplug 2x monitor right [1512..4072]",
+                RawTrayRect {
+                    x: 3600.0 * 2.0,
+                    y: 0.0,
+                    width: 54.0 * 2.0,
+                    height: 24.0 * 2.0,
+                },
+                &laptop_2x,
+                3457.0,
+                30.0,
+            ),
+            (
+                "hotplug 2x monitor left [-1920..0]",
+                RawTrayRect {
+                    x: -200.0 * 2.0,
+                    y: 0.0,
+                    width: 54.0 * 2.0,
+                    height: 24.0 * 2.0,
+                },
+                &laptop_2x,
+                -343.0,
+                30.0,
+            ),
+            (
+                "hotplug 2x monitor above [y=-1440..0]",
+                RawTrayRect {
+                    x: 1000.0 * 2.0,
+                    y: -1440.0 * 2.0,
+                    width: 54.0 * 2.0,
+                    height: 24.0 * 2.0,
+                },
+                &laptop_2x,
+                857.0,
+                -1410.0,
+            ),
+            (
+                "clamshell 2560x1440 2x after 1512x982 startup",
+                RawTrayRect {
+                    x: 2200.0 * 2.0,
+                    y: 0.0,
+                    width: 54.0 * 2.0,
+                    height: 24.0 * 2.0,
+                },
+                &laptop_2x,
+                2057.0,
+                30.0,
+            ),
+            (
+                "hotplug 1x monitor right on 2x MacBook",
+                RawTrayRect {
+                    x: 2800.0,
+                    y: 0.0,
+                    width: 54.0,
+                    height: 24.0,
+                },
+                &laptop_2x,
+                2657.0,
+                30.0,
+            ),
+            (
+                "22pt NSStatusBar (44px) on 2x Retina with empty displays",
+                RawTrayRect {
+                    x: 1200.0 * 2.0,
+                    y: 0.0,
+                    width: 54.0 * 2.0,
+                    height: 22.0 * 2.0,
+                },
+                &[],
+                1057.0,
+                28.0,
+            ),
+            (
+                "22pt NSStatusBar (44px) on hotplug 2x right with 1x primary",
+                RawTrayRect {
+                    x: 3000.0 * 2.0,
+                    y: 0.0,
+                    width: 54.0 * 2.0,
+                    height: 22.0 * 2.0,
+                },
+                &desktop_1x,
+                2857.0,
+                28.0,
+            ),
+        ];
+
+        for &(label, raw, displays, want_x, want_y) in cases {
+            let got = compute_popover_anchor(raw, displays, true);
+            assert!(
+                (got.left_x - want_x).abs() < 0.01 && (got.top_y - want_y).abs() < 0.01,
+                "{label}: got ({}, {}), want ({want_x}, {want_y})",
+                got.left_x,
+                got.top_y
+            );
+        }
+    }
+
+    #[test]
+    fn appkit_screen_frames_convert_bottom_up_to_top_down_display_bounds() {
+        // Primary: 1512x982 2x at AppKit (0, 0).
+        // Right top-aligned: 2560x1440 2x at AppKit (1512, 982 - 1440 = -458) -> top-down y = 0.
+        // Left bottom-aligned: 1920x1080 1x at AppKit (-1920, 0) -> top-down y = 982 - 1080 = -98.
+        // Above primary: 2560x1440 2x at AppKit (0, 982) -> top-down y = -1440.
+        // Below primary: 1920x1080 1x at AppKit (0, -1080) -> top-down y = 982.
+        let frames = [
+            AppKitScreenFrame {
+                x: 0.0,
+                y: 0.0,
+                width: 1512.0,
+                height: 982.0,
+                scale: 2.0,
+            },
+            AppKitScreenFrame {
+                x: 1512.0,
+                y: -458.0,
+                width: 2560.0,
+                height: 1440.0,
+                scale: 2.0,
+            },
+            AppKitScreenFrame {
+                x: -1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            },
+            AppKitScreenFrame {
+                x: 0.0,
+                y: 982.0,
+                width: 2560.0,
+                height: 1440.0,
+                scale: 2.0,
+            },
+            AppKitScreenFrame {
+                x: 0.0,
+                y: -1080.0,
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+            },
+        ];
+
+        let displays = display_bounds_from_appkit_screens(&frames);
+        assert_eq!(
+            displays,
+            vec![
+                DisplayBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1512.0,
+                    height: 982.0,
+                    scale: 2.0,
+                    primary: true,
+                },
+                DisplayBounds {
+                    x: 1512.0,
+                    y: 0.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                    scale: 2.0,
+                    primary: false,
+                },
+                DisplayBounds {
+                    x: -1920.0,
+                    y: -98.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                    scale: 1.0,
+                    primary: false,
+                },
+                DisplayBounds {
+                    x: 0.0,
+                    y: -1440.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                    scale: 2.0,
+                    primary: false,
+                },
+                DisplayBounds {
+                    x: 0.0,
+                    y: 982.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                    scale: 1.0,
+                    primary: false,
+                },
+            ]
+        );
+
+        // Live right-monitor near-edge click clamps to the right monitor [1512..4072], not primary.
+        let right_edge_click = RawTrayRect {
+            x: 4000.0 * 2.0,
+            y: 0.0,
+            width: 54.0 * 2.0,
+            height: 24.0 * 2.0,
+        };
+        let clamped = compute_popover_anchor(right_edge_click, &displays, true);
+        assert!((clamped.left_x - (1512.0 + 2560.0 - 340.0 - 8.0)).abs() < 0.01);
+        assert!((clamped.top_y - 30.0).abs() < 0.01);
+
+        // Live monitor above primary anchors at its own top menu bar (-1440 + 24 + 6 = -1410).
+        let above_click = RawTrayRect {
+            x: 1000.0 * 2.0,
+            y: -1440.0 * 2.0,
+            width: 54.0 * 2.0,
+            height: 24.0 * 2.0,
+        };
+        let above = compute_popover_anchor(above_click, &displays, true);
+        assert!((above.left_x - 857.0).abs() < 0.01);
+        assert!((above.top_y - (-1410.0)).abs() < 0.01);
+
+        assert!(display_bounds_from_appkit_screens(&[]).is_empty());
     }
 
     #[test]

@@ -11,7 +11,8 @@ use crate::api::{
 use crate::core_machine::CoreStatus;
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::settings::{
-    AppSettings, SubscriptionKind, SubscriptionMeta, SystemProxyState, TunStatus,
+    AppSettings, SubscriptionKind, SubscriptionMeta, SystemProxyState, SystemProxyTakeoverPrompt,
+    TunStatus,
 };
 use crate::types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
@@ -86,6 +87,7 @@ pub struct CoreUpdateInfo {
 pub enum UiCommand {
     SetMode(OutboundMode),
     ToggleSystemProxy,
+    ForceTakeoverSystemProxy,
     ToggleTun,
     SelectProxy {
         group: String,
@@ -170,7 +172,9 @@ pub enum BackendEvent {
     DnsQueryAnswer(DnsQueryAnswer),
     LogsBatch(Vec<LogEntry>),
     Config(CoreConfigSnapshot),
+    ActivePort(Port),
     SystemProxy(SystemProxyState),
+    SystemProxyTakeoverRequired(SystemProxyTakeoverPrompt),
     Tun(TunStatus),
     ExitIp {
         ip: String,
@@ -195,7 +199,9 @@ pub struct AppState {
     pub core_compatibility: CompatibilityStatus,
     pub capabilities: CoreCapabilities,
     pub dns_stats: Option<DnsCacheStats>,
+    pub active_port: Option<Port>,
     pub system_proxy: SystemProxyState,
+    pub sysproxy_takeover: Option<SystemProxyTakeoverPrompt>,
     pub tun_status: TunStatus,
     pub config_path_display: String,
 
@@ -272,7 +278,9 @@ impl Default for AppState {
             core_compatibility: CompatibilityStatus::Supported,
             capabilities: CoreCapabilities::default(),
             dns_stats: None,
+            active_port: None,
             system_proxy: SystemProxyState::Off,
+            sysproxy_takeover: None,
             tun_status: TunStatus::Off,
             config_path_display: "~/Library/Application Support/Meow/config.yaml".into(),
             current_down_bps: 0,
@@ -461,14 +469,34 @@ impl AppState {
             BackendEvent::Config(cfg) => {
                 self.mode = OutboundMode::parse_lenient(&cfg.mode);
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
+                    self.active_port = Some(port);
                     self.settings.mixed_port = port;
                     self.port_draft = port.to_string();
+                    if let Some(prompt) = &mut self.sysproxy_takeover {
+                        prompt.our_port = port.get();
+                    }
                 }
                 self.settings.allow_lan = cfg.allow_lan;
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
             }
+            BackendEvent::ActivePort(port) => {
+                self.active_port = Some(port);
+                self.port_draft = port.to_string();
+                if let Some(prompt) = &mut self.sysproxy_takeover {
+                    prompt.our_port = port.get();
+                }
+            }
             BackendEvent::SystemProxy(state) => {
+                if !matches!(&state, SystemProxyState::OtherApp { .. }) {
+                    self.sysproxy_takeover = None;
+                }
                 self.system_proxy = state;
+            }
+            BackendEvent::SystemProxyTakeoverRequired(prompt) => {
+                self.system_proxy = SystemProxyState::OtherApp {
+                    endpoint: prompt.endpoint.clone(),
+                };
+                self.sysproxy_takeover = Some(prompt);
             }
             BackendEvent::Tun(status) => {
                 self.tun_status = status;
@@ -500,6 +528,11 @@ impl AppState {
                 self.toast_details_open = false;
             }
         }
+    }
+
+    #[must_use]
+    pub fn active_mixed_port(&self) -> Port {
+        self.active_port.unwrap_or(self.settings.mixed_port)
     }
 
     #[must_use]
@@ -1328,5 +1361,53 @@ impl AppState {
         ];
 
         state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind};
+
+    #[test]
+    fn sysproxy_events_track_active_port_and_takeover_prompt_lifecycle() {
+        let mut state = AppState::default();
+        assert_eq!(state.active_mixed_port(), Port::DEFAULT_MIXED);
+
+        let fallback = Port::try_new(17890).expect("valid port");
+        state.apply_event(BackendEvent::ActivePort(fallback));
+        assert_eq!(state.active_mixed_port(), fallback);
+        assert_eq!(state.port_draft, "17890");
+        assert_eq!(
+            state.settings.mixed_port,
+            Port::DEFAULT_MIXED,
+            "temporary fallback active port must not mutate saved settings.mixed_port"
+        );
+
+        let prompt = SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        };
+        state.apply_event(BackendEvent::SystemProxyTakeoverRequired(prompt.clone()));
+        assert_eq!(
+            state.system_proxy,
+            SystemProxyState::OtherApp {
+                endpoint: "127.0.0.1:7890".into()
+            }
+        );
+        assert_eq!(state.sysproxy_takeover, Some(prompt));
+
+        // Periodic polling returning OtherApp must NOT dismiss an open confirmation prompt.
+        state.apply_event(BackendEvent::SystemProxy(SystemProxyState::OtherApp {
+            endpoint: PAC_AUTO_CONFIG_ENDPOINT.into(),
+        }));
+        assert!(state.sysproxy_takeover.is_some());
+
+        // Switching to Ours or Off clears any pending takeover prompt.
+        state.apply_event(BackendEvent::SystemProxy(SystemProxyState::Ours {
+            port: 17890,
+        }));
+        assert!(state.sysproxy_takeover.is_none());
     }
 }

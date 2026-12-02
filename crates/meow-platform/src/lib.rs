@@ -12,5 +12,7 @@ pub use finder::{open_directory, reveal_in_file_manager};
 pub use keychain::{CredentialStore, InMemoryCredentialStore, KeychainError, PlatformKeychain};
 pub use login_item::{LoginItemError, set_launch_at_login};
 pub use sysproxy::{
-    MacSystemProxy, SystemProxyBackend, SystemProxyError, SystemProxyService, parse_scutil_proxy,
+    EnableSystemProxyOutcome, MacSystemProxy, OsProxySnapshot, ProxyEndpoint, SystemProxyBackend,
+    SystemProxyError, SystemProxyService, ToggleSystemProxyOutcome, is_loopback_host,
+    parse_scutil_proxy, probe_loopback_endpoint_alive,
 };

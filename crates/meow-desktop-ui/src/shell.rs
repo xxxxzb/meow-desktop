@@ -9,7 +9,9 @@ use crate::menubar;
 use crate::pages;
 use crate::state::UiState;
 use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, mono, sans};
-use crate::widgets::{brand_mark, seg_container, seg_item, switch_control, toast_card};
+use crate::widgets::{
+    brand_mark, seg_container, seg_item, switch_control, sysproxy_takeover_card, toast_card,
+};
 
 pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let dark = s.resolve_dark(cx.system_dark());
@@ -102,8 +104,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
-    // Floating single-slot toast notice at bottom-right
-    if let Some(toast) = toast_card(s, p) {
+    // Floating single-slot notice at bottom-right (takeover confirmation takes precedence over toast)
+    if let Some(notice) = sysproxy_takeover_card(s, p).or_else(|| toast_card(s, p)) {
         root = root.child(
             el().absolute(0.0, 0.0)
                 .w_full()
@@ -115,7 +117,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                         .h_full()
                         .justify_end()
                         .items_end()
-                        .child(toast),
+                        .child(notice),
                 ),
         );
     }
@@ -370,6 +372,22 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
     );
 
     let sys_on = s.app.system_proxy.is_ours();
+    let sys_other = s.app.system_proxy.other_app_endpoint().is_some();
+
+    let mut sysproxy_cluster = row().items_center().gap(8.0);
+    if sys_other {
+        sysproxy_cluster = sysproxy_cluster.child(
+            el().key("tb-sysproxy-conflict-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(p.warn),
+        );
+    }
+    sysproxy_cluster = sysproxy_cluster
+        .child(text("系统代理").font(sans(12.0, 500.0)).color(p.ink2))
+        .child(switch_control("tb-sysproxy", sys_on, false, p, |st| {
+            st.dispatch(UiCommand::ToggleSystemProxy);
+        }));
 
     row()
         .w_full()
@@ -388,15 +406,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .child(el().grow(1.0))
         .child(mode_seg)
         .child(el().size(1.0, 20.0).fill(p.line2))
-        .child(
-            row()
-                .items_center()
-                .gap(10.0)
-                .child(text("系统代理").font(sans(12.0, 500.0)).color(p.ink2))
-                .child(switch_control("tb-sysproxy", sys_on, false, p, |st| {
-                    st.dispatch(UiCommand::ToggleSystemProxy);
-                })),
-        )
+        .child(sysproxy_cluster)
         .child(el().size(1.0, 20.0).fill(p.line2))
         .child(
             el().key("tb-theme")

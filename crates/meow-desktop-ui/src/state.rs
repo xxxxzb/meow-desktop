@@ -68,6 +68,9 @@ pub struct UiState {
 pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     match cmd {
         UiCommand::SetMode(m) => app.mode = *m,
+        UiCommand::ForceTakeoverSystemProxy => {
+            app.sysproxy_takeover = None;
+        }
         UiCommand::SelectProxy { group, node } => {
             if let Some(g) = app.proxies.proxies.get_mut(group) {
                 g.now = Some(node.clone());
@@ -221,6 +224,22 @@ impl UiState {
             .is_some_and(|desk| desk.main_handle.is_visible())
     }
 
+    pub(crate) fn is_popover_visible(&self) -> bool {
+        self.desktop
+            .as_ref()
+            .is_some_and(|desk| desk.popover_handle.is_visible())
+    }
+
+    pub fn dismiss_sysproxy_takeover(&mut self) {
+        self.app.sysproxy_takeover = None;
+        self.sync_external_surfaces(false);
+    }
+
+    pub fn confirm_sysproxy_takeover(&mut self) {
+        self.app.sysproxy_takeover = None;
+        self.dispatch(UiCommand::ForceTakeoverSystemProxy);
+    }
+
     /// Restores the Dock icon, optionally switches page, dismisses the popover, and focuses main.
     pub(crate) fn show_main_window(&mut self, target_page: Option<Page>) {
         if let Some(page) = target_page {
@@ -287,6 +306,7 @@ impl UiState {
 
     pub fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
+        let mut takeover_required = false;
         let mut events = Vec::new();
         if let Some(bridge) = &self.bridge {
             while let Ok(ev) = bridge.event_rx.try_recv() {
@@ -294,12 +314,15 @@ impl UiState {
             }
         }
         for ev in events {
-            let sync_port = matches!(&ev, BackendEvent::Config(_));
+            let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_toast = matches!(&ev, BackendEvent::Toast(_));
             let import_succeeded = matches!(
                 &ev,
                 BackendEvent::SubscriptionImportFinished { ok: true, .. }
             );
+            if matches!(&ev, BackendEvent::SystemProxyTakeoverRequired(_)) {
+                takeover_required = true;
+            }
             self.app.apply_event(ev);
             if sync_port {
                 self.port_edit.replace_text(&self.app.port_draft);
@@ -311,6 +334,9 @@ impl UiState {
                 self.toast_shown_at = Some(Instant::now());
             }
             changed = true;
+        }
+        if takeover_required && !self.is_main_window_visible() && !self.is_popover_visible() {
+            self.show_main_window(Some(Page::Settings));
         }
         changed
     }

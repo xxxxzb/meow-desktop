@@ -7,7 +7,7 @@ The legacy in-window preview button (`tb-menubar-toggle`) has been removed from 
 ## Sub-features
 
 - `menubar-status-item` shows a monochrome template `M` + stacked right-aligned `↑`/`↓` compact rates while taking over traffic, and dims to `M` only (~55% alpha) when traffic is not taken over.
-- `menubar-toggles` shows and toggles `mb-sysproxy` (`mb-sysproxy-sw`) and `mb-tun` (`mb-tun-sw`), reflecting both enabled (`menubar`) and disabled (`menubar-off`) states.
+- `menubar-toggles` shows and toggles `mb-sysproxy` (`mb-sysproxy-sw`) and `mb-tun` (`mb-tun-sw`), reflecting enabled (`menubar`), disabled (`menubar-off`), external-app conflict (`menubar-other-app` / `menubar-other-app-light` with `mb-sysproxy-other-notice`), and inline takeover confirmation (`menubar-takeover` / `menubar-takeover-light` with `mb-sysproxy-takeover`, `mb-sysproxy-takeover-confirm`, `mb-sysproxy-takeover-cancel`) states.
 - `menubar-modes` switches outbound routing mode via `mb-mode-rule`, `mb-mode-global`, and `mb-mode-direct`.
 - `menubar-nodes` selects quick nodes (`mb-node-自动选择`, `mb-node-东京 03`, etc.) or jumps to all nodes (`mb-all-nodes`).
 - `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings` / `mb-sub-item`), or quits (`mb-quit`).
@@ -37,6 +37,10 @@ Preconditions:
    - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-off --label menubar-off --crop menubar-flyout`
 3. **Assert flyout keys.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/menubar/menubar-dark.tree.json" --present menubar-flyout --present mb-sysproxy-sw --present mb-tun-sw --present mb-mode-rule --present mb-open-main --present mb-quit`.
 4. **Switch outbound mode inside flyout.** Write `/tmp/meow-verify-$RUN_ID/mb-global.json` containing `[{"t": 0.1, "type": "tap", "key": "mb-mode-global"}, {"t": 0.35, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label after-mode-global --crop menubar-flyout --script "/tmp/meow-verify-$RUN_ID/mb-global.json" --at mark:end`. Visually inspect `after-mode-global.png` vs `menubar-dark.png` to confirm `全局` becomes active.
+5. **Verify OtherApp conflict & inline takeover confirmation inside flyout (dark & light).**
+   - Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-other-app --label menubar-other-dark --crop menubar-flyout` and `--scene menubar-other-app-light --label menubar-other-light --crop menubar-flyout`. Assert `mb-sysproxy-other-notice` is present and visually inspect the PNGs to confirm clear Chinese annotation inside the 340pt card without truncation or overflow.
+   - Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-takeover --label menubar-takeover-dark --crop menubar-flyout` and `--scene menubar-takeover-light --label menubar-takeover-light --crop menubar-flyout`. Assert `mb-sysproxy-takeover`, `mb-sysproxy-takeover-confirm`, and `mb-sysproxy-takeover-cancel` are present.
+   - Write `/tmp/meow-verify-$RUN_ID/mb-takeover-cancel.json` containing `[{"t": 0.1, "type": "tap", "key": "mb-sysproxy-takeover-cancel"}, {"t": 0.35, "type": "mark", "name": "end"}]` and drive `--scene menubar-takeover --label menubar-takeover-after-cancel --crop menubar-flyout --script "/tmp/meow-verify-$RUN_ID/mb-takeover-cancel.json" --at mark:end`; assert `mb-sysproxy-takeover` is absent.
 
 ## Verifying the real macOS system menu bar (isolated live session)
 

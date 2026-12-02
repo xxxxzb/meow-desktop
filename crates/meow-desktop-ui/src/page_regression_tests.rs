@@ -7,13 +7,14 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use meow_desktop_model::{
-    AppState, BackendEvent, ConnectionFilter, DnsMode, LogLevel, OutboundMode, Page,
-    SystemProxyState, ThemePreference, UiCommand, UpdateChannel,
+    AppState, BackendEvent, ConnectionFilter, DnsMode, LogLevel, OutboundMode,
+    PAC_AUTO_CONFIG_ENDPOINT, Page, Port, SystemProxyConflictKind, SystemProxyState,
+    SystemProxyTakeoverPrompt, ThemePreference, UiCommand, UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use crate::menubar::{self, PopoverEvent, PopoverState};
-use crate::{UiBridge, UiState, on_popover_key, shell};
+use crate::{UiBridge, UiState, on_key, on_popover_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
@@ -383,5 +384,203 @@ fn menubar_popover_long_primary_group_keeps_all_nodes_inside_340pt_card() {
     assert_eq!(
         *events.lock().expect("lock popover events"),
         vec![PopoverEvent::OpenPage(Page::Proxies)]
+    );
+}
+
+#[test]
+fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    app.active_port = Some(Port::try_new(17890).expect("valid port"));
+    app.system_proxy = SystemProxyState::OtherApp {
+        endpoint: "127.0.0.1:7890".into(),
+    };
+
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+
+    // OtherApp badge, inline status, and toolbar conflict indicator are visible proactively.
+    assert!(rt.find("set-sysproxy-other-badge").is_some());
+    assert!(rt.find("set-sysproxy-other-status").is_some());
+    assert!(rt.find("tb-sysproxy-conflict-dot").is_some());
+    assert!(rt.find("sysproxy-takeover-card").is_none());
+
+    // Clicking the Settings system proxy toggle dispatches ToggleSystemProxy.
+    click_key(&mut rt, "set-sysproxy", 0.05);
+    assert_eq!(
+        cmd_rx.try_recv().expect("ToggleSystemProxy dispatched"),
+        UiCommand::ToggleSystemProxy
+    );
+
+    // Backend requests confirmation for an active local listener.
+    ev_tx
+        .send(BackendEvent::SystemProxyTakeoverRequired(
+            SystemProxyTakeoverPrompt {
+                endpoint: "127.0.0.1:7890".into(),
+                our_port: 17890,
+                kind: SystemProxyConflictKind::ActiveLocalProxy,
+            },
+        ))
+        .expect("send takeover required");
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.10);
+
+    assert!(rt.find("sysproxy-takeover-card").is_some());
+    assert!(rt.find("sysproxy-takeover-confirm").is_some());
+    assert!(rt.find("sysproxy-takeover-cancel").is_some());
+
+    // Clicking cancel closes the confirmation card without dispatching ForceTakeoverSystemProxy.
+    click_key(&mut rt, "sysproxy-takeover-cancel", 0.15);
+    assert!(rt.find("sysproxy-takeover-card").is_none());
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Escape also dismisses the confirmation card cleanly.
+    ev_tx
+        .send(BackendEvent::SystemProxyTakeoverRequired(
+            SystemProxyTakeoverPrompt {
+                endpoint: PAC_AUTO_CONFIG_ENDPOINT.into(),
+                our_port: 17890,
+                kind: SystemProxyConflictKind::PacAutoConfig,
+            },
+        ))
+        .expect("send pac takeover");
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.20);
+    assert!(rt.find("sysproxy-takeover-card").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.25);
+    assert!(rt.find("sysproxy-takeover-card").is_none());
+
+    // Confirming takeover dispatches ForceTakeoverSystemProxy, and Ours clears all conflict markers.
+    ev_tx
+        .send(BackendEvent::SystemProxyTakeoverRequired(
+            SystemProxyTakeoverPrompt {
+                endpoint: PAC_AUTO_CONFIG_ENDPOINT.into(),
+                our_port: 17890,
+                kind: SystemProxyConflictKind::PacAutoConfig,
+            },
+        ))
+        .expect("send pac takeover again");
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.30);
+    click_key(&mut rt, "sysproxy-takeover-confirm", 0.35);
+    assert_eq!(
+        cmd_rx
+            .try_recv()
+            .expect("ForceTakeoverSystemProxy dispatched"),
+        UiCommand::ForceTakeoverSystemProxy
+    );
+    assert!(rt.find("sysproxy-takeover-card").is_none());
+
+    ev_tx
+        .send(BackendEvent::SystemProxy(SystemProxyState::Ours {
+            port: 17890,
+        }))
+        .expect("send ours");
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.40);
+    assert!(rt.find("set-sysproxy-other-badge").is_none());
+    assert!(rt.find("set-sysproxy-other-status").is_none());
+    assert!(rt.find("tb-sysproxy-conflict-dot").is_none());
+}
+
+#[test]
+fn menubar_popover_displays_other_app_conflict_and_handles_takeover_confirm_and_cancel() {
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.active_port = Some(Port::try_new(17890).expect("valid port"));
+    app.system_proxy = SystemProxyState::OtherApp {
+        endpoint: "127.0.0.1:7890".into(),
+    };
+    app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+        endpoint: "127.0.0.1:7890".into(),
+        our_port: 17890,
+        kind: SystemProxyConflictKind::ActiveLocalProxy,
+    });
+
+    let mut rt = Runtime::new(
+        PopoverState::new(app, Some(sink)),
+        menubar::popover_view,
+        (340.0, 900.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    assert!(rt.find("mb-sysproxy-other-notice").is_some());
+    assert!(rt.find("mb-sysproxy-takeover").is_some());
+    let ([cx, _cy, cw, _ch], _) = rt
+        .presented("mb-sysproxy-takeover-confirm")
+        .expect("confirm button rendered");
+    assert!(
+        cx + cw <= 326.5,
+        "mb-sysproxy-takeover-confirm overflows 340pt popover: x={cx}, w={cw}"
+    );
+
+    // Cancel dismisses inline takeover banner and notifies main window.
+    let (kx, ky) = rt
+        .find("mb-sysproxy-takeover-cancel")
+        .expect("cancel button rendered");
+    rt.pointer_down(kx, ky);
+    rt.pointer_up(kx, ky);
+    rt.frame(0.05);
+    assert!(rt.find("mb-sysproxy-takeover").is_none());
+
+    // Re-show takeover banner and confirm takeover.
+    rt.update(|s, _| {
+        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        });
+    });
+    rt.frame(0.10);
+    let (fx, fy) = rt
+        .find("mb-sysproxy-takeover-confirm")
+        .expect("confirm button rendered");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.15);
+    assert!(rt.find("mb-sysproxy-takeover").is_none());
+
+    assert_eq!(
+        *events.lock().expect("lock popover events"),
+        vec![
+            PopoverEvent::DismissSysproxyTakeover,
+            PopoverEvent::Command(UiCommand::ForceTakeoverSystemProxy),
+        ]
     );
 }

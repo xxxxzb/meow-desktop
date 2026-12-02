@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use meow_core_manager::paths::AppDirs;
 use meow_desktop_model::{AppSettings, AppState, BackendEvent, Port, UiCommand};
-use meow_desktop_ui::{UiBridge, acquire_single_instance, is_headless_invocation, run_app};
+use meow_desktop_ui::{
+    LaunchMode, UiBridge, acquire_single_instance, is_headless_invocation, run_app,
+};
 use tracing::{info, warn};
 
 const APP_ID: &str = "app.meow.desktop";
@@ -26,20 +28,24 @@ fn main() {
         )
         .init();
 
+    let headless = is_headless_invocation();
+    let background_flag = has_background_flag(std::env::args_os().skip(1));
+    let launch_mode = resolve_launch_mode(headless, background_flag);
+
     let env_data_dir = std::env::var_os("MEOW_DATA_DIR");
     let live_headless = should_run_live_headless(
-        is_headless_invocation(),
+        headless,
         std::env::var_os("MEOW_LIVE_HEADLESS").as_deref(),
         env_data_dir.as_deref(),
     );
 
     // Headless Rune snapshot/script runs render scenes deterministically without touching live core or OS state,
     // unless `MEOW_LIVE_HEADLESS=1` is paired with an explicit isolated `MEOW_DATA_DIR`.
-    if is_headless_invocation() && !live_headless {
+    if headless && !live_headless {
         if std::env::var_os("MEOW_LIVE_HEADLESS").is_some() {
             warn!("MEOW_LIVE_HEADLESS requires MEOW_DATA_DIR; falling back to pure headless mode");
         }
-        run_app(AppState::default(), None);
+        run_app(AppState::default(), None, LaunchMode::Foreground);
         return;
     }
 
@@ -68,12 +74,12 @@ fn main() {
 
     if !live_headless && std::env::var_os("MEOW_DESKTOP_DEMO").is_some() {
         initial_state = AppState::demo_fixture(initial_state.settings.theme, false);
-        run_app(initial_state, None);
+        run_app(initial_state, None, launch_mode);
         return;
     }
 
     let (bridge, shutdown) = build_live_bridge(dirs, initial_state.settings.clone());
-    run_app(initial_state, Some(bridge));
+    run_app(initial_state, Some(bridge), launch_mode);
     // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits, `--native --frames`, and `--realtime`).
     shutdown.shutdown();
 }
@@ -186,6 +192,23 @@ fn resolve_app_dirs(env_data_dir: Option<&OsStr>) -> AppDirs {
     AppDirs::default_platform()
 }
 
+fn has_background_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    args.into_iter()
+        .any(|arg| arg.as_ref() == OsStr::new("--background"))
+}
+
+fn resolve_launch_mode(headless: bool, background_flag: bool) -> LaunchMode {
+    if !headless && background_flag {
+        LaunchMode::Background
+    } else {
+        LaunchMode::Foreground
+    }
+}
+
 fn should_run_live_headless(
     headless: bool,
     live_flag: Option<&OsStr>,
@@ -231,6 +254,18 @@ mod tests {
         let port = sock.local_addr().expect("local addr").port();
         drop(sock);
         Port::try_new(port).expect("ephemeral port >= 1024")
+    }
+
+    #[test]
+    fn background_flag_parses_and_headless_overrides_background_launch() {
+        assert!(!has_background_flag::<[&str; 0], _>([]));
+        assert!(!has_background_flag(["--scene", "overview"]));
+        assert!(has_background_flag(["--background"]));
+        assert!(has_background_flag(["--theme", "dark", "--background"]));
+
+        assert_eq!(resolve_launch_mode(false, false), LaunchMode::Foreground);
+        assert_eq!(resolve_launch_mode(false, true), LaunchMode::Background);
+        assert_eq!(resolve_launch_mode(true, true), LaunchMode::Foreground);
     }
 
     #[test]

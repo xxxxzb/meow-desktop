@@ -22,7 +22,11 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .h_full()
             .fill(p.win)
             .center()
-            .child(menubar::flyout_card(s, p, false));
+            .child(menubar::flyout_card(
+                s,
+                p,
+                menubar::FlyoutSurface::ScenePreview,
+            ));
     }
 
     let content_size = cx.layout_size("content-scroll").unwrap_or([1056.0, 768.0]);
@@ -96,30 +100,6 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                         .child(drawer),
                 ),
         );
-    }
-
-    // In-window menubar flyout preview popover with click-outside backdrop scrim
-    if s.show_menubar_preview {
-        root = root
-            .child(
-                el().key("menubar-scrim")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(Color::BLACK.alpha(if p.dark { 0.18 } else { 0.08 }))
-                    .on_press(|st: &mut UiState| st.show_menubar_preview = false),
-            )
-            .child(
-                el().absolute(0.0, TOOLBAR_HEIGHT + 8.0)
-                    .w_full()
-                    .pr(20.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_end()
-                            .child(menubar::flyout_card(s, p, false)),
-                    ),
-            );
     }
 
     // Floating single-slot toast notice at bottom-right
@@ -418,27 +398,6 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
                 })),
         )
         .child(el().size(1.0, 20.0).fill(p.line2))
-        .child(
-            el().key("tb-menubar-toggle")
-                .size(28.0, 28.0)
-                .radius(7.0)
-                .fill(if s.show_menubar_preview {
-                    p.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(p.nav_active)
-                .cursor(Cursor::Pointer)
-                .center()
-                .on_press(|st: &mut UiState| st.show_menubar_preview = !st.show_menubar_preview)
-                .child(
-                    icon(&icons::WINDOW_ICON, 15.0).color(if s.show_menubar_preview {
-                        p.accent
-                    } else {
-                        p.ink2
-                    }),
-                ),
-        )
         .child(
             el().key("tb-theme")
                 .size(28.0, 28.0)

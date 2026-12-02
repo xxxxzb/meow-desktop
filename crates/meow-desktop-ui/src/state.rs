@@ -1,12 +1,20 @@
-//! UI state wrapper (holds pure `AppState`, Rune `TextEdit` controllers, and backend bridge).
+//! UI state wrapper (holds pure `AppState`, Rune `TextEdit` controllers, backend bridge,
+//! and multi-window handles for coordinating the native menu bar popover and Dock icon).
 
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meow_desktop_model::{
     AppState, BackendEvent, OutboundMode, Page, ThemePreference, ToastLevel, ToastNotice, UiCommand,
 };
-use rune::TextEdit;
+use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit};
+
+use crate::menubar::PopoverState;
+use crate::native_tray;
+use crate::tray_logic::{
+    DisplayBounds, PopoverAction, PopoverToggleGate, RawTrayRect, compute_popover_anchor,
+};
 
 const TOAST_AUTO_DISMISS: Duration = Duration::from_millis(4500);
 
@@ -24,14 +32,21 @@ pub struct UiBridge {
     pub on_quit: Option<QuitCallback>,
 }
 
+/// Live multi-window coordination handles attached to `"main"` outside headless unit tests.
+pub(crate) struct DesktopShell {
+    pub main_handle: AppHandle<UiState>,
+    pub popover_handle: AppHandle<PopoverState>,
+    pub toggle_gate: Arc<Mutex<PopoverToggleGate>>,
+    pub displays: Vec<DisplayBounds>,
+}
+
 /// Top-level Rune window state.
 pub struct UiState {
     pub app: AppState,
     pub bridge: Option<UiBridge>,
+    pub(crate) desktop: Option<DesktopShell>,
     /// Renders the standalone macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
     pub menubar_only: bool,
-    /// Optional floating preview of the menubar flyout inside the main window.
-    pub show_menubar_preview: bool,
     /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
     pub toast_shown_at: Option<Instant>,
 
@@ -49,6 +64,56 @@ pub struct UiState {
     pub empty_sub_url_edit: TextEdit,
 }
 
+/// Applies optimistic local UI updates shared between the main window and menubar popover.
+pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
+    match cmd {
+        UiCommand::SetMode(m) => app.mode = *m,
+        UiCommand::SelectProxy { group, node } => {
+            if let Some(g) = app.proxies.proxies.get_mut(group) {
+                g.now = Some(node.clone());
+            }
+        }
+        UiCommand::ToggleRule { index, disabled } => {
+            if let Some(r) = app.rules.rules.get_mut(*index) {
+                r.extra.disabled = *disabled;
+            }
+        }
+        UiCommand::ReorderRule { from, to } => {
+            let len = app.rules.rules.len();
+            if *from < len && *to < len && from != to {
+                let item = app.rules.rules.remove(*from);
+                app.rules.rules.insert(*to, item);
+                for (i, r) in app.rules.rules.iter_mut().enumerate() {
+                    r.index = i;
+                }
+            }
+        }
+        UiCommand::CloseConnection(id) => {
+            app.connections.connections.retain(|c| &c.id != id);
+        }
+        UiCommand::CloseAllConnections => {
+            app.connections.connections.clear();
+        }
+        UiCommand::SetAllowLan(v) => app.settings.allow_lan = *v,
+        UiCommand::SetDnsMode(m) => app.settings.dns_mode = *m,
+        UiCommand::SetDnsUpstream(u) => app.settings.dns_upstream = u.clone(),
+        UiCommand::SetLogLevel(l) => app.settings.log_level = *l,
+        UiCommand::SetLaunchAtLogin(v) => app.settings.launch_at_login = *v,
+        UiCommand::SetUpdateChannel(ch) => app.settings.update_channel = *ch,
+        UiCommand::SwitchSubscription(id) => {
+            app.settings.active_subscription_id = Some(id.clone());
+        }
+        UiCommand::DeleteSubscription(id) => {
+            app.settings.subscriptions.retain(|s| &s.id != id);
+            if app.settings.active_subscription_id.as_deref() == Some(id.as_str()) {
+                app.settings.active_subscription_id =
+                    app.settings.subscriptions.first().map(|s| s.id.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 impl UiState {
     #[must_use]
     pub fn new(app: AppState, bridge: Option<UiBridge>) -> Self {
@@ -57,8 +122,8 @@ impl UiState {
         Self {
             app,
             bridge,
+            desktop: None,
             menubar_only: false,
-            show_menubar_preview: false,
             toast_shown_at: None,
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
@@ -74,61 +139,110 @@ impl UiState {
         }
     }
 
-    pub fn dispatch(&mut self, cmd: UiCommand) {
-        // Optimistic local feedback for instant UI response in live & demo modes.
-        match &cmd {
-            UiCommand::SetMode(m) => self.app.mode = *m,
-            UiCommand::SelectProxy { group, node } => {
-                if let Some(g) = self.app.proxies.proxies.get_mut(group) {
-                    g.now = Some(node.clone());
-                }
-            }
-            UiCommand::ToggleRule { index, disabled } => {
-                if let Some(r) = self.app.rules.rules.get_mut(*index) {
-                    r.extra.disabled = *disabled;
-                }
-            }
-            UiCommand::ReorderRule { from, to } => {
-                let len = self.app.rules.rules.len();
-                if *from < len && *to < len && from != to {
-                    let item = self.app.rules.rules.remove(*from);
-                    self.app.rules.rules.insert(*to, item);
-                    for (i, r) in self.app.rules.rules.iter_mut().enumerate() {
-                        r.index = i;
-                    }
-                }
-            }
-            UiCommand::CloseConnection(id) => {
-                self.app.connections.connections.retain(|c| &c.id != id);
-            }
-            UiCommand::CloseAllConnections => {
-                self.app.connections.connections.clear();
-            }
-            UiCommand::SetAllowLan(v) => self.app.settings.allow_lan = *v,
-            UiCommand::SetDnsMode(m) => self.app.settings.dns_mode = *m,
-            UiCommand::SetDnsUpstream(u) => self.app.settings.dns_upstream = u.clone(),
-            UiCommand::SetLogLevel(l) => self.app.settings.log_level = *l,
-            UiCommand::SetLaunchAtLogin(v) => self.app.settings.launch_at_login = *v,
-            UiCommand::SetUpdateChannel(ch) => self.app.settings.update_channel = *ch,
-            UiCommand::SwitchSubscription(id) => {
-                self.app.settings.active_subscription_id = Some(id.clone());
-            }
-            UiCommand::DeleteSubscription(id) => {
-                self.app.settings.subscriptions.retain(|s| &s.id != id);
-                if self.app.settings.active_subscription_id.as_deref() == Some(id.as_str()) {
-                    self.app.settings.active_subscription_id = self
-                        .app
-                        .settings
-                        .subscriptions
-                        .first()
-                        .map(|s| s.id.clone());
-                }
-            }
-            _ => {}
-        }
+    pub(crate) fn with_desktop(mut self, desktop: DesktopShell) -> Self {
+        self.desktop = Some(desktop);
+        self
+    }
 
+    pub fn dispatch(&mut self, cmd: UiCommand) {
+        apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);
+        }
+        self.sync_external_surfaces(false);
+    }
+
+    pub(crate) fn dispatch_from_tray_menu(&mut self, cmd: UiCommand) {
+        apply_optimistic_command(&mut self.app, &cmd);
+        if let Some(bridge) = &self.bridge {
+            let _ = bridge.command_tx.try_send(cmd);
+        }
+        self.sync_external_surfaces(true);
+    }
+
+    /// Synchronizes the native menu bar icon/menu and, ONLY while visible, the floating popover.
+    pub(crate) fn sync_external_surfaces(&self, force_tray_checks: bool) {
+        native_tray::sync(&self.app, force_tray_checks);
+        if let Some(desk) = &self.desktop
+            && desk.popover_handle.is_visible()
+        {
+            let snapshot = self.app.clone();
+            desk.popover_handle.update(move |p, _| {
+                p.app = snapshot;
+            });
+        }
+    }
+
+    pub(crate) fn handle_tray_left_click(&mut self, rect: RawTrayRect) {
+        let Some(desk) = &self.desktop else {
+            return;
+        };
+        let action = desk
+            .toggle_gate
+            .lock()
+            .map(|mut g| g.on_tray_left_down(Instant::now()))
+            .unwrap_or(PopoverAction::None);
+
+        match action {
+            PopoverAction::None => {}
+            PopoverAction::Hide => {
+                desk.popover_handle.hide();
+            }
+            PopoverAction::Open => {
+                let live_displays = native_tray::current_displays();
+                let displays = if live_displays.is_empty() {
+                    &desk.displays
+                } else {
+                    &live_displays
+                };
+                let anchor =
+                    compute_popover_anchor(rect, displays, self.app.is_taking_over_traffic());
+                let snapshot = self.app.clone();
+                desk.popover_handle.update(move |p, _| {
+                    p.app = snapshot;
+                });
+                desk.popover_handle.place(
+                    DisplayTarget::Primary,
+                    OverlayPlacement::Edge {
+                        edge: ScreenEdge::Top,
+                        margin: anchor.top_y,
+                        align: Align::Start,
+                        inset: anchor.left_x,
+                    },
+                );
+                desk.popover_handle.open();
+            }
+        }
+    }
+
+    pub(crate) fn is_main_window_visible(&self) -> bool {
+        self.desktop
+            .as_ref()
+            .is_some_and(|desk| desk.main_handle.is_visible())
+    }
+
+    /// Restores the Dock icon, optionally switches page, dismisses the popover, and focuses main.
+    pub(crate) fn show_main_window(&mut self, target_page: Option<Page>) {
+        if let Some(page) = target_page {
+            self.go(page);
+        }
+        if let Some(desk) = &self.desktop {
+            let dismiss = desk
+                .toggle_gate
+                .lock()
+                .map(|mut g| g.on_explicit_dismiss())
+                .unwrap_or(PopoverAction::Hide);
+            if dismiss == PopoverAction::Hide || desk.popover_handle.is_visible() {
+                desk.popover_handle.hide();
+            }
+            desk.main_handle.set_dock_icon(true);
+            desk.main_handle.open();
+        }
+    }
+
+    pub(crate) fn hide_dock_icon_for_close(&self) {
+        if let Some(desk) = &self.desktop {
+            desk.main_handle.set_dock_icon(false);
         }
     }
 

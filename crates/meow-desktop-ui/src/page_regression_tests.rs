@@ -4,15 +4,16 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use meow_desktop_model::{
     AppState, BackendEvent, ConnectionFilter, DnsMode, LogLevel, OutboundMode, Page,
-    ThemePreference, UiCommand, UpdateChannel,
+    SystemProxyState, ThemePreference, UiCommand, UpdateChannel,
 };
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-use crate::{UiBridge, UiState, shell};
+use crate::menubar::{self, PopoverEvent, PopoverState};
+use crate::{UiBridge, UiState, on_popover_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
@@ -210,27 +211,177 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
 }
 
 #[test]
-fn menubar_flyout_switches_mode_and_navigates_to_settings() {
-    let (mut rt, cmd_rx) = make_runtime(Page::Overview);
+fn main_toolbar_omits_in_window_menubar_preview_toggle() {
+    let (rt, _cmd_rx) = make_runtime(Page::Overview);
 
-    assert!(rt.find("menubar-flyout").is_none());
-    click_key(&mut rt, "tb-menubar-toggle", 0.05);
+    assert!(rt.find("page-Overview").is_some());
     assert!(
-        rt.find("menubar-flyout").is_some(),
-        "toolbar toggle should open menubar flyout preview"
+        rt.find("tb-menubar-toggle").is_none(),
+        "toolbar must not render legacy tb-menubar-toggle"
     );
-
-    click_key(&mut rt, "mb-mode-global", 0.10);
-    assert_eq!(
-        cmd_rx.try_recv().expect("SetMode dispatched"),
-        UiCommand::SetMode(OutboundMode::Global)
-    );
-
-    click_key(&mut rt, "mb-open-settings", 0.15);
     assert!(
         rt.find("menubar-flyout").is_none(),
-        "navigating from menubar should dismiss flyout"
+        "main window must not render an in-window menubar flyout"
     );
-    assert_eq!(rt.state.app.page, Page::Settings);
-    assert!(rt.find("page-Settings").is_some());
+}
+
+#[test]
+fn menubar_popover_dispatches_toggles_mode_node_navigation_and_quit() {
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut rt = Runtime::new(
+        PopoverState::new(app, Some(sink)),
+        menubar::popover_view,
+        (340.0, 800.0),
+        Env::new(true, 2.0),
+    );
+    rt.on_key = Some(on_popover_key);
+    rt.frame(0.0);
+    let (_, active_quit_y) = rt
+        .find("mb-quit")
+        .expect("mb-quit present in active popover");
+
+    let click_popover = |rt: &mut Runtime<PopoverState>, key: &str, t: f64| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected popover control '{key}' to be rendered"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(t);
+    };
+
+    assert!(rt.find("menubar-flyout").is_some());
+    assert!(rt.find("mb-sysproxy-sw").is_some());
+    assert!(rt.find("mb-tun-sw").is_some());
+
+    click_popover(&mut rt, "mb-sysproxy", 0.05);
+    click_popover(&mut rt, "mb-tun", 0.10);
+    click_popover(&mut rt, "mb-mode-global", 0.15);
+    assert_eq!(rt.state.app.mode, OutboundMode::Global);
+
+    click_popover(&mut rt, "mb-node-东京 02", 0.20);
+    click_popover(&mut rt, "mb-all-nodes", 0.25);
+    click_popover(&mut rt, "mb-open-settings", 0.30);
+    click_popover(&mut rt, "mb-sub-item", 0.35);
+    click_popover(&mut rt, "mb-open-win", 0.40);
+    click_popover(&mut rt, "mb-open-main", 0.45);
+    click_popover(&mut rt, "mb-quit", 0.50);
+
+    // Verify popover keyboard shortcuts (Escape, Cmd+O, Cmd+,, Cmd+Q).
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.55);
+    rt.key(KeyEvent {
+        key: Key::Command('o'),
+        mods: Mods::default(),
+    });
+    rt.frame(0.60);
+    rt.key(KeyEvent {
+        key: Key::Command(','),
+        mods: Mods::default(),
+    });
+    rt.frame(0.65);
+    rt.key(KeyEvent {
+        key: Key::Command('q'),
+        mods: Mods::default(),
+    });
+    rt.frame(0.70);
+
+    let recorded = events.lock().expect("lock popover events").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            PopoverEvent::Command(UiCommand::ToggleSystemProxy),
+            PopoverEvent::Command(UiCommand::ToggleTun),
+            PopoverEvent::Command(UiCommand::SetMode(OutboundMode::Global)),
+            PopoverEvent::Command(UiCommand::SelectProxy {
+                group: "节点选择".into(),
+                node: "东京 02".into(),
+            }),
+            PopoverEvent::OpenPage(Page::Proxies),
+            PopoverEvent::OpenPage(Page::Settings),
+            PopoverEvent::OpenPage(Page::Settings),
+            PopoverEvent::OpenPage(Page::Overview),
+            PopoverEvent::OpenPage(Page::Overview),
+            PopoverEvent::Quit,
+            PopoverEvent::Dismiss,
+            PopoverEvent::OpenPage(Page::Overview),
+            PopoverEvent::OpenPage(Page::Settings),
+            PopoverEvent::Quit,
+        ]
+    );
+
+    // Off state renders compactly without sparkline while keeping toggles accessible.
+    rt.update(|s, _| {
+        s.app.system_proxy = SystemProxyState::Off;
+    });
+    rt.frame(0.75);
+    let (_, off_quit_y) = rt.find("mb-quit").expect("mb-quit present in off popover");
+    assert!(
+        active_quit_y > off_quit_y,
+        "active popover bottom ({active_quit_y}pt) should be lower than compact off popover ({off_quit_y}pt)"
+    );
+    assert!(rt.find("menubar-flyout").is_some());
+    assert!(rt.find("mb-sysproxy").is_some());
+    assert!(rt.find("mb-tun").is_some());
+}
+
+#[test]
+fn menubar_popover_long_primary_group_keeps_all_nodes_inside_340pt_card() {
+    const LONG_GROUP: &str = "🚀 全球高速低延迟专线节点自动负载均衡选择组";
+
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut primary = app
+        .proxies
+        .proxies
+        .remove("节点选择")
+        .expect("demo fixture contains 节点选择");
+    primary.name = LONG_GROUP.into();
+    app.proxies
+        .proxies
+        .retain(|k, p| k == "GLOBAL" || !p.is_group());
+    app.proxies.proxies.insert(LONG_GROUP.into(), primary);
+    assert_eq!(app.primary_group_name().as_deref(), Some(LONG_GROUP));
+
+    let mut rt = Runtime::new(
+        PopoverState::new(app, Some(sink)),
+        menubar::popover_view,
+        (340.0, 720.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let ([x, _y, w, _h], _opacity) = rt.presented("mb-all-nodes").expect("mb-all-nodes rendered");
+    let right_edge = x + w;
+    assert!(
+        right_edge <= 326.5,
+        "mb-all-nodes overflows 340pt popover inner margin: x={x}, w={w}, right_edge={right_edge}"
+    );
+
+    let (cx, cy) = rt.find("mb-all-nodes").expect("mb-all-nodes hit center");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.05);
+
+    assert_eq!(
+        *events.lock().expect("lock popover events"),
+        vec![PopoverEvent::OpenPage(Page::Proxies)]
+    );
 }

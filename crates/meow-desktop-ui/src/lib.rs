@@ -5,26 +5,49 @@
 mod chart;
 mod icons;
 mod menubar;
+mod native_tray;
 #[cfg(test)]
 mod page_regression_tests;
 mod pages;
 mod shell;
 pub mod state;
 mod theme;
+mod tray_logic;
 mod widgets;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use meow_desktop_model::{
     AppState, Page, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyState,
     ThemePreference, UiCommand,
 };
-use rune::{App, AppSpec, Chrome, Key, KeyEvent, Tx, Waker};
+use rune::{
+    AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker,
+    WindowOptions, WindowSpec,
+};
+
+use crate::menubar::{FlyoutTarget, PopoverEvent, PopoverEventHandler, PopoverState};
+use crate::native_tray::NativeTrayEvent;
+use crate::state::DesktopShell;
+use crate::theme::FLYOUT_WIDTH;
+use crate::tray_logic::{DisplayBounds, PopoverAction, PopoverToggleGate};
 
 pub use state::{UiBridge, UiState};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Initial presentation mode for [`run_app`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// Opens the main desktop window with a Dock icon (standard interactive launch).
+    #[default]
+    Foreground,
+    /// Starts silently in the macOS menu bar with no Dock icon and no main window (`--background`).
+    Background,
+}
 
 type SceneSpec = (&'static str, fn(&mut UiState));
 
@@ -185,43 +208,235 @@ pub fn acquire_single_instance(app_id: &str) -> bool {
     rune::single_instance(app_id)
 }
 
-/// Launches the native Rune desktop application (or runs Rune's headless snapshot/script tooling).
-pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>) {
-    let mut on_ready_cb = bridge.as_mut().and_then(|b| b.on_ready.take());
-
-    let spec = AppSpec {
-        title: "Meow",
-        size: (1280.0, 820.0),
-        min_size: Some((960.0, 640.0)),
-        init: || UiState::new(AppState::default(), None),
-        view: shell::view,
-        scenes: SCENES,
-        fonts: &[],
-        families: ("Inter", "ui-monospace"),
-        setup: Some(on_setup),
-        poll: Some(on_poll),
-        on_key: Some(on_key),
+/// Launches the native multi-window Rune desktop application (main window + menu bar popover)
+/// or runs Rune's headless snapshot/script tooling.
+pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mode: LaunchMode) {
+    let ready_slot = Arc::new(Mutex::new(bridge.as_mut().and_then(|b| b.on_ready.take())));
+    let services_started = Arc::new(AtomicBool::new(false));
+    let run_options = RunOptions {
+        accessory: launch_mode == LaunchMode::Background,
     };
 
-    let mut app = App::new(spec)
-        .chrome(Chrome {
-            full_size_content: true,
-            traffic_lights: Some((16.0, 18.0)),
-            drag_regions: true,
-        })
-        .keep_running()
-        .on_quit(on_quit)
-        .init(move || UiState::new(initial_state, bridge));
+    rune::run_windows_with(run_options, move |displays| -> Vec<AnyWindowSpec> {
+        let display_bounds: Vec<DisplayBounds> = displays
+            .iter()
+            .map(|d| {
+                let [x, y, width, height] = d.native_bounds();
+                DisplayBounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                    scale: d.scale,
+                    primary: d.primary,
+                }
+            })
+            .collect();
 
-    if on_ready_cb.is_some() {
-        app = app.on_ready(move |_| {
-            if let Some(cb) = on_ready_cb.take() {
-                cb();
+        let toggle_gate = Arc::new(Mutex::new(PopoverToggleGate::default()));
+
+        let main_spec = AppSpec {
+            title: "Meow",
+            size: (1280.0, 820.0),
+            min_size: Some((960.0, 640.0)),
+            init: || UiState::new(AppState::default(), None),
+            view: shell::view,
+            scenes: SCENES,
+            fonts: &[],
+            families: ("Inter", "ui-monospace"),
+            setup: Some(on_setup),
+            poll: Some(on_poll),
+            on_key: Some(on_key),
+        };
+        let popover_spec = AppSpec {
+            title: "Meow Menu",
+            size: (FLYOUT_WIDTH, 708.0),
+            min_size: Some((FLYOUT_WIDTH, 0.0)),
+            init: || PopoverState::new(AppState::default(), None),
+            view: menubar::popover_view,
+            scenes: &[],
+            fonts: &[],
+            families: ("Inter", "ui-monospace"),
+            setup: None,
+            poll: None,
+            on_key: Some(on_popover_key),
+        };
+
+        let mut main_app = App::new(main_spec);
+        let main_handle = main_app.handle();
+
+        let mut popover_app = App::new(popover_spec);
+        let popover_handle = popover_app.handle();
+
+        let popover_events = build_popover_event_handler(
+            main_handle.clone(),
+            popover_handle.clone(),
+            Arc::clone(&toggle_gate),
+        );
+
+        let initial_tray_app = initial_state.clone();
+        let start_services: Arc<dyn Fn() + Send + Sync> = {
+            let started = Arc::clone(&services_started);
+            let ready_slot = Arc::clone(&ready_slot);
+            let main_handle = main_handle.clone();
+            let popover_handle = popover_handle.clone();
+            let toggle_gate = Arc::clone(&toggle_gate);
+            Arc::new(move || {
+                if started.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if !rune::is_headless() {
+                    install_live_tray(
+                        &initial_tray_app,
+                        main_handle.clone(),
+                        popover_handle.clone(),
+                        Arc::clone(&toggle_gate),
+                    );
+                }
+                if let Ok(mut guard) = ready_slot.lock()
+                    && let Some(cb) = guard.take()
+                {
+                    cb();
+                }
+                main_handle.wake();
+            })
+        };
+
+        let start_for_main = Arc::clone(&start_services);
+        let start_for_popover = Arc::clone(&start_services);
+
+        let popover_initial_state = initial_state.clone();
+        let desktop_shell = DesktopShell {
+            main_handle,
+            popover_handle,
+            toggle_gate,
+            displays: display_bounds,
+        };
+
+        main_app = main_app
+            .chrome(Chrome {
+                full_size_content: true,
+                traffic_lights: Some((16.0, 18.0)),
+                drag_regions: true,
+            })
+            .standard_menus()
+            .keep_running()
+            .on_close(on_main_close)
+            .on_quit(on_main_quit)
+            .on_reopen(on_main_reopen)
+            .on_ready(move |_| {
+                start_for_main();
+            })
+            .init(move || UiState::new(initial_state, bridge).with_desktop(desktop_shell));
+
+        if launch_mode == LaunchMode::Background {
+            main_app = main_app.windowless();
+        }
+
+        popover_app = popover_app
+            .configured_options(
+                WindowOptions::launcher_panel()
+                    .macos(|m| m.corner_radius(14.0).shadow(true).level(25)),
+            )
+            .fit_content_height()
+            .keep_running()
+            .on_focus(on_popover_focus)
+            .on_ready(move |_| {
+                start_for_popover();
+            })
+            .init(move || PopoverState::new(popover_initial_state, Some(popover_events)));
+
+        // Keep `"main"` first so Rune headless tooling targets it by default.
+        vec![
+            WindowSpec::from_app("main", main_app).boxed(),
+            WindowSpec::from_app("menubar-popover", popover_app).boxed(),
+        ]
+    });
+
+    native_tray::teardown();
+}
+
+fn build_popover_event_handler(
+    main_handle: AppHandle<UiState>,
+    popover_handle: AppHandle<PopoverState>,
+    toggle_gate: Arc<Mutex<PopoverToggleGate>>,
+) -> PopoverEventHandler {
+    Arc::new(move |ev| match ev {
+        PopoverEvent::Command(cmd) => {
+            main_handle.update(move |s, _| {
+                s.dispatch(cmd);
+            });
+        }
+        PopoverEvent::OpenPage(page) => {
+            main_handle.update(move |s, _| {
+                s.show_main_window(Some(page));
+            });
+        }
+        PopoverEvent::Dismiss => {
+            if let Ok(mut guard) = toggle_gate.lock() {
+                let _ = guard.on_explicit_dismiss();
             }
-        });
-    }
+            popover_handle.hide();
+        }
+        PopoverEvent::FocusLost => {
+            let action = toggle_gate
+                .lock()
+                .map(|mut g| g.on_focus_lost(Instant::now()))
+                .unwrap_or(PopoverAction::Hide);
+            if action == PopoverAction::Hide {
+                popover_handle.hide();
+            }
+        }
+        PopoverEvent::Quit => {
+            if let Ok(mut guard) = toggle_gate.lock() {
+                let _ = guard.on_explicit_dismiss();
+            }
+            popover_handle.hide();
+            main_handle.quit();
+        }
+    })
+}
 
-    app.run();
+fn install_live_tray(
+    initial_app: &AppState,
+    main_handle: AppHandle<UiState>,
+    popover_handle: AppHandle<PopoverState>,
+    toggle_gate: Arc<Mutex<PopoverToggleGate>>,
+) {
+    native_tray::install(initial_app, move |ev| match ev {
+        NativeTrayEvent::LeftClickDown(rect) => {
+            main_handle.update(move |s, _| {
+                s.handle_tray_left_click(rect);
+            });
+        }
+        NativeTrayEvent::RightClickDown => {
+            let action = toggle_gate
+                .lock()
+                .map(|mut g| g.on_tray_right_down())
+                .unwrap_or(PopoverAction::None);
+            if action == PopoverAction::Hide {
+                popover_handle.hide();
+            }
+        }
+        NativeTrayEvent::ToggleSystemProxy => {
+            main_handle.update(|s, _| {
+                s.dispatch_from_tray_menu(UiCommand::ToggleSystemProxy);
+            });
+        }
+        NativeTrayEvent::ToggleTun => {
+            main_handle.update(|s, _| {
+                s.dispatch_from_tray_menu(UiCommand::ToggleTun);
+            });
+        }
+        NativeTrayEvent::OpenMain => {
+            main_handle.update(|s, _| {
+                s.show_main_window(Some(Page::Overview));
+            });
+        }
+        NativeTrayEvent::Quit => {
+            main_handle.quit();
+        }
+    });
 }
 
 fn on_setup(s: &mut UiState, waker: Waker) {
@@ -233,7 +448,11 @@ fn on_setup(s: &mut UiState, waker: Waker) {
 }
 
 fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.drain_backend_events();
+    let backend_changed = s.drain_backend_events();
+    if backend_changed {
+        s.sync_external_surfaces(false);
+    }
+    let mut changed = backend_changed;
     if s.maybe_auto_dismiss_toast() {
         changed = true;
     }
@@ -243,12 +462,55 @@ fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_quit(s: &mut UiState, _tx: &mut Tx) {
+fn on_main_close(s: &mut UiState, _tx: &mut Tx) {
+    if !rune::quitting() {
+        s.hide_dock_icon_for_close();
+    }
+}
+
+fn on_main_reopen(s: &mut UiState, has_visible_windows: bool, _tx: &mut Tx) -> bool {
+    if !has_visible_windows || !s.is_main_window_visible() {
+        s.show_main_window(None);
+        return true;
+    }
+    false
+}
+
+fn on_main_quit(s: &mut UiState, _tx: &mut Tx) {
+    native_tray::teardown();
     s.dispatch(UiCommand::Quit);
     if let Some(bridge) = &s.bridge
         && let Some(cb) = &bridge.on_quit
     {
         cb();
+    }
+}
+
+fn on_popover_focus(s: &mut PopoverState, focused: bool, _tx: &mut Tx) {
+    if !focused {
+        s.emit(PopoverEvent::FocusLost);
+    }
+}
+
+fn on_popover_key(s: &mut PopoverState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Escape => {
+            s.emit(PopoverEvent::Dismiss);
+            true
+        }
+        Key::Command('o') => {
+            s.emit(PopoverEvent::OpenPage(Page::Overview));
+            true
+        }
+        Key::Command(',') => {
+            s.emit(PopoverEvent::OpenPage(Page::Settings));
+            true
+        }
+        Key::Command('q') => {
+            s.request_quit(tx);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -298,7 +560,6 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Key::Command('o') => {
-            s.show_menubar_preview = false;
             s.go(Page::Overview);
             return true;
         }
@@ -309,15 +570,9 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => {}
     }
-    if matches!(ev.key, Key::Escape) {
-        if s.app.selected_conn_id.is_some() {
-            s.app.selected_conn_id = None;
-            return true;
-        }
-        if s.show_menubar_preview {
-            s.show_menubar_preview = false;
-            return true;
-        }
+    if matches!(ev.key, Key::Escape) && s.app.selected_conn_id.is_some() {
+        s.app.selected_conn_id = None;
+        return true;
     }
     false
 }

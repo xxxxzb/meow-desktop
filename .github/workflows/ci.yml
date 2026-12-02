@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Local macOS CI
+    runs-on: [self-hosted, macOS, ARM64, local]
+    env:
+      CARGO_TARGET_DIR: /Users/ben/actions-runners/meow-desktop/.cargo-target
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Link local rune dependency
+        run: |
+          if [[ ! -d /Users/ben/workspace/bot/grok-desktop-rune/rune/crates/rune ]]; then
+            echo "Missing local rune dependency at /Users/ben/workspace/bot/grok-desktop-rune/rune/crates/rune" >&2
+            exit 1
+          fi
+          ln -sfn /Users/ben/workspace/bot/grok-desktop-rune "$GITHUB_WORKSPACE/../../grok-desktop-rune"
+
+      - name: Run local CI (fmt, check, clippy, test)
+        run: ./scripts/ci.sh

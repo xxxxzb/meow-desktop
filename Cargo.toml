@@ -44,6 +44,7 @@ meow-desktop-ui = { path = "crates/meow-desktop-ui" }
 
 # Rune UI (ONLY meow-desktop-ui may depend on this; pinned locally to anomalyco/rune dev@3993b5c)
 rune = { path = "../../grok-desktop-rune/rune/crates/rune", features = ["native-file-dialog"] }
+tray-icon = { version = "0.27", default-features = false }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

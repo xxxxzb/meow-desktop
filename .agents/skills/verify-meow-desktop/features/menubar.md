@@ -1,34 +1,68 @@
-# Menubar flyout
+# Menubar icon & floating popover
 
-The menubar flyout gives quick access to system proxy and TUN toggles, outbound mode (`规则` / `全局` / `直连`), quick node selection, subscription usage summary, opening the main window (`Cmd+O`), and quitting (`Cmd+Q`).
+Meow runs a persistent macOS menu bar status item (`NSStatusItem`, monochrome template `M` + two-line real-time upload/download readout when active; dimmed `M` without rates when off) paired with a standalone non-activating floating popover (`menubar-popover`) and a native right-click context menu.
+
+The legacy in-window preview button (`tb-menubar-toggle`) has been removed from the main toolbar.
 
 ## Sub-features
 
+- `menubar-status-item` shows a monochrome template `M` + stacked right-aligned `↑`/`↓` compact rates while taking over traffic, and dims to `M` only (~55% alpha) when traffic is not taken over.
 - `menubar-toggles` shows and toggles `mb-sysproxy` (`mb-sysproxy-sw`) and `mb-tun` (`mb-tun-sw`), reflecting both enabled (`menubar`) and disabled (`menubar-off`) states.
 - `menubar-modes` switches outbound routing mode via `mb-mode-rule`, `mb-mode-global`, and `mb-mode-direct`.
 - `menubar-nodes` selects quick nodes (`mb-node-自动选择`, `mb-node-东京 03`, etc.) or jumps to all nodes (`mb-all-nodes`).
-- `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings`), or quits (`mb-quit`).
+- `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings` / `mb-sub-item`), or quits (`mb-quit`).
+- `menubar-context-menu` opens on right-click with checkable `系统代理` / `TUN 模式`, separator, `打开 Meow`, and `退出 Meow`.
+- `menubar-dock-lifecycle` hides the Dock icon when closing the main window (`Cmd+W` / red close button) while keeping the status item and `meow` core alive, and restores the Dock icon on reopen.
+- `menubar-background-launch` starts silently with `--background` (accessory mode, no Dock icon, no main window) while still starting `meow` core and registering the status item.
 
 ## How to get to it (user POV)
 
-- Click the Meow status bar icon in the macOS menu bar, or click `tb-menubar-toggle` in the desktop toolbar to preview the flyout.
-- Press `Escape` or `Cmd+O` to dismiss the flyout preview and return to Overview.
+- Left-click the Meow status bar icon in the macOS menu bar to open or dismiss the floating popover directly beneath it.
+- Right-click the Meow status bar icon to open the native macOS context menu.
+- Press `Escape` or click outside to dismiss the popover; press `Cmd+O` to open Overview, `Cmd+,` to open Settings, or `Cmd+Q` to quit.
 
-## Driving it with verify-meow
+## Driving it headlessly with verify-meow
 
 Preconditions:
 
 - `verify-meow.sh doctor` reports `READY`.
 - Scratch directory `/tmp/meow-verify-$RUN_ID` exists.
 
-- **Capture active, light, and off states.** Run:
-  - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label menubar-dark --crop menubar-flyout`
-  - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-light --label menubar-light --crop menubar-flyout`
-  - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-off --label menubar-off --crop menubar-flyout`
-- **Assert flyout keys.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/menubar/menubar-dark.tree.json" --present menubar-flyout --present mb-sysproxy-sw --present mb-mode-rule --present mb-open-main --present mb-quit`.
-- **Switch outbound mode inside flyout.** Write `/tmp/meow-verify-$RUN_ID/mb-global.json` containing `[{"t": 0.1, "type": "tap", "key": "mb-mode-global"}, {"t": 0.35, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label after-mode-global --crop menubar-flyout --script "/tmp/meow-verify-$RUN_ID/mb-global.json" --at mark:end`. Visually inspect `after-mode-global.png` vs `menubar-dark.png` to confirm `全局` becomes active.
+1. **Assert main toolbar has no legacy preview toggle.** Run:
+   - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene overview --label overview-no-toggle`
+   - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/menubar/overview-no-toggle.tree.json" --present page-Overview --present tb-theme --absent tb-menubar-toggle --absent menubar-flyout`
+2. **Capture active, light, and off states.** Run:
+   - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label menubar-dark --crop menubar-flyout`
+   - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-light --label menubar-light --crop menubar-flyout`
+   - `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-off --label menubar-off --crop menubar-flyout`
+3. **Assert flyout keys.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh assert-key "target/verify-proof/$RUN_ID/menubar/menubar-dark.tree.json" --present menubar-flyout --present mb-sysproxy-sw --present mb-tun-sw --present mb-mode-rule --present mb-open-main --present mb-quit`.
+4. **Switch outbound mode inside flyout.** Write `/tmp/meow-verify-$RUN_ID/mb-global.json` containing `[{"t": 0.1, "type": "tap", "key": "mb-mode-global"}, {"t": 0.35, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label after-mode-global --crop menubar-flyout --script "/tmp/meow-verify-$RUN_ID/mb-global.json" --at mark:end`. Visually inspect `after-mode-global.png` vs `menubar-dark.png` to confirm `全局` becomes active.
+
+## Verifying the real macOS system menu bar (isolated live session)
+
+Never use production `~/Library/Application Support/Meow` or kill unrelated processes. Always isolate with `MEOW_DESKTOP_DEV=1` and a disposable `MEOW_DATA_DIR`:
+
+1. **Launch isolated foreground instance:**
+   ```bash
+   MEOW_DESKTOP_DEV=1 MEOW_DATA_DIR=/tmp/meow-menubar-live MEOW_MIXED_PORT=17990 target/debug/meow-desktop &
+   ```
+   (Use `MEOW_DESKTOP_DEMO=1` to inspect the active `M` + 2-line speed state without altering real OS system proxy settings.)
+2. **Probe live `NSStatusItem` via `Quartz` (`uv run`)**: query `CGWindowListCopyWindowInfo` for `kCGWindowOwnerPID == <pid>` and confirm a status-bar-level (`kCGWindowLayer == 25`) window exists at the top of the screen, plus `meow.pid` / `controller.sock` inside `/tmp/meow-menubar-live`.
+3. **Drive real menu bar interactions & capture top-right screenshots (`screencapture -R`)**:
+   - Left-click the status item: confirm the `340pt` floating popover (`menubar-popover`) appears directly below the status item with rounded corners and native shadow, and capture a top-right screenshot.
+   - Re-click the status item / press `Escape` / click outside: confirm clean dismissal with zero flicker reopen.
+   - Right-click the status item: confirm native macOS context menu shows `系统代理`, `TUN 模式`, `打开 Meow`, `退出 Meow`.
+   - Close main window (`Cmd+W` or red close button): confirm main window disappears, Dock activation policy switches to accessory (no Dock icon), and both the status item and `meow` core remain alive.
+   - Reopen via popover (`打开 Meow` / `Cmd+O`) or right-click menu: confirm Dock icon returns and main window focuses.
+4. **Verify `--background` silent launch:**
+   ```bash
+   MEOW_DESKTOP_DEV=1 MEOW_DATA_DIR=/tmp/meow-menubar-bg MEOW_MIXED_PORT=17991 target/debug/meow-desktop --background &
+   ```
+   Confirm zero main window, accessory activation policy (no Dock icon), active `NSStatusItem` in the menu bar, and live `meow` core running inside `/tmp/meow-menubar-bg`.
+5. **Verify clean quit teardown:** trigger Quit (`Cmd+Q` / popover `退出` / right-click `退出 Meow`) and confirm the `meow-desktop` process, its `meow` child, `meow.pid`, `controller.sock`, and `NSStatusItem` window are all gone. Remove the temporary data directories afterwards.
 
 ## Gotchas
 
-- Use `--crop menubar-flyout` so screenshots focus cleanly on the popover card instead of empty canvas around it.
-- Because `menubar` scenes do not render the desktop window sidebar/chrome, do not run `chrome-audit` on `menubar*` scenes.
+- Headless Rune runs (`rune::is_headless() == true`, including `MEOW_LIVE_HEADLESS=1` `live-e2e`) intentionally skip registering a native `NSStatusItem` so CI never pollutes the host menu bar.
+- Use `--crop menubar-flyout` for headless `menubar*` scenes so screenshots focus cleanly on the popover card instead of empty canvas around it.
+- Because `menubar*` scenes do not render the desktop window sidebar/chrome, do not run `chrome-audit` on `menubar*` scenes.

@@ -1,0 +1,856 @@
+//! Pure, platform-agnostic menu bar logic: multi-display popover anchor placement,
+//! blur/re-click suppression state machine, status-bar presentation diffing, and
+//! 2x Retina template RGBA rasterization.
+
+use std::time::{Duration, Instant};
+
+use meow_desktop_model::AppState;
+use meow_desktop_model::format::format_rate_compact;
+
+use crate::theme::FLYOUT_WIDTH;
+
+/// Default blur-suppression window preventing click-on-status-item flicker when AppKit
+/// resigns popover key focus immediately before delivering `TrayIconEvent::Click`.
+pub const BLUR_SUPPRESS_WINDOW: Duration = Duration::from_millis(250);
+
+/// Backing scale factor for dynamically rasterized macOS template status-bar icons.
+pub const STATUS_ICON_SCALE: f64 = 2.0;
+
+const ICON_HEIGHT_PX: u32 = 44;
+const INACTIVE_WIDTH_PX: u32 = 44;
+const ACTIVE_MIN_RATE_WIDTH_PX: u32 = 68;
+const ACTIVE_LEFT_BLOCK_PX: u32 = 36;
+const ACTIVE_RIGHT_PAD_PX: u32 = 4;
+
+const SCREEN_MARGIN_PT: f64 = 8.0;
+const ANCHOR_GAP_PT: f64 = 6.0;
+const ACTIVE_ESTIMATED_HEIGHT_PT: f64 = 708.0;
+const INACTIVE_ESTIMATED_HEIGHT_PT: f64 = 668.0;
+
+const INACTIVE_ALPHA_SCALE: f32 = 0.55;
+const RATE_TEXT_ALPHA_SCALE: f32 = 0.92;
+
+/// Global top-down logical bounds of a display (`CGDisplayBounds` points on macOS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+/// Raw physical rectangle reported by `tray-icon` on macOS (`get_tray_rect`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawTrayRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Global top-down logical top-left coordinate for `OverlayPlacement::Edge` on `DisplayTarget::Primary`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnchorPoint {
+    pub left_x: f32,
+    pub top_y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LogicalRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Resolves a raw `tray-icon` physical rect back into global top-down logical points,
+/// centers the 340pt popover beneath the status item, and clamps within the matched display.
+#[must_use]
+pub fn compute_popover_anchor(
+    raw: RawTrayRect,
+    displays: &[DisplayBounds],
+    taking_over: bool,
+) -> AnchorPoint {
+    let popover_w = f64::from(FLYOUT_WIDTH);
+    let est_h = if taking_over {
+        ACTIVE_ESTIMATED_HEIGHT_PT
+    } else {
+        INACTIVE_ESTIMATED_HEIGHT_PT
+    };
+
+    let (logical, matched_display) = resolve_tray_logical_rect(raw, displays);
+
+    let raw_x = logical.x + logical.width * 0.5 - popover_w * 0.5;
+    let raw_y = logical.y + logical.height + ANCHOR_GAP_PT;
+
+    if let Some(d) = matched_display {
+        let min_x = d.x + SCREEN_MARGIN_PT;
+        let max_x = (d.x + d.width - popover_w - SCREEN_MARGIN_PT).max(min_x);
+        let left_x = raw_x.clamp(min_x, max_x);
+
+        let min_y = d.y + logical.height.max(24.0) + 2.0;
+        let max_y = (d.y + d.height - est_h - SCREEN_MARGIN_PT).max(min_y);
+        let top_y = raw_y.clamp(min_y, max_y);
+
+        AnchorPoint {
+            left_x: left_x as f32,
+            top_y: top_y as f32,
+        }
+    } else {
+        AnchorPoint {
+            left_x: raw_x as f32,
+            top_y: raw_y as f32,
+        }
+    }
+}
+
+fn resolve_tray_logical_rect(
+    raw: RawTrayRect,
+    displays: &[DisplayBounds],
+) -> (LogicalRect, Option<DisplayBounds>) {
+    let mut best: Option<(f64, LogicalRect, DisplayBounds)> = None;
+
+    for &d in displays {
+        if d.scale <= 0.0 || d.width <= 0.0 || d.height <= 0.0 {
+            continue;
+        }
+        let rect = LogicalRect {
+            x: raw.x / d.scale,
+            y: raw.y / d.scale,
+            width: raw.width / d.scale,
+            height: raw.height / d.scale,
+        };
+        let cx = rect.x + rect.width * 0.5;
+        let in_x = cx >= d.x - 4.0 && cx <= d.x + d.width + 4.0;
+        let near_top = (rect.y - d.y).abs() <= 20.0;
+        let plausible_bar_h = (20.0..=50.0).contains(&rect.height);
+
+        if in_x && near_top && plausible_bar_h {
+            // Standard macOS menu bar heights are 24pt (classic) and 37pt (notch).
+            let bar_dist = (rect.height - 24.0).abs().min((rect.height - 37.0).abs());
+            let top_dist = (rect.y - d.y).abs();
+            let score = bar_dist * 4.0 + top_dist;
+            if best.is_none_or(|(best_score, _, _)| score < best_score) {
+                best = Some((score, rect, d));
+            }
+        }
+    }
+
+    if let Some((_, rect, display)) = best {
+        return (rect, Some(display));
+    }
+
+    // Fallback when displays list is empty or monitor topology changed after startup.
+    let inferred_scale = if raw.height > 46.0 {
+        2.0
+    } else {
+        displays
+            .iter()
+            .find(|d| d.primary && d.scale > 0.0)
+            .map_or(1.0, |d| d.scale)
+    };
+    let rect = LogicalRect {
+        x: raw.x / inferred_scale,
+        y: raw.y / inferred_scale,
+        width: raw.width / inferred_scale,
+        height: raw.height / inferred_scale,
+    };
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    let fallback_display = displays
+        .iter()
+        .copied()
+        .find(|d| cx >= d.x && cx <= d.x + d.width && cy >= d.y && cy <= d.y + d.height)
+        .or_else(|| displays.iter().copied().find(|d| d.primary))
+        .or_else(|| displays.first().copied());
+
+    (rect, fallback_display)
+}
+
+/// Lifecycle phase of the floating menubar popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoverPhase {
+    Closed,
+    Open,
+    /// Dismissed by focus loss; suppresses an immediate tray left-click caused by the same press.
+    BlurSuppressed {
+        at: Instant,
+    },
+}
+
+/// Action emitted by [`PopoverToggleGate`] transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoverAction {
+    None,
+    Open,
+    Hide,
+}
+
+/// State machine preventing blur/re-click flicker races between AppKit focus loss and tray clicks.
+#[derive(Clone, Copy, Debug)]
+pub struct PopoverToggleGate {
+    phase: PopoverPhase,
+    suppress_window: Duration,
+}
+
+impl Default for PopoverToggleGate {
+    fn default() -> Self {
+        Self::new(BLUR_SUPPRESS_WINDOW)
+    }
+}
+
+impl PopoverToggleGate {
+    #[must_use]
+    pub const fn new(suppress_window: Duration) -> Self {
+        Self {
+            phase: PopoverPhase::Closed,
+            suppress_window,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn phase(&self) -> PopoverPhase {
+        self.phase
+    }
+
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        matches!(self.phase, PopoverPhase::Open)
+    }
+
+    /// Handles a tray primary-button press (`MouseButtonState::Down`).
+    #[must_use]
+    pub fn on_tray_left_down(&mut self, now: Instant) -> PopoverAction {
+        match self.phase {
+            PopoverPhase::Open => {
+                self.phase = PopoverPhase::Closed;
+                PopoverAction::Hide
+            }
+            PopoverPhase::BlurSuppressed { at }
+                if now.saturating_duration_since(at) < self.suppress_window =>
+            {
+                self.phase = PopoverPhase::Closed;
+                PopoverAction::None
+            }
+            PopoverPhase::BlurSuppressed { .. } | PopoverPhase::Closed => {
+                self.phase = PopoverPhase::Open;
+                PopoverAction::Open
+            }
+        }
+    }
+
+    /// Handles a tray secondary-button press (`MouseButtonState::Down`), closing an open popover
+    /// before AppKit tracks the native context menu.
+    #[must_use]
+    pub fn on_tray_right_down(&mut self) -> PopoverAction {
+        let was_open = self.is_open();
+        self.phase = PopoverPhase::Closed;
+        if was_open {
+            PopoverAction::Hide
+        } else {
+            PopoverAction::None
+        }
+    }
+
+    /// Handles `on_focus(false)` on the popover window.
+    #[must_use]
+    pub fn on_focus_lost(&mut self, now: Instant) -> PopoverAction {
+        if self.is_open() {
+            self.phase = PopoverPhase::BlurSuppressed { at: now };
+            PopoverAction::Hide
+        } else {
+            PopoverAction::None
+        }
+    }
+
+    /// Handles an explicit user dismissal (`Escape`, `Cmd+O`, `Cmd+,`, or navigation button).
+    #[must_use]
+    pub fn on_explicit_dismiss(&mut self) -> PopoverAction {
+        let was_open = self.is_open();
+        self.phase = PopoverPhase::Closed;
+        if was_open {
+            PopoverAction::Hide
+        } else {
+            PopoverAction::None
+        }
+    }
+}
+
+/// Deduplication key for the native menu bar status item image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusBarPresentation {
+    /// Neither system proxy nor TUN is active: dimmed `M` icon with no rate readout.
+    Inactive,
+    /// Taking over traffic: full-contrast `M` icon + two stacked right-aligned rate lines.
+    Active { up: String, down: String },
+}
+
+impl StatusBarPresentation {
+    #[must_use]
+    pub fn from_app(app: &AppState) -> Self {
+        if app.is_taking_over_traffic() {
+            Self::Active {
+                up: format!("{}↑", format_rate_compact(app.current_up_bps)),
+                down: format!("{}↓", format_rate_compact(app.current_down_bps)),
+            }
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
+/// Native right-click menu checkmark snapshot used to suppress redundant menu updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayMenuChecks {
+    pub system_proxy: bool,
+    pub tun: bool,
+}
+
+impl TrayMenuChecks {
+    #[must_use]
+    pub fn from_app(app: &AppState) -> Self {
+        Self {
+            system_proxy: app.system_proxy.is_ours(),
+            tun: app.tun_status.is_active(),
+        }
+    }
+}
+
+/// Straight-RGBA 2x Retina bitmap for macOS template `NSStatusItem` imagery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusBarBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Rasterizes the macOS menu bar template icon at 2x Retina resolution (22pt logical height).
+#[must_use]
+pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> StatusBarBitmap {
+    match presentation {
+        StatusBarPresentation::Inactive => {
+            let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
+            draw_brand_m(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
+            canvas.into_template_bitmap()
+        }
+        StatusBarPresentation::Active { up, down } => {
+            let up_w = measure_line(up);
+            let down_w = measure_line(down);
+            let rate_col_w = up_w.max(down_w).max(ACTIVE_MIN_RATE_WIDTH_PX);
+            let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
+
+            let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
+            draw_brand_m(&mut canvas, 0.0, 4.0, 36.0, 1.0);
+
+            let right_edge = (width - ACTIVE_RIGHT_PAD_PX) as f32;
+            draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0);
+            draw_rate_line(&mut canvas, down, right_edge - down_w as f32, 25.0);
+
+            canvas.into_template_bitmap()
+        }
+    }
+}
+
+struct AlphaCanvas {
+    width: u32,
+    height: u32,
+    alpha: Vec<f32>,
+}
+
+impl AlphaCanvas {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            alpha: vec![0.0; (width * height) as usize],
+        }
+    }
+
+    fn blend_pixel(&mut self, x: i32, y: i32, coverage: f32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let c = coverage.clamp(0.0, 1.0);
+        if c <= 0.0 {
+            return;
+        }
+        let idx = (y as u32 * self.width + x as u32) as usize;
+        // Max-coverage union avoids dark double-blending at stroke joins.
+        if c > self.alpha[idx] {
+            self.alpha[idx] = c;
+        }
+    }
+
+    fn draw_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, opacity: f32) {
+        let min_x = (x0.min(x1) - radius - 1.5).floor() as i32;
+        let max_x = (x0.max(x1) + radius + 1.5).ceil() as i32;
+        let min_y = (y0.min(y1) - radius - 1.5).floor() as i32;
+        let max_y = (y0.max(y1) + radius + 1.5).ceil() as i32;
+
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let cx = px as f32 + 0.5;
+                let cy = py as f32 + 0.5;
+                let dist = if len_sq <= 1e-6 {
+                    (cx - x0).hypot(cy - y0)
+                } else {
+                    let t = (((cx - x0) * dx + (cy - y0) * dy) / len_sq).clamp(0.0, 1.0);
+                    (cx - (x0 + t * dx)).hypot(cy - (y0 + t * dy))
+                };
+                let cov = (0.6 - (dist - radius)).clamp(0.0, 1.0) * opacity;
+                self.blend_pixel(px, py, cov);
+            }
+        }
+    }
+
+    fn draw_circle(&mut self, cx0: f32, cy0: f32, radius: f32, opacity: f32) {
+        let min_x = (cx0 - radius - 1.5).floor() as i32;
+        let max_x = (cx0 + radius + 1.5).ceil() as i32;
+        let min_y = (cy0 - radius - 1.5).floor() as i32;
+        let max_y = (cy0 + radius + 1.5).ceil() as i32;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let dist = (px as f32 + 0.5 - cx0).hypot(py as f32 + 0.5 - cy0);
+                let cov = (0.6 - (dist - radius)).clamp(0.0, 1.0) * opacity;
+                self.blend_pixel(px, py, cov);
+            }
+        }
+    }
+
+    fn draw_polyline(&mut self, pts: &[(f32, f32)], radius: f32, opacity: f32) {
+        for pair in pts.windows(2) {
+            self.draw_segment(pair[0].0, pair[0].1, pair[1].0, pair[1].1, radius, opacity);
+        }
+    }
+
+    fn draw_arc(
+        &mut self,
+        center: (f32, f32),
+        radii: (f32, f32),
+        angles_deg: (f32, f32),
+        radius: f32,
+        opacity: f32,
+    ) {
+        const STEPS: usize = 12;
+        let (cx, cy) = center;
+        let (rx, ry) = radii;
+        let (start_deg, end_deg) = angles_deg;
+        let mut prev: Option<(f32, f32)> = None;
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+            let pt = (cx + rx * rad.cos(), cy + ry * rad.sin());
+            if let Some(p) = prev {
+                self.draw_segment(p.0, p.1, pt.0, pt.1, radius, opacity);
+            }
+            prev = Some(pt);
+        }
+    }
+
+    fn into_template_bitmap(self) -> StatusBarBitmap {
+        let mut rgba = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for a in self.alpha {
+            let alpha_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba.extend_from_slice(&[0, 0, 0, alpha_u8]);
+        }
+        StatusBarBitmap {
+            width: self.width,
+            height: self.height,
+            rgba,
+        }
+    }
+}
+
+/// Draws the Meow `M` monogram (`M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11` in 24×24 viewBox).
+fn draw_brand_m(canvas: &mut AlphaCanvas, origin_x: f32, origin_y: f32, box_px: f32, opacity: f32) {
+    let scale = box_px / 24.0;
+    let stroke_r = 2.3 * scale * 0.5;
+    let raw_pts = [
+        (5.0, 18.0),
+        (5.0, 7.0),
+        (9.5, 11.5),
+        (12.0, 8.0),
+        (14.5, 11.5),
+        (19.0, 7.0),
+        (19.0, 18.0),
+    ];
+    let pts: Vec<(f32, f32)> = raw_pts
+        .into_iter()
+        .map(|(x, y)| (origin_x + x * scale, origin_y + y * scale))
+        .collect();
+    canvas.draw_polyline(&pts, stroke_r, opacity);
+}
+
+fn glyph_advance(ch: char) -> u32 {
+    match ch {
+        '.' => 6,
+        'M' => 13,
+        'B' | 'K' | 'G' => 12,
+        '↑' | '↓' => 10,
+        _ => 11,
+    }
+}
+
+fn measure_line(text: &str) -> u32 {
+    text.chars().map(glyph_advance).sum()
+}
+
+fn draw_rate_line(canvas: &mut AlphaCanvas, text: &str, start_x: f32, top_y: f32) {
+    let mut x = start_x;
+    for ch in text.chars() {
+        draw_glyph(canvas, ch, x, top_y, RATE_TEXT_ALPHA_SCALE);
+        x += glyph_advance(ch) as f32;
+    }
+}
+
+/// Renders a crisp 2x-Retina rounded-stroke glyph in a ~`10×15 px` cell (`5×7.5 pt`).
+fn draw_glyph(canvas: &mut AlphaCanvas, ch: char, ox: f32, oy: f32, op: f32) {
+    let r = 1.05_f32;
+    let seg = |c: &mut AlphaCanvas, x0: f32, y0: f32, x1: f32, y1: f32| {
+        c.draw_segment(ox + x0, oy + y0, ox + x1, oy + y1, r, op);
+    };
+    let arc = |c: &mut AlphaCanvas, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32| {
+        c.draw_arc((ox + cx, oy + cy), (rx, ry), (a0, a1), r, op);
+    };
+
+    match ch {
+        '0' => {
+            arc(canvas, 5.0, 4.5, 3.3, 3.3, 180.0, 360.0);
+            arc(canvas, 5.0, 10.5, 3.3, 3.3, 0.0, 180.0);
+            seg(canvas, 1.7, 4.5, 1.7, 10.5);
+            seg(canvas, 8.3, 4.5, 8.3, 10.5);
+        }
+        '1' => {
+            seg(canvas, 5.5, 1.3, 5.5, 13.7);
+            seg(canvas, 2.7, 3.6, 5.5, 1.3);
+            seg(canvas, 2.6, 13.7, 8.2, 13.7);
+        }
+        '2' => {
+            arc(canvas, 5.0, 4.4, 3.2, 3.1, 195.0, 385.0);
+            seg(canvas, 7.9, 5.7, 1.8, 13.7);
+            seg(canvas, 1.8, 13.7, 8.4, 13.7);
+        }
+        '3' => {
+            arc(canvas, 4.9, 4.3, 3.2, 3.0, 200.0, 450.0);
+            arc(canvas, 4.9, 10.5, 3.4, 3.3, 270.0, 520.0);
+        }
+        '4' => {
+            seg(canvas, 6.8, 1.3, 1.5, 9.8);
+            seg(canvas, 1.5, 9.8, 8.8, 9.8);
+            seg(canvas, 6.8, 1.3, 6.8, 13.7);
+        }
+        '5' => {
+            seg(canvas, 8.0, 1.4, 2.3, 1.4);
+            seg(canvas, 2.3, 1.4, 2.0, 6.9);
+            arc(canvas, 4.9, 10.2, 3.4, 3.6, 235.0, 515.0);
+        }
+        '6' => {
+            arc(canvas, 5.2, 4.6, 3.3, 3.3, 180.0, 330.0);
+            seg(canvas, 1.9, 4.6, 1.9, 10.3);
+            arc(canvas, 5.1, 10.3, 3.2, 3.5, 0.0, 360.0);
+        }
+        '7' => {
+            seg(canvas, 1.7, 1.4, 8.4, 1.4);
+            seg(canvas, 8.4, 1.4, 3.8, 13.7);
+        }
+        '8' => {
+            arc(canvas, 5.0, 4.3, 3.0, 3.0, 0.0, 360.0);
+            arc(canvas, 5.0, 10.5, 3.4, 3.3, 0.0, 360.0);
+        }
+        '9' => {
+            arc(canvas, 4.9, 4.7, 3.2, 3.4, 0.0, 360.0);
+            seg(canvas, 8.1, 4.7, 8.1, 10.4);
+            arc(canvas, 4.8, 10.4, 3.3, 3.3, 0.0, 150.0);
+        }
+        '.' => {
+            canvas.draw_circle(ox + 3.0, oy + 13.2, 1.35, op);
+        }
+        'B' => {
+            seg(canvas, 2.0, 1.4, 2.0, 13.7);
+            seg(canvas, 2.0, 1.4, 5.8, 1.4);
+            arc(canvas, 5.8, 4.4, 2.8, 3.0, 270.0, 450.0);
+            seg(canvas, 2.0, 7.4, 6.1, 7.4);
+            arc(canvas, 6.1, 10.55, 3.1, 3.15, 270.0, 450.0);
+            seg(canvas, 2.0, 13.7, 6.1, 13.7);
+        }
+        'K' => {
+            seg(canvas, 2.0, 1.4, 2.0, 13.7);
+            seg(canvas, 8.8, 1.4, 2.2, 8.0);
+            seg(canvas, 4.3, 6.0, 9.0, 13.7);
+        }
+        'M' => {
+            seg(canvas, 1.8, 13.7, 1.8, 1.4);
+            seg(canvas, 1.8, 1.4, 6.0, 9.2);
+            seg(canvas, 6.0, 9.2, 10.2, 1.4);
+            seg(canvas, 10.2, 1.4, 10.2, 13.7);
+        }
+        'G' => {
+            arc(canvas, 5.5, 7.55, 3.8, 6.2, 20.0, 330.0);
+            seg(canvas, 5.8, 7.8, 9.1, 7.8);
+            seg(canvas, 9.1, 7.8, 9.1, 13.2);
+        }
+        '↑' => {
+            seg(canvas, 5.2, 1.8, 5.2, 13.5);
+            seg(canvas, 2.1, 5.0, 5.2, 1.8);
+            seg(canvas, 8.3, 5.0, 5.2, 1.8);
+        }
+        '↓' => {
+            seg(canvas, 5.2, 1.5, 5.2, 13.2);
+            seg(canvas, 2.1, 10.0, 5.2, 13.2);
+            seg(canvas, 8.3, 10.0, 5.2, 13.2);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meow_desktop_model::{SystemProxyState, ThemePreference, TunStatus};
+
+    #[test]
+    fn popover_anchor_centers_and_clamps_on_primary_display() {
+        let displays = [DisplayBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+            scale: 2.0,
+            primary: true,
+        }];
+        // Status item near center of 2x Retina notch menu bar (logical x=900, y=0, w=54, h=37).
+        let raw = RawTrayRect {
+            x: 1800.0,
+            y: 0.0,
+            width: 108.0,
+            height: 74.0,
+        };
+        let anchor = compute_popover_anchor(raw, &displays, true);
+        assert!((anchor.left_x - (900.0 + 27.0 - 170.0)).abs() < 0.01);
+        assert!((anchor.top_y - 43.0).abs() < 0.01);
+
+        // Status item near the right screen edge clamps cleanly with 8pt margin.
+        let right_edge_raw = RawTrayRect {
+            x: 1450.0 * 2.0,
+            y: 0.0,
+            width: 44.0 * 2.0,
+            height: 37.0 * 2.0,
+        };
+        let clamped = compute_popover_anchor(right_edge_raw, &displays, true);
+        assert!((clamped.left_x - (1512.0 - 340.0 - 8.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn popover_anchor_disambiguates_mixed_dpi_and_negative_secondary_monitors() {
+        // Left 2x laptop (-1512..0) + primary 1x desktop monitor (0..1920).
+        let displays = [
+            DisplayBounds {
+                x: -1512.0,
+                y: 0.0,
+                width: 1512.0,
+                height: 982.0,
+                scale: 2.0,
+                primary: false,
+            },
+            DisplayBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+                primary: true,
+            },
+        ];
+
+        // Status item on left negative-origin 2x monitor at logical (-200, 0, 54, 24).
+        let left_raw = RawTrayRect {
+            x: -400.0,
+            y: 0.0,
+            width: 108.0,
+            height: 48.0,
+        };
+        let left_anchor = compute_popover_anchor(left_raw, &displays, true);
+        // Logical center = -173 -> raw left = -343, clamped inside [-1504, -348].
+        assert!((left_anchor.left_x - (-348.0)).abs() < 0.01);
+        assert!((left_anchor.top_y - 30.0).abs() < 0.01);
+
+        // Mixed-DPI ambiguity: 2x primary (0..1512) + 1x right monitor (1512..3432).
+        // Clicking logical x=1200 on the 2x primary yields physical x=2400, h=48.
+        // Without height scoring, x=2400 would falsely land inside the 1x monitor's [1512..3432].
+        let right_mix = [
+            DisplayBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1512.0,
+                height: 982.0,
+                scale: 2.0,
+                primary: true,
+            },
+            DisplayBounds {
+                x: 1512.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+                scale: 1.0,
+                primary: false,
+            },
+        ];
+        let ambiguous_raw = RawTrayRect {
+            x: 2400.0,
+            y: 0.0,
+            width: 108.0,
+            height: 48.0,
+        };
+        let resolved = compute_popover_anchor(ambiguous_raw, &right_mix, true);
+        // Must resolve onto the 2x primary (logical x=1200, w=54 -> center 1227 -> left 1057),
+        // NOT the 1x right monitor!
+        assert!((resolved.left_x - (1200.0 + 27.0 - 170.0)).abs() < 0.01);
+        assert!((resolved.top_y - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn popover_toggle_gate_suppresses_blur_reclick_flicker_and_handles_all_dismissals() {
+        let t0 = Instant::now();
+        let mut gate = PopoverToggleGate::new(Duration::from_millis(250));
+
+        assert_eq!(gate.on_tray_left_down(t0), PopoverAction::Open);
+        assert!(gate.is_open());
+
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(gate.on_focus_lost(t1), PopoverAction::Hide);
+        assert!(!gate.is_open());
+        assert_eq!(
+            gate.on_tray_left_down(t1 + Duration::from_millis(40)),
+            PopoverAction::None
+        );
+        assert_eq!(gate.phase(), PopoverPhase::Closed);
+
+        assert_eq!(
+            gate.on_tray_left_down(t1 + Duration::from_millis(80)),
+            PopoverAction::Open
+        );
+        assert!(gate.is_open());
+
+        let t2 = t1 + Duration::from_millis(500);
+        assert_eq!(gate.on_tray_left_down(t2), PopoverAction::Hide);
+        assert_eq!(
+            gate.on_focus_lost(t2 + Duration::from_millis(5)),
+            PopoverAction::None
+        );
+
+        assert_eq!(
+            gate.on_tray_left_down(t2 + Duration::from_millis(20)),
+            PopoverAction::Open
+        );
+        let t3 = t2 + Duration::from_millis(100);
+        assert_eq!(gate.on_focus_lost(t3), PopoverAction::Hide);
+        assert_eq!(
+            gate.on_tray_left_down(t3 + Duration::from_millis(300)),
+            PopoverAction::Open
+        );
+
+        assert_eq!(gate.on_explicit_dismiss(), PopoverAction::Hide);
+        assert_eq!(
+            gate.on_tray_left_down(t3 + Duration::from_millis(310)),
+            PopoverAction::Open
+        );
+
+        assert_eq!(gate.on_tray_right_down(), PopoverAction::Hide);
+        assert_eq!(gate.on_tray_right_down(), PopoverAction::None);
+    }
+
+    #[test]
+    fn status_bar_presentation_and_retina_template_bitmap_match_active_and_inactive_specs() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.system_proxy = SystemProxyState::Ours { port: 7890 };
+        app.current_up_bps = 845_824; // 826K
+        app.current_down_bps = 13_002_342; // 12.4M
+
+        let active_pres = StatusBarPresentation::from_app(&app);
+        assert_eq!(
+            active_pres,
+            StatusBarPresentation::Active {
+                up: "826K↑".into(),
+                down: "12.4M↓".into(),
+            }
+        );
+
+        // Same rounded rate produces identical presentation key (dedupe hit).
+        app.current_down_bps = 13_010_000;
+        assert_eq!(StatusBarPresentation::from_app(&app), active_pres);
+
+        let active_bmp = rasterize_status_bar_icon(&active_pres);
+        assert_eq!(active_bmp.height, ICON_HEIGHT_PX);
+        assert!(
+            active_bmp.width > INACTIVE_WIDTH_PX,
+            "active icon must be wider than M-only inactive icon"
+        );
+        assert_eq!(
+            active_bmp.rgba.len(),
+            (active_bmp.width * active_bmp.height * 4) as usize
+        );
+
+        // Inactive (no system proxy, no TUN): dimmed M only, narrower, lower max alpha.
+        app.system_proxy = SystemProxyState::Off;
+        app.tun_status = TunStatus::Off;
+        let inactive_pres = StatusBarPresentation::from_app(&app);
+        assert_eq!(inactive_pres, StatusBarPresentation::Inactive);
+
+        let inactive_bmp = rasterize_status_bar_icon(&inactive_pres);
+        assert_eq!(inactive_bmp.width, INACTIVE_WIDTH_PX);
+        assert_eq!(inactive_bmp.height, ICON_HEIGHT_PX);
+        assert_eq!(
+            inactive_bmp.rgba.len(),
+            (inactive_bmp.width * inactive_bmp.height * 4) as usize
+        );
+
+        let max_active_alpha = active_bmp
+            .rgba
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let max_inactive_alpha = inactive_bmp
+            .rgba
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_active_alpha >= 240,
+            "active M should have full alpha (got {max_active_alpha})"
+        );
+        assert!(
+            max_inactive_alpha > 100 && max_inactive_alpha < 160,
+            "inactive M should be dimmed around 55% alpha (got {max_inactive_alpha})"
+        );
+        assert!(max_inactive_alpha < max_active_alpha);
+
+        // Verify the right-hand speed region in active bitmap actually contains drawn pixels.
+        let mut rate_pixels = 0usize;
+        for y in 0..active_bmp.height {
+            for x in ACTIVE_LEFT_BLOCK_PX..active_bmp.width {
+                let a = active_bmp.rgba[((y * active_bmp.width + x) * 4 + 3) as usize];
+                if a > 32 {
+                    rate_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            rate_pixels > 100,
+            "active icon must draw visible speed glyphs (got {rate_pixels})"
+        );
+    }
+}

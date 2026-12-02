@@ -1,33 +1,142 @@
 //! Menu bar flyout (340pt precision-instrument popover matching `menubar.html`).
 
+use std::sync::Arc;
+
 use meow_desktop_model::format::{format_bytes, format_rate};
-use meow_desktop_model::{OutboundMode, Page, UiCommand};
-use rune::{Color, Cursor, El, SystemMaterial, col, el, icon, row, text};
+use meow_desktop_model::{AppState, OutboundMode, Page, ThemePreference, UiCommand};
+use rune::{Color, Cursor, Cx, El, SystemMaterial, Tx, col, el, icon, row, text};
 
 use crate::chart::mini_sparkline;
 use crate::icons;
-use crate::state::UiState;
+use crate::state::{UiState, apply_optimistic_command};
 use crate::theme::{FLYOUT_WIDTH, Palette, mono, sans};
 use crate::widgets::{
-    brand_mark, country_badge_box, pill, progress_bar, seg_container, seg_item, switch_control,
+    brand_mark, country_badge_box, pill, progress_bar, seg_container, seg_item_for,
+    switch_control_for,
 };
 
-pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
-    let taking_over = s.app.is_taking_over_traffic();
-    let exit = s.app.resolved_exit();
-    let (down_num, down_unit) = format_rate(s.app.current_down_bps);
-    let (up_num, up_unit) = format_rate(s.app.current_up_bps);
+/// Surface host for [`flyout_card`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlyoutSurface {
+    /// Standalone macOS non-activating `NSPanel` with native vibrancy and window shadow.
+    NativePopover,
+    /// Offscreen / headless scene preview centered in a canvas (`--scene menubar*`).
+    ScenePreview,
+}
+
+/// Action emitted by the standalone menubar popover window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PopoverEvent {
+    Command(UiCommand),
+    OpenPage(Page),
+    Dismiss,
+    FocusLost,
+    Quit,
+}
+
+pub type PopoverEventHandler = Arc<dyn Fn(PopoverEvent) + Send + Sync>;
+
+/// Independent state for the floating `"menubar-popover"` Rune window.
+pub struct PopoverState {
+    pub app: AppState,
+    on_event: Option<PopoverEventHandler>,
+}
+
+impl PopoverState {
+    #[must_use]
+    pub fn new(app: AppState, on_event: Option<PopoverEventHandler>) -> Self {
+        Self { app, on_event }
+    }
+
+    #[must_use]
+    pub fn resolve_dark(&self, system_dark: bool) -> bool {
+        match self.app.settings.theme {
+            ThemePreference::System => system_dark,
+            ThemePreference::Dark => true,
+            ThemePreference::Light => false,
+        }
+    }
+
+    pub fn emit(&self, event: PopoverEvent) {
+        if let Some(handler) = &self.on_event {
+            handler(event);
+        }
+    }
+}
+
+/// Shared interface allowing both [`PopoverState`] and [`UiState`] (`--scene menubar*`) to
+/// render the exact same [`flyout_card`] tree.
+pub(crate) trait FlyoutTarget: 'static {
+    fn app_state(&self) -> &AppState;
+    fn dispatch_command(&mut self, cmd: UiCommand);
+    fn open_page(&mut self, page: Page);
+    fn request_quit(&mut self, tx: &mut Tx);
+}
+
+impl FlyoutTarget for UiState {
+    fn app_state(&self) -> &AppState {
+        &self.app
+    }
+
+    fn dispatch_command(&mut self, cmd: UiCommand) {
+        self.dispatch(cmd);
+    }
+
+    fn open_page(&mut self, page: Page) {
+        self.go(page);
+    }
+
+    fn request_quit(&mut self, tx: &mut Tx) {
+        self.dispatch(UiCommand::Quit);
+        tx.quit();
+    }
+}
+
+impl FlyoutTarget for PopoverState {
+    fn app_state(&self) -> &AppState {
+        &self.app
+    }
+
+    fn dispatch_command(&mut self, cmd: UiCommand) {
+        apply_optimistic_command(&mut self.app, &cmd);
+        self.emit(PopoverEvent::Command(cmd));
+    }
+
+    fn open_page(&mut self, page: Page) {
+        self.emit(PopoverEvent::OpenPage(page));
+    }
+
+    fn request_quit(&mut self, tx: &mut Tx) {
+        self.emit(PopoverEvent::Quit);
+        tx.quit();
+    }
+}
+
+/// Root view for the standalone `"menubar-popover"` window (no `h_full()` so
+/// `fit_content_height()` tracks the active/inactive card height automatically).
+pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
+    let dark = s.resolve_dark(cx.system_dark());
+    let p = Palette::of(dark);
+    flyout_card(s, p, FlyoutSurface::NativePopover)
+}
+
+pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSurface) -> El {
+    let app = s.app_state();
+    let taking_over = app.is_taking_over_traffic();
+    let exit = app.resolved_exit();
+    let (down_num, down_unit) = format_rate(app.current_down_bps);
+    let (up_num, up_unit) = format_rate(app.current_up_bps);
 
     let status_dot =
         el().size(6.0, 6.0)
             .radius(3.0)
             .fill(if taking_over { p.good } else { p.ink3 });
     let status_text = if taking_over {
-        format!("正在接管流量 · {}模式", s.app.mode.label())
-    } else if s.app.core_status.is_running() {
+        format!("正在接管流量 · {}模式", app.mode.label())
+    } else if app.core_status.is_running() {
         "未接管流量 · 代理已关闭".into()
     } else {
-        s.app.core_status.status_label().into()
+        app.core_status.status_label().into()
     };
 
     let header = row()
@@ -59,9 +168,8 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                         .hover(p.nav_hover)
                         .cursor(Cursor::Pointer)
                         .center()
-                        .on_press(|st: &mut UiState| {
-                            st.show_menubar_preview = false;
-                            st.go(Page::Overview);
+                        .on_press(|st: &mut S| {
+                            st.open_page(Page::Overview);
                         })
                         .child(icon(&icons::WINDOW_ICON, 15.0).color(p.ink2)),
                 )
@@ -72,9 +180,8 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                         .hover(p.nav_hover)
                         .cursor(Cursor::Pointer)
                         .center()
-                        .on_press(|st: &mut UiState| {
-                            st.show_menubar_preview = false;
-                            st.go(Page::Settings);
+                        .on_press(|st: &mut S| {
+                            st.open_page(Page::Settings);
                         })
                         .child(icon(&icons::SETTINGS, 15.0).color(p.ink2)),
                 ),
@@ -124,8 +231,8 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
         .child(hero_top);
 
     if taking_over {
-        let down_vec: Vec<u64> = s.app.down_history.iter().copied().collect();
-        let up_vec: Vec<u64> = s.app.up_history.iter().copied().collect();
+        let down_vec: Vec<u64> = app.down_history.iter().copied().collect();
+        let up_vec: Vec<u64> = app.up_history.iter().copied().collect();
         hero = hero
             .child(
                 row()
@@ -202,15 +309,15 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
         );
     }
 
-    let sys_on = s.app.system_proxy.is_ours();
-    let tun_on = s.app.tun_status.is_active();
+    let sys_on = app.system_proxy.is_ours();
+    let tun_on = app.tun_status.is_active();
 
     let tile = |key: &str,
                 ic: &'static rune::Icon,
                 title: &str,
                 sub: String,
                 on: bool,
-                on_press: fn(&mut UiState)| {
+                on_press: fn(&mut S)| {
         col()
             .key(key)
             .grow(1.0)
@@ -235,7 +342,13 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                             .center()
                             .child(icon(ic, 14.0).color(if on { p.accent_ink } else { p.ink2 })),
                     )
-                    .child(switch_control(format!("{key}-sw"), on, true, p, on_press)),
+                    .child(switch_control_for(
+                        format!("{key}-sw"),
+                        on,
+                        true,
+                        p,
+                        on_press,
+                    )),
             )
             .child(
                 col()
@@ -252,9 +365,9 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
             "mb-sysproxy",
             &icons::PROXIES,
             "系统代理",
-            format!("端口 {}", s.app.settings.mixed_port),
+            format!("端口 {}", app.settings.mixed_port),
             sys_on,
-            |st| st.dispatch(UiCommand::ToggleSystemProxy),
+            |st: &mut S| st.dispatch_command(UiCommand::ToggleSystemProxy),
         ))
         .child(tile(
             "mb-tun",
@@ -262,39 +375,39 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
             "TUN 模式",
             "接管全部应用".into(),
             tun_on,
-            |st| st.dispatch(UiCommand::ToggleTun),
+            |st: &mut S| st.dispatch_command(UiCommand::ToggleTun),
         ));
 
     let mode_seg = seg_container(
         p,
         vec![
-            seg_item(
+            seg_item_for(
                 "mb-mode-rule",
                 "规则",
-                s.app.mode == OutboundMode::Rule,
+                app.mode == OutboundMode::Rule,
                 p,
-                |st| {
-                    st.set_mode(OutboundMode::Rule);
+                |st: &mut S| {
+                    st.dispatch_command(UiCommand::SetMode(OutboundMode::Rule));
                 },
             )
             .grow(1.0),
-            seg_item(
+            seg_item_for(
                 "mb-mode-global",
                 "全局",
-                s.app.mode == OutboundMode::Global,
+                app.mode == OutboundMode::Global,
                 p,
-                |st| {
-                    st.set_mode(OutboundMode::Global);
+                |st: &mut S| {
+                    st.dispatch_command(UiCommand::SetMode(OutboundMode::Global));
                 },
             )
             .grow(1.0),
-            seg_item(
+            seg_item_for(
                 "mb-mode-direct",
                 "直连",
-                s.app.mode == OutboundMode::Direct,
+                app.mode == OutboundMode::Direct,
                 p,
-                |st| {
-                    st.set_mode(OutboundMode::Direct);
+                |st: &mut S| {
+                    st.dispatch_command(UiCommand::SetMode(OutboundMode::Direct));
                 },
             )
             .grow(1.0),
@@ -302,11 +415,10 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
     )
     .w_full();
 
-    let primary_group = s
-        .app
+    let primary_group = app
         .primary_group_name()
         .unwrap_or_else(|| "节点选择".into());
-    let quick_nodes = s.app.quick_switch_nodes();
+    let quick_nodes = app.quick_switch_nodes();
     let quick_rows: Vec<El> = quick_nodes
         .into_iter()
         .map(|node| {
@@ -348,8 +460,8 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                 .items_center()
                 .hover(p.nav_hover)
                 .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut UiState| {
-                    st.dispatch(UiCommand::SelectProxy {
+                .on_press(move |st: &mut S| {
+                    st.dispatch_command(UiCommand::SelectProxy {
                         group: g.clone(),
                         node: n.clone(),
                     });
@@ -400,9 +512,8 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                         .items_center()
                         .gap(2.0)
                         .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut UiState| {
-                            st.show_menubar_preview = false;
-                            st.go(Page::Proxies);
+                        .on_press(|st: &mut S| {
+                            st.open_page(Page::Proxies);
                         })
                         .child(text("全部节点").font(sans(11.0, 400.0)).color(p.ink2))
                         .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.ink3)),
@@ -410,12 +521,11 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
         )
         .child(col().w_full().gap(1.0).children(quick_rows));
 
-    let active_sub = s
-        .app
+    let active_sub = app
         .settings
         .active_subscription_id
         .as_deref()
-        .and_then(|id| s.app.settings.subscriptions.iter().find(|sub| sub.id == id));
+        .and_then(|id| app.settings.subscriptions.iter().find(|sub| sub.id == id));
 
     let mut footer = col().w_full().gap(2.0);
     if let Some(sub) = active_sub {
@@ -428,7 +538,8 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                 .child(
                     text(compact_quota(u, t))
                         .font(mono(11.0, 400.0))
-                        .color(p.ink3),
+                        .color(p.ink3)
+                        .group_color(p.accent_ink.alpha(0.75)),
                 )
         } else {
             el()
@@ -443,16 +554,17 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                 .radius(7.0)
                 .items_center()
                 .justify_between()
-                .hover(p.nav_hover)
+                .hover_group()
+                .hover(p.accent_fill)
                 .cursor(Cursor::Pointer)
-                .on_press(|st: &mut UiState| {
-                    st.show_menubar_preview = false;
-                    st.go(Page::Settings);
+                .on_press(|st: &mut S| {
+                    st.open_page(Page::Settings);
                 })
                 .child(
                     text(format!("订阅 {}", sub.name))
                         .font(sans(12.5, 400.0))
                         .color(p.ink)
+                        .group_color(p.accent_ink)
                         .truncate()
                         .grow(1.0)
                         .min_w(0.0),
@@ -471,14 +583,24 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                 .radius(7.0)
                 .items_center()
                 .justify_between()
-                .hover(p.nav_hover)
+                .hover_group()
+                .hover(p.accent_fill)
                 .cursor(Cursor::Pointer)
-                .on_press(|st: &mut UiState| {
-                    st.show_menubar_preview = false;
-                    st.go(Page::Overview);
+                .on_press(|st: &mut S| {
+                    st.open_page(Page::Overview);
                 })
-                .child(text("打开 Meow").font(sans(13.0, 400.0)).color(p.ink))
-                .child(text("⌘O").font(sans(12.0, 400.0)).color(p.ink3)),
+                .child(
+                    text("打开 Meow")
+                        .font(sans(13.0, 400.0))
+                        .color(p.ink)
+                        .group_color(p.accent_ink),
+                )
+                .child(
+                    text("⌘O")
+                        .font(sans(12.0, 400.0))
+                        .color(p.ink3)
+                        .group_color(p.accent_ink.alpha(0.75)),
+                ),
         )
         .child(
             row()
@@ -489,33 +611,37 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
                 .radius(7.0)
                 .items_center()
                 .justify_between()
-                .hover(p.nav_hover)
+                .hover_group()
+                .hover(p.accent_fill)
                 .cursor(Cursor::Pointer)
-                .on_press_tx(|st: &mut UiState, tx| {
-                    st.dispatch(UiCommand::Quit);
-                    tx.quit();
+                .on_press_tx(|st: &mut S, tx| {
+                    st.request_quit(tx);
                 })
-                .child(text("退出").font(sans(13.0, 400.0)).color(p.ink))
-                .child(text("⌘Q").font(sans(12.0, 400.0)).color(p.ink3)),
+                .child(
+                    text("退出")
+                        .font(sans(13.0, 400.0))
+                        .color(p.ink)
+                        .group_color(p.accent_ink),
+                )
+                .child(
+                    text("⌘Q")
+                        .font(sans(12.0, 400.0))
+                        .color(p.ink3)
+                        .group_color(p.accent_ink.alpha(0.75)),
+                ),
         );
 
-    let mut card_el = col()
+    let card_el = col()
         .key("menubar-flyout")
         .w(FLYOUT_WIDTH)
         .padding(14.0)
         .gap(12.0)
         .radius(14.0)
-        .fill(if use_system_material {
-            p.pop.alpha(0.76)
-        } else {
-            p.pop
+        .fill(match surface {
+            FlyoutSurface::NativePopover => p.pop.alpha(if p.dark { 0.86 } else { 0.84 }),
+            FlyoutSurface::ScenePreview => p.pop,
         })
         .border(1.0, p.line2)
-        .shadow(
-            18.0,
-            48.0,
-            Color::BLACK.alpha(if p.dark { 0.65 } else { 0.25 }),
-        )
         .child(header)
         .child(hero)
         .child(tiles)
@@ -524,10 +650,20 @@ pub fn flyout_card(s: &UiState, p: Palette, use_system_material: bool) -> El {
         .child(el().w_full().h(1.0).fill(p.line))
         .child(footer);
 
-    if use_system_material {
-        card_el = card_el.system_material(SystemMaterial::Popover);
+    match surface {
+        // Rune skips `.fill()` on a `SystemMaterial` element, so keep the vibrancy layer
+        // on the outer wrapper and composite the theme tint on `card_el` inside it.
+        FlyoutSurface::NativePopover => el()
+            .w(FLYOUT_WIDTH)
+            .radius(14.0)
+            .system_material(SystemMaterial::Popover)
+            .child(card_el),
+        FlyoutSurface::ScenePreview => card_el.shadow(
+            18.0,
+            48.0,
+            Color::BLACK.alpha(if p.dark { 0.65 } else { 0.25 }),
+        ),
     }
-    card_el
 }
 
 fn compact_quota(used: u64, total: u64) -> String {

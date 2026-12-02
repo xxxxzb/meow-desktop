@@ -42,6 +42,16 @@ pub fn switch_control(
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
+    switch_control_for(key, on, compact, p, on_press)
+}
+
+pub fn switch_control_for<S: 'static>(
+    key: impl Into<String>,
+    on: bool,
+    compact: bool,
+    p: Palette,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
     let (w, h, knob) = if compact {
         (26.0, 15.0, 11.0)
     } else {
@@ -80,6 +90,16 @@ pub fn seg_item(
     active: bool,
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    seg_item_for(key, label, active, p, on_press)
+}
+
+pub fn seg_item_for<S: 'static>(
+    key: impl Into<String>,
+    label: &str,
+    active: bool,
+    p: Palette,
+    on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let mut b = el()
         .key(key)

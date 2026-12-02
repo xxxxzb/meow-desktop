@@ -14,8 +14,69 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual dispatch: running full macOS CI."
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          else
+            BEFORE_SHA="${{ github.event.before }}"
+            if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] \
+              || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "No comparable base commit (${BEFORE_SHA:-empty}); running full macOS CI."
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED="$(git diff --name-only "${BEFORE_SHA}" "${GITHUB_SHA}")"
+          fi
+
+          if [[ -z "$CHANGED" ]]; then
+            echo "No changed files detected; skipping macOS CI."
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NEEDS_CODE_CI=false
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            case "$path" in
+              *.md|LICENSE|docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md)
+                echo "doc-only: ${path}"
+                ;;
+              *)
+                echo "code/build change: ${path}"
+                NEEDS_CODE_CI=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "code=${NEEDS_CODE_CI}" >> "$GITHUB_OUTPUT"
+
   check:
     name: macOS CI
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
@@ -78,3 +139,27 @@ jobs:
 
       - name: Build desktop binary
         run: cargo build -p meow-desktop
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "changes=${{ needs.changes.result }}, code=${{ needs.changes.outputs.code }}, macOS CI=${{ needs.check.result }}"
+          if [[ "${{ needs.changes.result }}" != "success" ]]; then
+            echo "Change detection failed." >&2
+            exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.code }}" == "true" ]]; then
+            if [[ "${{ needs.check.result }}" != "success" ]]; then
+              echo "macOS CI did not succeed (${{ needs.check.result }})." >&2
+              exit 1
+            fi
+          else
+            echo "Doc-only change: macOS CI skipped cleanly."
+          fi

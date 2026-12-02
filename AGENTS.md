@@ -33,7 +33,7 @@ This repository is set up for poteto-style autonomous PR development and verifie
   - State machine changes (`core_machine.rs`): update `crates/meow-desktop-model/tests/formal_core_machine.rs` and `sync_commit`.
   - A PR that only verified its new behavior manually or with a throwaway script without locking it into `cargo test` MUST receive `FAIL` from reviewers/verifiers so future features cannot silently break it.
 - **Green CI alone never authorizes a merge.** Every PR must pass:
-  1. `macOS CI` (`gh pr checks` green on the exact head SHA — runs `fmt`, `check`, `clippy`, and all workspace tests including formal state-machine verification & 7-page UI regression tests) plus local `./scripts/ci.sh` (7-page `960x640` Rune `chrome-audit` and full-stack `live-e2e` smoke).
+  1. `CI Gate` (`gh pr checks` green on the exact head SHA — runs `macOS CI` on code/build changes for `fmt`, `check`, `clippy`, and all workspace tests including formal state-machine verification & 7-page UI regression tests, and fast-skips `macOS CI` on doc-only changes) plus local `./scripts/ci.sh` (7-page `960x640` Rune `chrome-audit` and full-stack `live-e2e` smoke).
   2. Skeptical diff audit (`/interrogate` in addition to `Autopilot-full`'s built-in swarm diff audit).
   3. Independent user-path verification by an **agent that did not write the code** using `verify-meow-desktop` (and `verify-formal-core-machine` when `core_machine.rs` changed), posting `PASS` or `PASS+NOTES`.
 - Keep PRs small, independent off `main`, and squash-merged (`gh pr merge <pr> --squash`).

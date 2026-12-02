@@ -41,7 +41,7 @@ jobs:
       MEOW_CORE_TAG: ${{ inputs.meow_core_tag || 'v0.30.0' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -52,7 +52,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
@@ -102,7 +102,7 @@ jobs:
             --zip
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: meow-macos-${{ matrix.arch }}
           path: |
@@ -110,6 +110,7 @@ jobs:
             dist/Meow-*.dmg.sha256
             dist/Meow-*.zip
             dist/Meow-*.zip.sha256
+          retention-days: 1
           if-no-files-found: error
 
   publish:
@@ -121,7 +122,7 @@ jobs:
       contents: write
     steps:
       - name: Download built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true

@@ -123,10 +123,12 @@
 打开 `.dmg` 后将 **Meow.app** 拖入 `Applications` 即可使用。
 
 > [!NOTE]
-> 发布包目前使用 ad-hoc 签名（暂未接入 Apple Developer ID 公证）。如首次打开时 macOS 提示「已损坏」或无法验证开发者，请在终端执行以下命令清除下载隔离属性后再打开：
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/Meow.app
-> ```
+> 发布包目前使用 ad-hoc 签名（暂未接入 Apple Developer ID 公证），首次打开可能被 macOS Gatekeeper 拦截，可任选以下方式放行：
+> 1. **系统设置（推荐）**：双击尝试打开后，前往 **系统设置 → 隐私与安全性**，滑到最下方「安全性」栏点击 **仍要打开**。
+> 2. **终端命令**（若系统直接提示「已损坏，无法打开」且设置里未出现「仍要打开」）：
+>    ```bash
+>    xattr -dr com.apple.quarantine /Applications/Meow.app
+>    ```
 
 ---
 

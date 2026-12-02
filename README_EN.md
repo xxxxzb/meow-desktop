@@ -123,10 +123,12 @@ Prebuilt macOS releases (with the matching `meow` core binary bundled and `SHA25
 Open the `.dmg` and drag **Meow.app** into `Applications`.
 
 > [!NOTE]
-> Release bundles are currently ad-hoc signed (not yet notarized with an Apple Developer ID). If macOS warns on first launch that the app is damaged or from an unidentified developer, clear the quarantine attribute and reopen:
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/Meow.app
-> ```
+> Release bundles are currently ad-hoc signed (not yet notarized with an Apple Developer ID), so macOS Gatekeeper may block the first launch. You can allow it in either way:
+> 1. **System Settings (recommended)**: try opening the app once, then open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**.
+> 2. **Terminal** (if macOS reports *"is damaged and can't be opened"* and **Open Anyway** does not appear):
+>    ```bash
+>    xattr -dr com.apple.quarantine /Applications/Meow.app
+>    ```
 
 ---
 

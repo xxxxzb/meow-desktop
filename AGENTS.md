@@ -26,11 +26,16 @@ This repository is set up for poteto-style autonomous PR development and verifie
   - Keep the skill and feature map in sync regularly with `/maintain-verification-skill`.
 - **Core state machine (`crates/meow-desktop-model/src/core_machine.rs`)**: follow `.agents/skills/verify-formal-core-machine/SKILL.md` and run `cargo test -p meow-desktop-model --test formal_core_machine -- --nocapture`. Keep in sync with `/maintain-formal-verification-skill`.
 
-## 4. PR Review & Auto-Merge Discipline
+## 4. Regression Ratchet & PR Auto-Merge Discipline
 
+- **No permanent regression test, no merge (Ratchet Rule).** Every feature PR or bug-fix PR MUST add or update automated regression coverage that stays in the repo permanently:
+  - UI behavior or page changes: add/update a headless Rune `Runtime` behavior test in `crates/meow-desktop-ui/src/page_regression_tests.rs` (or `lib.rs`) AND update `.agents/skills/verify-meow-desktop/features/`.
+  - Backend / core / helper / platform changes: add/update a Rust unit or integration test under `cargo test --workspace`.
+  - State machine changes (`core_machine.rs`): update `crates/meow-desktop-model/tests/formal_core_machine.rs` and `sync_commit`.
+  - A PR that only verified its new behavior manually or with a throwaway script without locking it into `cargo test` MUST receive `FAIL` from reviewers/verifiers so future features cannot silently break it.
 - **Green CI alone never authorizes a merge.** Every PR must pass:
-  1. `Local macOS CI` (`gh pr checks` green on the exact head SHA).
-  2. Skeptical diff audit (`/interrogate`) before marking merge-ready (especially important because this private repo has no GitHub PR review bot).
+  1. `Local macOS CI` (`gh pr checks` green on the exact head SHA — runs `fmt`, `check`, `clippy`, all workspace tests including formal state-machine verification & 7-page UI regression tests, 7-page `960x640` Rune `chrome-audit`, and full-stack `live-e2e` smoke).
+  2. Skeptical diff audit (`/interrogate` in addition to `Autopilot-full`'s built-in swarm diff audit — especially important because this private repo has no GitHub PR review bot).
   3. Independent user-path verification by an **agent that did not write the code** using `verify-meow-desktop` (and `verify-formal-core-machine` when `core_machine.rs` changed), posting `PASS` or `PASS+NOTES`.
 - Keep PRs small, independent off `main`, and squash-merged (`gh pr merge <pr> --squash`).
 - Never push or report on a dirty working tree.

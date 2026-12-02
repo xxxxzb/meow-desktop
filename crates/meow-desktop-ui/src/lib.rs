@@ -5,6 +5,8 @@
 mod chart;
 mod icons;
 mod menubar;
+#[cfg(test)]
+mod page_regression_tests;
 mod pages;
 mod shell;
 pub mod state;

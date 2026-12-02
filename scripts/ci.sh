@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local CI runner for meow-desktop.
+# Local & Self-hosted Runner CI for meow-desktop.
 # Usage:
-#   scripts/ci.sh                  # Run all checks locally (fmt, check, clippy, test)
+#   scripts/ci.sh                  # Run all checks (fmt, check, clippy, test, Rune 7-page chrome-audit, live-e2e smoke)
 #   scripts/ci.sh --report         # Run checks and report commit status `local-ci` to GitHub (requires clean tree & pushed HEAD)
 #   scripts/ci.sh --push --report  # Run checks on clean tree, push current branch if green, and report `local-ci` to GitHub
 
@@ -41,8 +41,17 @@ done
 
 SHA="$(git rev-parse HEAD)"
 SHORT_SHA="$(git rev-parse --short HEAD)"
+CI_RUN_ID="ci-${SHORT_SHA}-$$"
+VERIFY_SCRIPT="${ROOT_DIR}/.agents/skills/verify-meow-desktop/scripts/verify-meow.sh"
 REPO=""
 REMOTE_HAS_SHA=false
+
+cleanup_ci_scratch() {
+  if [[ -x "$VERIFY_SCRIPT" ]]; then
+    "$VERIFY_SCRIPT" cleanup --run-id "$CI_RUN_ID" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_ci_scratch EXIT
 
 resolve_repo() {
   if [[ -z "$REPO" ]]; then
@@ -80,7 +89,7 @@ fi
 if [[ "$REPORT" == true ]]; then
   check_remote_sha
   if [[ "$REMOTE_HAS_SHA" == true ]]; then
-    post_status "pending" "Running local CI (fmt, check, clippy, test)..."
+    post_status "pending" "Running local CI (fmt, check, clippy, test, rune smoke)..."
   elif [[ "$PUSH" == false ]]; then
     echo "[ci] Commit ${SHORT_SHA} is not on GitHub yet. Push first or run with --push --report." >&2
     exit 1
@@ -100,12 +109,30 @@ run_step() {
   fi
 }
 
+run_rune_smoke() {
+  if [[ ! -x "$VERIFY_SCRIPT" ]]; then
+    echo "[ci] verify-meow.sh not found at ${VERIFY_SCRIPT}" >&2
+    return 1
+  fi
+  "$VERIFY_SCRIPT" doctor
+  for sc in overview proxies connections rules dns logs settings; do
+    "$VERIFY_SCRIPT" chrome-audit --run-id "$CI_RUN_ID" --feature ci-chrome --scene "$sc" --size 960x640
+  done
+  if command -v meow >/dev/null 2>&1; then
+    "$VERIFY_SCRIPT" live-e2e --run-id "$CI_RUN_ID"
+  else
+    echo "[ci] Skipping live-e2e smoke: no meow binary on PATH"
+  fi
+}
+
 # Note: `cargo fmt --check` (without `--all`) formats only workspace members and avoids external path deps like `rune`.
 set +e
 run_step "cargo fmt --check" cargo fmt --check \
   && run_step "cargo check --workspace --all-targets" cargo check --workspace --all-targets \
   && run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings \
-  && run_step "cargo test --workspace" cargo test --workspace
+  && run_step "cargo test --workspace" cargo test --workspace \
+  && run_step "cargo build -p meow-desktop" cargo build -p meow-desktop \
+  && run_step "Rune 7-page chrome-audit (960x640) + live-e2e smoke" run_rune_smoke
 CI_EXIT=$?
 set -e
 
@@ -121,6 +148,9 @@ fi
 
 echo "[ci] All checks passed in ${ELAPSED}s."
 
+# Remove ephemeral CI proof artifacts on pass so the self-hosted runner cache stays bounded.
+rm -rf "${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/verify-proof/${CI_RUN_ID}"
+
 if [[ "$PUSH" == true ]]; then
   echo "[ci] Pushing HEAD (${SHORT_SHA})..."
   git push --no-verify
@@ -128,5 +158,5 @@ if [[ "$PUSH" == true ]]; then
 fi
 
 if [[ "$REPORT" == true ]]; then
-  post_status "success" "fmt + check + clippy + test passed (${ELAPSED}s)"
+  post_status "success" "fmt + check + clippy + test + rune smoke passed (${ELAPSED}s)"
 fi

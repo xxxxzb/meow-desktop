@@ -2,8 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-BIN="${ROOT_DIR}/target/debug/meow-desktop"
-PROOF_ROOT="${ROOT_DIR}/target/verify-proof"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+BIN="${TARGET_DIR}/debug/meow-desktop"
+PROOF_ROOT="${TARGET_DIR}/verify-proof"
 RUNE_MOTION_ANALYZE="${ROOT_DIR}/../../grok-desktop-rune/rune/scripts/motion-audit/analyze.py"
 
 usage() {

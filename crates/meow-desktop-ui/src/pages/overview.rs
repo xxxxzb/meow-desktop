@@ -44,8 +44,6 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let (dl_val, dl_unit) = format_bytes_parts(s.app.session_down_bytes);
     let (ul_val, ul_unit) = format_bytes_parts(s.app.session_up_bytes);
     let (tcp_count, udp_count) = s.app.tcp_udp_counts();
-    let (mem_val, mem_unit) = format_bytes_parts(s.app.memory_inuse_bytes);
-    let peak_label = format!("峰值 {}", format_bytes(s.app.memory_peak_bytes));
 
     let window_seg = seg_container(
         p,
@@ -163,7 +161,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
             p,
         )));
 
-    let stat_cell = |label: &str, val: String, unit: &str, meta: Option<String>, last: bool| {
+    let stat_cell = |label: &str, val: String, unit: &str, meta: Option<String>| {
         let mut val_row = row()
             .w_full()
             .items_end()
@@ -180,40 +178,30 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 ),
             );
         }
-        let mut cell = col()
+        col()
             .grow(1.0)
             .w_full()
             .px(20.0)
             .justify_center()
             .gap(4.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
             .child(text(label).font(sans(11.0, 400.0)).color(p.ink3))
-            .child(val_row);
-        if !last {
-            cell = cell.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
-        }
-        cell
+            .child(val_row)
     };
 
     let right_stats = col()
         .w(292.0)
         .my(14.0)
         .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
-        .child(stat_cell("本次下载", dl_val, dl_unit, None, false))
-        .child(stat_cell("本次上传", ul_val, ul_unit, None, false))
+        .child(stat_cell("本次下载", dl_val, dl_unit, None))
+        .child(stat_cell("本次上传", ul_val, ul_unit, None))
         .child(stat_cell(
             "活跃连接",
             s.app.connections.connections.len().to_string(),
             "条",
             Some(format!("TCP {tcp_count} · UDP {udp_count}")),
-            false,
         ))
-        .child(stat_cell(
-            "内存占用",
-            mem_val,
-            mem_unit,
-            Some(peak_label),
-            true,
-        ));
+        .child(memory_stat_cell(s, p));
 
     let traffic_card = card(p).w_full().child(
         row()
@@ -236,6 +224,87 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .gap(16.0)
         .child(traffic_card)
         .child(bottom_row)
+}
+
+fn memory_stat_cell(s: &UiState, p: Palette) -> El {
+    let (mem_val, mem_unit) = if s.app.has_memory_sample() {
+        format_bytes_parts(s.app.total_memory_bytes())
+    } else {
+        ("—".into(), "")
+    };
+    let peak_label = if s.app.memory_peak_bytes > 0 {
+        format!("峰值 {}", format_bytes(s.app.memory_peak_bytes))
+    } else {
+        "峰值 —".into()
+    };
+    let client_str = s
+        .app
+        .client_memory_bytes
+        .map(format_bytes)
+        .unwrap_or_else(|| "—".into());
+    let core_str = s
+        .app
+        .core_memory_bytes
+        .map(format_bytes)
+        .unwrap_or_else(|| "—".into());
+
+    let mut total_part = row()
+        .key("ov-mem-total")
+        .items_end()
+        .gap(5.0)
+        .child(text(mem_val).font(mono(20.0, 500.0)).color(p.ink));
+    if !mem_unit.is_empty() {
+        total_part = total_part.child(text(mem_unit).font(sans(12.0, 400.0)).color(p.ink2).pb(2.0));
+    }
+
+    let val_row = row().w_full().items_end().gap(8.0).child(total_part).child(
+        el().grow(1.0).min_w(0.0).child(
+            row().w_full().justify_end().child(
+                text(peak_label)
+                    .key("ov-mem-peak")
+                    .font(sans(11.0, 400.0))
+                    .color(p.ink3)
+                    .pb(2.0)
+                    .truncate(),
+            ),
+        ),
+    );
+
+    let breakdown_row = row()
+        .key("ov-mem-breakdown")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            row()
+                .key("ov-mem-client")
+                .items_center()
+                .gap(4.0)
+                .child(text("界面").font(sans(11.0, 400.0)).color(p.ink3))
+                .child(text(client_str).font(mono(11.0, 400.0)).color(p.ink2)),
+        )
+        .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
+        .child(
+            row()
+                .key("ov-mem-core")
+                .items_center()
+                .gap(4.0)
+                .child(text("内核").font(sans(11.0, 400.0)).color(p.ink3))
+                .child(text(core_str).font(mono(11.0, 400.0)).color(p.ink2)),
+        );
+
+    col()
+        .key("ov-mem-cell")
+        .grow(1.0)
+        .w_full()
+        .px(20.0)
+        .pt(6.0)
+        .pb(2.0)
+        .justify_center()
+        .gap(3.0)
+        .child(text("内存占用").font(sans(11.0, 400.0)).color(p.ink3))
+        .child(val_row)
+        .child(breakdown_row)
 }
 
 fn exit_card(s: &UiState, p: Palette) -> El {

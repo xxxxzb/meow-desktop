@@ -2,6 +2,7 @@
 //! coalesces 4 WebSocket streams, executes user commands, and guarantees clean shutdown order.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,12 +18,13 @@ use meow_core_manager::{
 use meow_desktop_model::format::redact_subscription_url;
 use meow_desktop_model::{
     AppSettings, BackendEvent, CoreEffect, CoreEvent, CoreMachine, LogEntry, OutboundMode, Port,
-    SubscriptionKind, SubscriptionMeta, SystemProxyState, ToastLevel, ToastNotice, TunStatus,
-    UiCommand, UpdateChannel, UpgradeStage,
+    ProcessMemorySnapshot, SubscriptionKind, SubscriptionMeta, SystemProxyState, ToastLevel,
+    ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
 };
 use meow_platform::{
-    CredentialStore as _, MacSystemProxy, PlatformKeychain, SystemProxyService, lookup_exit_ip,
-    open_directory, reveal_in_file_manager, set_launch_at_login,
+    CredentialStore as _, MacSystemProxy, PlatformKeychain, SystemProxyService,
+    current_process_memory_bytes, lookup_exit_ip, open_directory, process_memory_bytes,
+    reveal_in_file_manager, set_launch_at_login,
 };
 use tokio::sync::mpsc as async_mpsc;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +32,8 @@ use tracing::info;
 
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TIMEOUT_MS: u16 = 5000;
+/// 10 ticks × 250 ms = 2.5 s low-frequency OS `phys_footprint` sampling cadence.
+const MEMORY_POLL_TICKS: u32 = 10;
 
 pub type SharedWaker = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
@@ -62,11 +66,20 @@ struct ActiveStreams {
     _memory: StreamHandle,
     _connections: StreamHandle,
     _logs: StreamHandle,
+    ws_memory_bytes: Arc<AtomicU64>,
     _pump_cancel: CancellationToken,
+}
+
+impl ActiveStreams {
+    fn last_ws_memory_bytes(&self) -> Option<u64> {
+        let bytes = self.ws_memory_bytes.load(Ordering::Relaxed);
+        (bytes > 0).then_some(bytes)
+    }
 }
 
 impl Drop for ActiveStreams {
     fn drop(&mut self) {
+        self.ws_memory_bytes.store(0, Ordering::Relaxed);
         self._pump_cancel.cancel();
     }
 }
@@ -99,6 +112,7 @@ pub async fn run_backend(
     let mut streams: Option<ActiveStreams> = None;
     let mut delay_cancel: Option<CancellationToken> = None;
     let mut backoff_deadline: Option<tokio::time::Instant> = None;
+    let mut last_emitted_memory: Option<ProcessMemorySnapshot> = None;
 
     if let Ok(sp_state) = sysproxy.inspect(active_port.get()) {
         emit.send(BackendEvent::SystemProxy(sp_state));
@@ -125,6 +139,13 @@ pub async fn run_backend(
         &internal_tx,
     )
     .await;
+    sample_and_emit_memory(
+        machine.status.is_running(),
+        managed_core.as_ref(),
+        streams.as_ref(),
+        &mut last_emitted_memory,
+        &emit,
+    );
 
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     let mut slow_poll_ticks: u32 = 0;
@@ -134,11 +155,13 @@ pub async fn run_backend(
             _ = ticker.tick() => {
                 // Drain UI commands
                 let mut should_quit = false;
+                let mut handled_any_cmd = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if matches!(cmd, UiCommand::Quit) {
                         should_quit = true;
                         break;
                     }
+                    handled_any_cmd = true;
                     handle_command(
                         cmd,
                         &dirs,
@@ -160,6 +183,15 @@ pub async fn run_backend(
                 }
                 if should_quit {
                     break;
+                }
+                if handled_any_cmd {
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        managed_core.as_ref(),
+                        streams.as_ref(),
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
                 }
 
                 // Supervise running core child process
@@ -186,6 +218,13 @@ pub async fn run_backend(
                         &mut backoff_deadline,
                         &internal_tx,
                     ).await;
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        managed_core.as_ref(),
+                        streams.as_ref(),
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
                 }
 
                 // Fire backoff timer if due
@@ -209,10 +248,28 @@ pub async fn run_backend(
                         &mut backoff_deadline,
                         &internal_tx,
                     ).await;
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        managed_core.as_ref(),
+                        streams.as_ref(),
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
+                }
+
+                // Low-frequency OS memory sampling (every 2.5s regardless of core status so client memory stays live)
+                slow_poll_ticks = slow_poll_ticks.wrapping_add(1);
+                if slow_poll_ticks.is_multiple_of(MEMORY_POLL_TICKS) {
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        managed_core.as_ref(),
+                        streams.as_ref(),
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
                 }
 
                 // Periodic light refresh (every 4s while core is running)
-                slow_poll_ticks = slow_poll_ticks.wrapping_add(1);
                 if slow_poll_ticks.is_multiple_of(16)
                     && machine.status.is_running()
                     && let Some(c) = client.as_ref()
@@ -240,6 +297,13 @@ pub async fn run_backend(
                     &mut backoff_deadline,
                     &internal_tx,
                 ).await;
+                sample_and_emit_memory(
+                    machine.status.is_running(),
+                    managed_core.as_ref(),
+                    streams.as_ref(),
+                    &mut last_emitted_memory,
+                    &emit,
+                );
             }
         }
     }
@@ -1671,6 +1735,53 @@ async fn hot_apply_config(
     Ok(())
 }
 
+fn sample_process_memory(
+    core_running: bool,
+    core_pid: Option<u32>,
+    ws_fallback_bytes: Option<u64>,
+) -> ProcessMemorySnapshot {
+    let client_bytes = current_process_memory_bytes();
+    let core_bytes = if core_running {
+        core_pid
+            .and_then(process_memory_bytes)
+            .or_else(|| ws_fallback_bytes.filter(|&b| b > 0))
+    } else {
+        None
+    };
+    ProcessMemorySnapshot {
+        client_bytes,
+        core_bytes,
+    }
+}
+
+fn should_emit_memory(
+    last_emitted: &mut Option<ProcessMemorySnapshot>,
+    next: ProcessMemorySnapshot,
+) -> bool {
+    if *last_emitted == Some(next) {
+        return false;
+    }
+    *last_emitted = Some(next);
+    true
+}
+
+fn sample_and_emit_memory(
+    core_running: bool,
+    managed_core: Option<&ManagedCore>,
+    streams: Option<&ActiveStreams>,
+    last_emitted: &mut Option<ProcessMemorySnapshot>,
+    emit: &Emitter,
+) {
+    let snapshot = sample_process_memory(
+        core_running,
+        managed_core.and_then(ManagedCore::pid),
+        streams.and_then(ActiveStreams::last_ws_memory_bytes),
+    );
+    if should_emit_memory(last_emitted, snapshot) {
+        emit.send(BackendEvent::ProcessMemory(snapshot));
+    }
+}
+
 fn connect_streams(
     client: &CoreClient,
     log_level: meow_desktop_model::LogLevel,
@@ -1686,6 +1797,9 @@ fn connect_streams(
     let h_conn = client.spawn_connections_stream(1000, conn_tx);
     let h_logs = client.spawn_logs_stream(log_level, log_tx);
 
+    let ws_memory_bytes = Arc::new(AtomicU64::new(0));
+    let ws_memory_sink = Arc::clone(&ws_memory_bytes);
+
     let cancel = CancellationToken::new();
     let pump_cancel = cancel.clone();
     tokio::spawn(async move {
@@ -1698,7 +1812,8 @@ fn connect_streams(
                     emit.send(BackendEvent::Traffic(sample));
                 }
                 Some(mem) = memory_rx.recv() => {
-                    emit.send(BackendEvent::Memory(mem));
+                    // Cache `/memory` WS only as a fallback when OS `phys_footprint` cannot inspect the core PID.
+                    ws_memory_sink.store(mem.inuse, Ordering::Relaxed);
                 }
                 Some(conns) = conn_rx.recv() => {
                     emit.send(BackendEvent::Connections(conns));
@@ -1723,6 +1838,7 @@ fn connect_streams(
         _memory: h_memory,
         _connections: h_conn,
         _logs: h_logs,
+        ws_memory_bytes,
         _pump_cancel: cancel,
     }
 }
@@ -1816,6 +1932,33 @@ mod tests {
         Port::try_new(port).expect("ephemeral port >= 1024")
     }
 
+    #[test]
+    fn process_memory_sampler_handles_stopped_fallback_and_change_dedup() {
+        let stopped = sample_process_memory(false, Some(std::process::id()), Some(12_345_678));
+        assert!(
+            stopped.client_bytes.is_some_and(|b| b >= 256 * 1024),
+            "client memory should remain live even while core is stopped: {stopped:?}"
+        );
+        assert_eq!(
+            stopped.core_bytes, None,
+            "core memory must be None when core is not running"
+        );
+
+        let fallback = sample_process_memory(true, None, Some(12_345_678));
+        assert_eq!(fallback.core_bytes, Some(12_345_678));
+
+        let no_fallback = sample_process_memory(true, None, Some(0));
+        assert_eq!(no_fallback.core_bytes, None);
+
+        let mut last = None;
+        assert!(should_emit_memory(&mut last, stopped));
+        assert!(
+            !should_emit_memory(&mut last, stopped),
+            "identical memory snapshot must not trigger redundant UI redraws"
+        );
+        assert!(should_emit_memory(&mut last, fallback));
+    }
+
     #[tokio::test]
     async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1840,6 +1983,7 @@ mod tests {
         let mut saw_caps = false;
         let mut saw_proxies = false;
         let mut saw_traffic = false;
+        let mut saw_dual_memory = false;
         let mut saw_dns_answer = false;
         let mut sent_cmds = false;
 
@@ -1881,6 +2025,19 @@ mod tests {
                     BackendEvent::Traffic(_) => {
                         saw_traffic = true;
                     }
+                    BackendEvent::ProcessMemory(mem) => {
+                        if let (Some(client), Some(core)) = (mem.client_bytes, mem.core_bytes) {
+                            assert!(
+                                (256 * 1024..8 * 1024 * 1024 * 1024).contains(&client),
+                                "client memory out of plausible byte range: {client}"
+                            );
+                            assert!(
+                                (256 * 1024..8 * 1024 * 1024 * 1024).contains(&core),
+                                "core memory out of plausible byte range: {core}"
+                            );
+                            saw_dual_memory = true;
+                        }
+                    }
                     BackendEvent::DnsQueryAnswer(ans) => {
                         assert_eq!(ans.name, "localhost");
                         saw_dns_answer = true;
@@ -1888,7 +2045,13 @@ mod tests {
                     _ => {}
                 }
             }
-            if saw_running && saw_caps && saw_proxies && saw_traffic && saw_dns_answer {
+            if saw_running
+                && saw_caps
+                && saw_proxies
+                && saw_traffic
+                && saw_dual_memory
+                && saw_dns_answer
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1900,6 +2063,10 @@ mod tests {
         assert!(
             saw_traffic,
             "backend never received live /traffic WebSocket sample"
+        );
+        assert!(
+            saw_dual_memory,
+            "backend never emitted live dual ProcessMemory (client + core)"
         );
         assert!(saw_dns_answer, "backend never answered UiCommand::QueryDns");
 

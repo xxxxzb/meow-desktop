@@ -6,8 +6,9 @@ Core lifecycle and backend supervise a real `meow` proxy core binary in an isola
 
 - `core-config-lifecycle` validates generated config with `meow -t`, spawns real `meow`, passes Unix socket health check, and stops cleanly.
 - `backend-live-commands` rebinds mixed port, imports a valid URI, rejects a broken URI, deletes a profile, and streams traffic.
+- `backend-dual-memory` samples both client (`meow-desktop`) and supervised core (`meow`) macOS `phys_footprint` in `meow-platform`, resets core memory to `None` when core stops while keeping client memory live, and preserves `peak >= current`.
 - `backend-clean-shutdown` shuts down the Tokio runtime and supervised core without panicking from non-Tokio threads.
-- `full-stack-gui-live-core` runs the real `meow-desktop` binary headlessly with `--realtime`, `MEOW_LIVE_HEADLESS=1`, an isolated `MEOW_DATA_DIR`, and an ephemeral `MEOW_MIXED_PORT`, verifying `BackendEvent` reaches the Rune UI (`内核运行中`) and `meow.pid` / `controller.sock` are removed on exit.
+- `full-stack-gui-live-core` runs the real `meow-desktop` binary headlessly with `--realtime`, `MEOW_LIVE_HEADLESS=1`, an isolated `MEOW_DATA_DIR`, and an ephemeral `MEOW_MIXED_PORT`, verifying `BackendEvent` reaches the Rune UI (`内核运行中` plus live `ov-mem-client` / `ov-mem-core` readings) and `meow.pid` / `controller.sock` are removed on exit.
 
 ## How to get to it (user POV)
 
@@ -27,6 +28,7 @@ Preconditions:
   - `backend::tests::live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly ... ok`
   - Absence of `skipping lifecycle test`.
 - **Run full-stack GUI + live `meow` core E2E.** Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh live-e2e --run-id "$RUN_ID"`. This automatically picks a free port, creates `/tmp/meow-verify-$RUN_ID/live-data`, launches `MEOW_LIVE_HEADLESS=1 MEOW_DATA_DIR=... MEOW_MIXED_PORT=... target/debug/meow-desktop --realtime`, waits for real `meow` core startup, taps `nav-Settings`, captures `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` and `.tree.json`, asserts `"内核运行中"` is visible in the UI tree, and verifies `meow.pid` and `controller.sock` are cleanly removed on exit.
+- **Verify live Overview dual-memory readings.** Pass a custom script `[{"t": 2.5, "type": "mark", "name": "end"}]` with `--label live-overview --at mark:end` to `live-e2e`, assert `ov-mem-cell`, `ov-mem-total`, `ov-mem-peak`, `ov-mem-client`, and `ov-mem-core` are present with live non-placeholder client + core values, and cross-check against macOS `footprint`/`top` when auditing accuracy.
 - **Visual proof.** Inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` to confirm the live sidebar shows `内核运行中` and the Settings page shows the isolated config path.
 
 ## Gotchas

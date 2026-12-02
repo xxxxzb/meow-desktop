@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use meow_desktop_model::{
-    AppState, BackendEvent, ConnectionFilter, DnsMode, LogLevel, OutboundMode, Page,
-    SystemProxyState, ThemePreference, UiCommand, UpdateChannel,
+    AppState, BackendEvent, ConnectionFilter, CoreStatus, DnsMode, LogLevel, OutboundMode, Page,
+    ProcessMemorySnapshot, SystemProxyState, ThemePreference, UiCommand, UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -384,4 +384,165 @@ fn menubar_popover_long_primary_group_keeps_all_nodes_inside_340pt_card() {
         *events.lock().expect("lock popover events"),
         vec![PopoverEvent::OpenPage(Page::Proxies)]
     );
+}
+
+fn assert_dual_memory_geometry(rt: &Runtime<UiState>, label: &str) {
+    let ([cx, cy, cw, ch], _) = rt
+        .presented("ov-mem-cell")
+        .unwrap_or_else(|| panic!("{label}: missing ov-mem-cell"));
+    let ([tx, _ty, tw, _th], _) = rt
+        .presented("ov-mem-total")
+        .unwrap_or_else(|| panic!("{label}: missing ov-mem-total"));
+    let ([px, _py, pw, _ph], _) = rt
+        .presented("ov-mem-peak")
+        .unwrap_or_else(|| panic!("{label}: missing ov-mem-peak"));
+    let ([clx, cly, clw, clh], _) = rt
+        .presented("ov-mem-client")
+        .unwrap_or_else(|| panic!("{label}: missing ov-mem-client"));
+    let ([cox, coy, cow, coh], _) = rt
+        .presented("ov-mem-core")
+        .unwrap_or_else(|| panic!("{label}: missing ov-mem-core"));
+
+    let cell_right = cx + cw;
+    let cell_bottom = cy + ch;
+    assert!(
+        tx + tw <= px + 0.5,
+        "{label}: ov-mem-total ({tx}+{tw}) overlaps ov-mem-peak ({px})"
+    );
+    assert!(
+        px + pw <= cell_right - 18.0,
+        "{label}: ov-mem-peak overflows 292pt column right padding (peak_right={}, cell_right={cell_right})",
+        px + pw
+    );
+    assert!(
+        (cly - coy).abs() < 4.0,
+        "{label}: client/core breakdown wrapped onto different lines (client_y={cly}, core_y={coy})"
+    );
+    assert!(
+        clx + clw < cox,
+        "{label}: ov-mem-client ({clx}+{clw}) collides with ov-mem-core ({cox})"
+    );
+    assert!(
+        cox + cow <= cell_right - 18.0,
+        "{label}: ov-mem-core overflows 292pt column right padding (core_right={}, cell_right={cell_right})",
+        cox + cow
+    );
+    assert!(
+        cly + clh <= cell_bottom + 1.0 && coy + coh <= cell_bottom + 1.0,
+        "{label}: breakdown overflows cell bottom (client_bottom={}, core_bottom={}, cell_bottom={cell_bottom})",
+        cly + clh,
+        coy + coh
+    );
+}
+
+#[test]
+fn overview_dual_memory_fits_292pt_column_across_sizes_themes_and_large_values() {
+    let cases = [
+        (
+            "default-dark-1280",
+            ThemePreference::Dark,
+            (1280.0, 820.0),
+            None,
+        ),
+        (
+            "default-light-1280",
+            ThemePreference::Light,
+            (1280.0, 820.0),
+            None,
+        ),
+        ("min-dark-960", ThemePreference::Dark, (960.0, 640.0), None),
+        (
+            "min-light-960",
+            ThemePreference::Light,
+            (960.0, 640.0),
+            None,
+        ),
+        (
+            "hundreds-mb-960",
+            ThemePreference::Dark,
+            (960.0, 640.0),
+            Some((450_887_680u64, 256_901_120u64, 780_000_000u64)),
+        ),
+        (
+            "multi-gb-960",
+            ThemePreference::Light,
+            (960.0, 640.0),
+            Some((1_331_439_861u64, 1_127_428_915u64, 2_684_354_560u64)),
+        ),
+    ];
+
+    for (label, theme, size, custom_mem) in cases {
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Overview;
+        if let Some((client, core, peak)) = custom_mem {
+            app.client_memory_bytes = Some(client);
+            app.core_memory_bytes = Some(core);
+            app.memory_peak_bytes = peak;
+        }
+        let mut rt = Runtime::new(
+            UiState::new(app, None),
+            shell::view,
+            size,
+            Env::new(theme == ThemePreference::Dark, 2.0),
+        );
+        rt.frame(0.0);
+        assert_dual_memory_geometry(&rt, label);
+    }
+}
+
+#[test]
+fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    let mut rt = Runtime::new(
+        UiState::new(AppState::default(), Some(bridge)),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_dual_memory_geometry(&rt, "initial-placeholder");
+
+    ev_tx
+        .send(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(4242),
+            started_at_unix: 1_764_640_000,
+            under_helper: false,
+        }))
+        .expect("send running");
+    ev_tx
+        .send(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(94_162_125),
+            core_bytes: Some(9_227_469),
+        }))
+        .expect("send running dual memory");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.05);
+    assert_eq!(rt.state.app.client_memory_bytes, Some(94_162_125));
+    assert_eq!(rt.state.app.core_memory_bytes, Some(9_227_469));
+    assert_eq!(rt.state.app.memory_peak_bytes, 94_162_125 + 9_227_469);
+    assert_dual_memory_geometry(&rt, "live-running");
+
+    ev_tx
+        .send(BackendEvent::CoreStatus(CoreStatus::Stopped))
+        .expect("send stopped");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.10);
+    assert_eq!(rt.state.app.client_memory_bytes, Some(94_162_125));
+    assert_eq!(rt.state.app.core_memory_bytes, None);
+    assert!(rt.state.app.memory_peak_bytes >= rt.state.app.total_memory_bytes());
+    assert_dual_memory_geometry(&rt, "core-stopped");
 }

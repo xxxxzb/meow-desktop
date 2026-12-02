@@ -33,6 +33,16 @@ pub struct MemorySample {
     pub oslimit: u64,
 }
 
+/// Dual-process physical memory reading in bytes (Meow GUI client + supervised `meow` proxy core).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessMemorySnapshot {
+    /// Physical memory footprint of the Meow Desktop GUI process (`None` before first sample).
+    pub client_bytes: Option<u64>,
+    /// Physical memory footprint of the supervised `meow` core process (`None` when stopped/unavailable).
+    pub core_bytes: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyTrafficTotals {

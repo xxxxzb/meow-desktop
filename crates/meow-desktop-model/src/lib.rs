@@ -12,8 +12,9 @@ pub mod types;
 pub use api::{
     ConnectionEntry, ConnectionMetadata, ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot,
     DelayHistoryEntry, DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry, MemorySample,
-    ProxiesSnapshot, ProxyNode, ProxyTrafficTotals, RuleEntry, RuleExtra, RuleProviderEntry,
-    RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample, VersionInfo,
+    ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode, ProxyTrafficTotals, RuleEntry, RuleExtra,
+    RuleProviderEntry, RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample,
+    VersionInfo,
 };
 pub use app_state::{
     AppState, BackendEvent, CoreUpdateInfo, ExitInfo, HostTrafficSummary, QuickSwitchNode,

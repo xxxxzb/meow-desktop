@@ -1,15 +1,15 @@
-# 代理 · 空状态（补充 [meow-desktop-design.md](file:///Users/ben/.gemini/antigravity/brain/33db66bd-f841-48aa-8c13-335e40cfc571/meow-desktop-design.md)）
+# 代理 · 空状态（补充 [meow-desktop-design.md](meow-desktop-design.md)）
 
-原型：[index.html](file:///Users/ben/workspace/bot/proxy-core/meow-rs/design/desktop-ui/index.html)，用 `?p=proxies&empty=proxies` 打开（加 `&theme=light` 看浅色）。截图也存在 `design/desktop-ui/shots/` 下。
+原型：[index.html](design/desktop-ui/index.html)，用 `?p=proxies&empty=proxies` 打开（加 `&theme=light` 看浅色）。截图也存在 `design/desktop-ui/shots/` 下。
 
 ````carousel
-![深色 · 还没有节点](/Users/ben/.gemini/antigravity/brain/a808553a-927f-431f-aebe-58c00721d4f6/dark-proxies-empty.png)
+![深色 · 还没有节点](design/desktop-ui/shots/dark-proxies-empty.png)
 <!-- slide -->
-![浅色 · 还没有节点](/Users/ben/.gemini/antigravity/brain/a808553a-927f-431f-aebe-58c00721d4f6/light-proxies-empty.png)
+![浅色 · 还没有节点](design/desktop-ui/shots/light-proxies-empty.png)
 <!-- slide -->
-![浅色 · 链接格式不对](/Users/ben/.gemini/antigravity/brain/a808553a-927f-431f-aebe-58c00721d4f6/light-proxies-empty-error.png)
+![浅色 · 链接格式不对](design/desktop-ui/shots/light-proxies-empty-error.png)
 <!-- slide -->
-![深色 · 筛选后没有结果](/Users/ben/.gemini/antigravity/brain/a808553a-927f-431f-aebe-58c00721d4f6/dark-proxies-nomatch.png)
+![深色 · 筛选后没有结果](design/desktop-ui/shots/dark-proxies-nomatch.png)
 ````
 
 **什么时候出现**：`/proxies` 里只有内置的 DIRECT / REJECT / GLOBAL，一般是刚装好、还没添加订阅的时候。

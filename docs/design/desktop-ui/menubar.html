@@ -1,0 +1,306 @@
+<!doctype html>
+<!--
+  Meow menu bar flyout: high-fidelity prototype. Shares the tokens of index.html.
+
+  Ranking: primary = is my traffic going through Meow, and where it leaves (status + exit);
+  secondary = the two takeover switches and the mode; tertiary = quick node switch, open window, quit.
+  One glance answers "am I proxied and how fast"; one click changes the common things.
+
+  Preview flags: ?theme=light|dark  ?off=1 (system proxy off)  ?still=1
+-->
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Meow · 菜单栏小窗口</title>
+<style>
+:root,[data-theme="dark"]{
+  --w:255,255,255;
+  --wall:radial-gradient(900px 600px at 20% 10%,#3a2c1c 0%,transparent 60%),radial-gradient(900px 700px at 90% 90%,#16243a 0%,transparent 60%),linear-gradient(160deg,#121318,#0a0b0d);
+  --bar:rgba(20,20,22,.55);
+  --bar-ink:#f2f0ec;
+  --pop:rgba(28,29,33,.86);
+  --pop-line:rgba(255,255,255,.10);
+  --pop-shadow:0 0 0 .5px rgba(0,0,0,.6),0 24px 60px -12px rgba(0,0,0,.65),0 8px 20px -8px rgba(0,0,0,.5);
+  --tile:rgba(255,255,255,.055);
+  --tile-hover:rgba(255,255,255,.085);
+  --line:rgba(255,255,255,.07);
+  --line-2:rgba(255,255,255,.11);
+  --ink:#eeebe5; --ink-2:#a3a09a; --ink-3:#74716c;
+  --accent:#e3bb7d; --accent-fill:#e3bb7d; --accent-ink:#1d1509;
+  --accent-soft:rgba(227,187,125,.13); --accent-line:rgba(227,187,125,.38);
+  --up:#93a9c9;
+  --good:#86d1a4; --good-soft:rgba(134,209,164,.12);
+  --warn:#e5c36d; --bad:#ec8576;
+  --seg-on:#3a3b41; --seg-on-shadow:0 1px 0 rgba(255,255,255,.08) inset,0 1px 2px rgba(0,0,0,.4);
+  --knob:#d8d5cf;
+}
+[data-theme="light"]{
+  --w:0,0,0;
+  --wall:radial-gradient(900px 600px at 20% 10%,#f6e3c6 0%,transparent 60%),radial-gradient(900px 700px at 90% 90%,#c9d8ea 0%,transparent 60%),linear-gradient(160deg,#ece6dc,#d9dde3);
+  --bar:rgba(246,244,240,.6);
+  --bar-ink:#1c1b19;
+  --pop:rgba(250,249,246,.88);
+  --pop-line:rgba(0,0,0,.10);
+  --pop-shadow:0 0 0 .5px rgba(0,0,0,.12),0 24px 60px -14px rgba(40,30,10,.35),0 8px 20px -10px rgba(40,30,10,.2);
+  --tile:rgba(255,255,255,.75);
+  --tile-hover:#ffffff;
+  --line:rgba(0,0,0,.07);
+  --line-2:rgba(0,0,0,.11);
+  --ink:#1c1b19; --ink-2:#5d5a55; --ink-3:#8c8882;
+  --accent:#94651f; --accent-fill:#cf9f55; --accent-ink:#221707;
+  --accent-soft:rgba(207,159,85,.15); --accent-line:rgba(170,118,44,.38);
+  --up:#5f7ea8;
+  --good:#2b8a55; --good-soft:rgba(43,138,85,.11);
+  --warn:#a87a12; --bad:#c84a36;
+  --seg-on:#ffffff; --seg-on-shadow:0 1px 2px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.06);
+  --knob:#ffffff;
+}
+:root{
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font-family:var(--sans);font-size:13px;color:var(--ink);background:var(--wall);-webkit-font-smoothing:antialiased;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+body.still *{transition:none!important;animation:none!important}
+
+/* ---------- macOS menu bar ---------- */
+.menubar{height:28px;display:flex;align-items:center;padding:0 10px 0 16px;gap:18px;background:var(--bar);backdrop-filter:blur(30px) saturate(1.6);-webkit-backdrop-filter:blur(30px) saturate(1.6);color:var(--bar-ink);font-size:13px}
+.menubar .apple{width:14px;height:14px}
+.menubar b{font-weight:600}
+.menubar .left{display:flex;gap:18px;align-items:center}
+.menubar .left span{opacity:.92}
+.menubar .right{margin-left:auto;display:flex;align-items:center;gap:6px}
+.mb-item{height:22px;padding:0 7px;border-radius:5px;display:flex;align-items:center;gap:6px}
+.mb-item svg{width:15px;height:15px}
+.mb-item.meow{background:rgba(var(--w),.14)}
+.mb-meow{display:flex;align-items:center;gap:6px}
+.mb-meow svg{width:16px;height:16px;stroke:currentColor;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.mb-rate{font-family:var(--mono);font-size:9px;line-height:9px;display:flex;flex-direction:column;align-items:flex-end;font-variant-numeric:tabular-nums;opacity:.9}
+.mb-clock{padding:0 4px 0 8px}
+
+/* ---------- flyout ---------- */
+.flyout{
+  position:absolute;top:34px;right:166px;width:340px;
+  background:var(--pop);backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8);
+  border-radius:14px;box-shadow:var(--pop-shadow),inset 0 0 0 .5px var(--pop-line);
+  padding:14px;display:flex;flex-direction:column;gap:12px;
+  transform-origin:top center;animation:pop .18s cubic-bezier(.3,.7,.3,1);
+}
+@keyframes pop{from{opacity:0;transform:translateY(-4px) scale(.985)}to{opacity:1;transform:none}}
+
+.hd{display:flex;align-items:center;gap:10px;padding:2px 2px 0}
+.mark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;background:linear-gradient(160deg,#f3d6a6 0%,#d7a865 55%,#b5853f 100%);box-shadow:0 1px 0 rgba(255,255,255,.35) inset}
+.mark svg{width:16px;height:16px;stroke:#2a1d0a;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.hd .t b{display:block;font-weight:600;font-size:13px}
+.hd .t span{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-2);margin-top:1px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--good);box-shadow:0 0 0 3px var(--good-soft)}
+.off .dot{background:var(--ink-3);box-shadow:0 0 0 3px rgba(var(--w),.06)}
+.hd .acts{margin-left:auto;display:flex;gap:2px}
+.ib{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:var(--ink-2);transition:background .15s,color .15s}
+.ib:hover{background:rgba(var(--w),.07);color:var(--ink)}
+
+/* hero: exit + rates */
+.hero{border-radius:12px;padding:14px;background:var(--tile);box-shadow:inset 0 0 0 .5px var(--line-2);position:relative;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:-40% 40% 40% -30%;background:radial-gradient(closest-side,var(--accent-soft),transparent);pointer-events:none;transition:opacity .3s}
+.off .hero::before{opacity:0}
+.ex{display:flex;align-items:center;gap:10px;position:relative}
+.cc{display:inline-grid;place-items:center;width:34px;height:24px;border-radius:6px;font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-line);flex:none}
+.off .cc{color:var(--ink-3);background:rgba(var(--w),.05);box-shadow:inset 0 0 0 1px var(--line-2)}
+.ex .n b{display:block;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.ex .n span{display:block;font-size:11px;color:var(--ink-3);margin-top:2px}
+.pill{margin-left:auto;display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:10px;font-size:11px;font-weight:500;color:var(--good);background:var(--good-soft)}
+.rates{display:grid;grid-template-columns:1fr 1fr;margin-top:14px;position:relative}
+.rate .k{font-size:11px;color:var(--ink-3);display:flex;align-items:center;gap:4px}
+.rate .k svg{width:12px;height:12px}
+.rate.d .k{color:var(--accent)}
+.rate .v{display:flex;align-items:baseline;gap:4px;margin-top:4px}
+.rate .v b{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:22px;font-weight:500;letter-spacing:-.03em;line-height:1}
+.rate .v span{font-size:11px;color:var(--ink-2)}
+.spark{height:34px;margin-top:10px;position:relative}
+.spark svg{width:100%;height:100%;display:block}
+.off .rates,.off .spark{display:none}
+.hint{display:none;position:relative;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--ink-2);line-height:1.5}
+.off .hint{display:block}
+.off .mb-rate{display:none}
+.node .cc svg{width:11px;height:11px;color:var(--accent)}
+
+/* takeover tiles */
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tile{border-radius:12px;padding:12px;text-align:left;background:var(--tile);box-shadow:inset 0 0 0 .5px var(--line-2);display:flex;flex-direction:column;gap:10px;transition:background .15s}
+.tile:hover{background:var(--tile-hover)}
+.tile .top{display:flex;align-items:center}
+.tile .ic{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:rgba(var(--w),.08);color:var(--ink-2);transition:all .2s}
+.tile.on .ic{background:var(--accent-fill);color:var(--accent-ink)}
+.tile .ic svg{width:15px;height:15px}
+.sw{margin-left:auto;width:28px;height:16px;border-radius:8px;background:rgba(var(--w),.14);position:relative;transition:background .2s}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--knob);transition:transform .2s cubic-bezier(.3,.7,.4,1);box-shadow:0 1px 2px rgba(0,0,0,.3)}
+.tile.on .sw{background:var(--accent-fill)}
+.tile.on .sw::after{transform:translateX(12px);background:#fffaf1}
+.tile b{display:block;font-weight:500;font-size:13px}
+.tile span.s{display:block;font-size:11px;color:var(--ink-3);margin-top:2px}
+
+.seg{display:flex;padding:2px;border-radius:9px;background:rgba(var(--w),.06);box-shadow:inset 0 0 0 .5px var(--line-2)}
+.seg button{flex:1;height:28px;border-radius:7px;font-size:12px;font-weight:500;color:var(--ink-2);transition:all .15s}
+.seg button:hover{color:var(--ink)}
+.seg button.on{background:var(--seg-on);color:var(--ink);box-shadow:var(--seg-on-shadow)}
+
+/* quick switch */
+.qs-h{display:flex;align-items:center;font-size:11px;color:var(--ink-3);padding:2px 4px 6px;letter-spacing:.02em}
+.qs-h b{font-weight:500;color:var(--ink-2);margin-left:4px}
+.qs-h button{margin-left:auto;font-size:11px;color:var(--ink-2);display:flex;align-items:center;gap:2px}
+.qs-h button:hover{color:var(--ink)}
+.qs-h button svg{width:12px;height:12px}
+.nodes{display:flex;flex-direction:column;gap:1px}
+.node{display:flex;align-items:center;gap:10px;height:34px;padding:0 8px;border-radius:8px;text-align:left;transition:background .12s}
+.node:hover{background:rgba(var(--w),.06)}
+.node .cc{width:24px;height:17px;font-size:9px;border-radius:4px;color:var(--ink-2);background:rgba(var(--w),.06);box-shadow:inset 0 0 0 1px var(--line-2)}
+.node .nm{font-size:13px}
+.node .pr{font-size:11px;color:var(--ink-3)}
+.node .lat{margin-left:auto;font-size:11px}
+.lat.g{color:var(--good)}.lat.w{color:var(--warn)}.lat.b{color:var(--bad)}
+.node .ck{width:16px;display:grid;place-items:center;color:var(--accent);visibility:hidden}
+.node.on .ck{visibility:visible}
+.node.on .nm{font-weight:500}
+
+.sep{height:1px;background:var(--line);margin:0 -14px}
+.ft{display:flex;flex-direction:column;gap:1px;margin:-4px -4px -6px}
+.mi{display:flex;align-items:center;gap:10px;height:30px;padding:0 10px;border-radius:7px;font-size:13px;text-align:left;color:var(--ink)}
+.mi:hover{background:var(--accent-fill);color:var(--accent-ink)}
+.mi:hover kbd,.mi:hover .sub{color:inherit;opacity:.75}
+.mi kbd{margin-left:auto;font-family:var(--sans);font-size:12px;color:var(--ink-3)}
+.mi .sub{margin-left:auto;font-size:11px;color:var(--ink-3)}
+.usage{display:flex;align-items:center;gap:8px;margin-left:auto}
+.usage i{display:block;width:60px;height:3px;border-radius:2px;background:rgba(var(--w),.1);overflow:hidden}
+.usage i::after{content:"";display:block;height:100%;width:34%;background:var(--accent-fill)}
+</style>
+</head>
+<body>
+  <div class="menubar">
+    <div class="left">
+      <svg class="apple" viewBox="0 0 24 24" fill="currentColor"><path d="M16.4 12.6c0-2.5 2-3.7 2.1-3.8-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.9-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.3.8 1.4 0 2.3-1.3 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.8-1.1-2.8-4.1zM13.9 5.1c.7-.9 1.2-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1.1 3 1.1.1 2.3-.6 3-1.4z"/></svg>
+      <b>访达</b><span>文件</span><span>编辑</span><span>显示</span><span>前往</span><span>窗口</span><span>帮助</span>
+    </div>
+    <div class="right">
+      <div class="mb-item meow" id="mbMeow">
+        <span class="mb-meow"><svg viewBox="0 0 24 24"><path d="M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11"/></svg></span>
+        <span class="mb-rate"><span id="mbUp">826K↑</span><span id="mbDown">12.4M↓</span></span>
+      </div>
+      <div class="mb-item"><svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="7" width="17" height="10" rx="3"/><rect x="4.5" y="9" width="10" height="6" rx="1.2" fill="currentColor" stroke="none"/><path d="M21.5 10.5v3"/></svg></div>
+      <div class="mb-item"><svg class="i" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.6 16a5 5 0 0 1 6.8 0"/><circle cx="12" cy="19" r=".9" fill="currentColor"/></svg></div>
+      <div class="mb-item"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg></div>
+      <div class="mb-item"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="5" width="7" height="6" rx="2"/><rect x="14" y="5" width="7" height="6" rx="2"/><rect x="3" y="14" width="18" height="5" rx="2"/></svg></div>
+      <span class="mb-clock">12月2日 周三 12:48</span>
+    </div>
+  </div>
+
+  <div class="flyout" id="fly">
+    <div class="hd">
+      <div class="mark"><svg viewBox="0 0 24 24"><path d="M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11"/></svg></div>
+      <div class="t"><b>Meow</b><span><i class="dot"></i><span id="status">正在接管流量 · 规则模式</span></span></div>
+      <div class="acts">
+        <button class="ib" title="打开主窗口"><svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M3.5 9h17"/></svg></button>
+        <button class="ib" title="设置"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+      </div>
+    </div>
+
+    <div class="hero">
+      <div class="ex">
+        <span class="cc">JP</span>
+        <div class="n"><b>东京 03</b><span>节点选择 › 自动选择 · VLESS</span></div>
+        <span class="pill num" id="exLat">38 ms</span>
+      </div>
+      <div class="rates">
+        <div class="rate d"><div class="k"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>下载</div><div class="v"><b id="rD">12.4</b><span id="rDU">MB/s</span></div></div>
+        <div class="rate"><div class="k"><svg class="i" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>上传</div><div class="v"><b id="rU">826</b><span id="rUU">KB/s</span></div></div>
+      </div>
+      <div class="spark"><svg id="spark" preserveAspectRatio="none"></svg></div>
+      <div class="hint">流量现在不经过 Meow。打开下面的系统代理或 TUN，应用就会从这个出口上网。</div>
+    </div>
+
+    <div class="tiles">
+      <button class="tile on" id="tSys">
+        <div class="top"><span class="ic"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.6 3.5 5.4 3.5 8.5s-1.1 5.9-3.5 8.5c-2.4-2.6-3.5-5.4-3.5-8.5s1.1-5.9 3.5-8.5z"/></svg></span><span class="sw"></span></div>
+        <div><b>系统代理</b><span class="s" id="tSysS">端口 7890</span></div>
+      </button>
+      <button class="tile" id="tTun">
+        <div class="top"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l8 4v5c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V7z"/><path d="M9 12l2 2 4-4"/></svg></span><span class="sw"></span></div>
+        <div><b>TUN 模式</b><span class="s" id="tTunS">接管全部应用</span></div>
+      </button>
+    </div>
+
+    <div class="seg" id="mode"><button class="on">规则</button><button>全局</button><button>直连</button></div>
+
+    <div>
+      <div class="qs-h">快速切换<b>节点选择</b><button>全部节点<svg class="i" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button></div>
+      <div class="nodes" id="nodes"></div>
+    </div>
+
+    <div class="sep"></div>
+    <div class="ft">
+      <button class="mi">订阅 Nebula Cloud<span class="usage"><i></i><span class="sub num">68.2 / 200 GB</span></span></button>
+      <button class="mi">打开 Meow<kbd>⌘O</kbd></button>
+      <button class="mi">退出<kbd>⌘Q</kbd></button>
+    </div>
+  </div>
+
+<script>
+const $=s=>document.querySelector(s), Q=new URLSearchParams(location.search);
+document.documentElement.dataset.theme = Q.get('theme')||'dark';
+if(Q.has('still')) document.body.classList.add('still');
+const cssVar=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+const NODES=[['自动选择','AUTO','东京 03',38],['东京 02','JP','Hysteria2',41],['东京 01','JP','VLESS',44],['香港 03','HK','Shadowsocks',58],['新加坡 01','SG','AnyTLS',79]];
+let cur='自动选择';
+function renderNodes(){
+  $('#nodes').innerHTML=NODES.map(([n,cc,p,ms])=>`<button class="node ${n===cur?'on':''}" data-n="${n}"><span class="ck"><svg class="i" viewBox="0 0 24 24" style="width:13px;height:13px;stroke-width:2.2"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+    <span class="cc">${cc==='AUTO'?'<svg class="i" viewBox="0 0 24 24"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/></svg>':cc}</span><span class="nm">${n}</span><span class="pr">${p}</span><span class="lat num ${ms<80?'g':ms<180?'w':'b'}">${ms} ms</span></button>`).join('');
+  document.querySelectorAll('.node').forEach(b=>b.onclick=()=>{cur=b.dataset.n;renderNodes()});
+}
+renderNodes();
+
+let mode='规则';
+function status(){
+  const sys=$('#tSys').classList.contains('on'), tun=$('#tTun').classList.contains('on'), on=sys||tun;
+  $('#fly').classList.toggle('off',!on); document.body.classList.toggle('off',!on);
+  $('#status').textContent = on ? `正在接管流量 · ${mode}模式` : '未接管流量 · 应用直接上网';
+  $('#mbMeow').style.opacity = on ? 1 : .55;
+}
+['#tSys','#tTun'].forEach(id=>$(id).onclick=()=>{$(id).classList.toggle('on');status()});
+document.querySelectorAll('#mode button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#mode button').forEach(x=>x.classList.toggle('on',x===b));mode=b.textContent;status()});
+if(Q.has('off')) $('#tSys').classList.remove('on');
+status();
+
+function rate(b){ if(b>=1048576) return [(b/1048576).toFixed(b>=10485760?1:2),'MB/s']; return [Math.round(b/1024)+'','KB/s']; }
+const N=40, d=[], u=[]; let base=9e6, sd=11; const rnd=()=>{sd=(sd*16807)%2147483647;return (sd-1)/2147483646};
+for(let i=0;i<N;i++){ base=Math.max(2e6,Math.min(1.6e7,base+(rnd()-.48)*2.5e6)); d.push(base*(.85+rnd()*.3)); u.push(base*.07*(.6+rnd()*.8)); }
+function smooth(p){ let s=`M${p[0][0]},${p[0][1]}`; for(let i=0;i<p.length-1;i++){ const a=p[i-1]||p[i],b=p[i],c=p[i+1],e=p[i+2]||c,t=.18; s+=` C${b[0]+(c[0]-a[0])*t},${b[1]+(c[1]-a[1])*t} ${c[0]-(e[0]-b[0])*t},${c[1]-(e[1]-b[1])*t} ${c[0]},${c[1]}`; } return s; }
+function place(){ const r=$('#mbMeow').getBoundingClientRect(), f=$('#fly'); f.style.right='auto'; f.style.left=Math.min(innerWidth-f.offsetWidth-8, r.left+r.width/2-f.offsetWidth/2)+'px'; }
+place(); addEventListener('resize',place);
+function draw(){
+  const s=$('#spark'),W=s.clientWidth,H=s.clientHeight; if(!W) return;
+  const acc=cssVar('--accent'),upc=cssVar('--up'),max=Math.max(...d)*1.1;
+  const pts=a=>a.map((v,i)=>[i*W/(N-1),H-2-(v/max)*(H-4)]);
+  const path=smooth;
+  const pd=pts(d), pu=pts(u);
+  s.setAttribute('viewBox',`0 0 ${W} ${H}`);
+  s.innerHTML=`<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${acc}" stop-opacity=".28"/><stop offset="1" stop-color="${acc}" stop-opacity="0"/></linearGradient></defs>
+    <path d="${path(pd)} L${W},${H} L0,${H} Z" fill="url(#g)"/><path d="${path(pd)}" fill="none" stroke="${acc}" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="${path(pu)}" fill="none" stroke="${upc}" stroke-width="1.2" stroke-opacity=".85"/>`;
+}
+function tick(){
+  base=Math.max(2e6,Math.min(1.6e7,base+(Math.random()-.48)*2.5e6));
+  d.push(base*(.85+Math.random()*.3)); u.push(base*.07*(.6+Math.random()*.8)); d.shift(); u.shift();
+  const on=!$('#fly').classList.contains('off'), dv=on?d[N-1]:0, uv=on?u[N-1]:0;
+  const a=rate(dv),b=rate(uv);
+  $('#rD').textContent=a[0];$('#rDU').textContent=a[1];$('#rU').textContent=b[0];$('#rUU').textContent=b[1];
+  $('#mbDown').textContent=a[0]+(a[1]==='MB/s'?'M':'K')+'↓'; $('#mbUp').textContent=b[0]+(b[1]==='MB/s'?'M':'K')+'↑';
+  draw();
+}
+draw(); tick(); setInterval(tick,1000);
+</script>
+</body>
+</html>

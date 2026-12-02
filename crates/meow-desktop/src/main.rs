@@ -3,12 +3,14 @@
 
 mod backend;
 
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use meow_core_manager::paths::AppDirs;
-use meow_desktop_model::{AppSettings, AppState, BackendEvent, UiCommand};
+use meow_desktop_model::{AppSettings, AppState, BackendEvent, Port, UiCommand};
 use meow_desktop_ui::{UiBridge, acquire_single_instance, is_headless_invocation, run_app};
 use tracing::{info, warn};
 
@@ -24,30 +26,47 @@ fn main() {
         )
         .init();
 
-    // Headless Rune snapshot/script runs render scenes deterministically without touching live core or OS state.
-    if is_headless_invocation() {
+    let env_data_dir = std::env::var_os("MEOW_DATA_DIR");
+    let live_headless = should_run_live_headless(
+        is_headless_invocation(),
+        std::env::var_os("MEOW_LIVE_HEADLESS").as_deref(),
+        env_data_dir.as_deref(),
+    );
+
+    // Headless Rune snapshot/script runs render scenes deterministically without touching live core or OS state,
+    // unless `MEOW_LIVE_HEADLESS=1` is paired with an explicit isolated `MEOW_DATA_DIR`.
+    if is_headless_invocation() && !live_headless {
+        if std::env::var_os("MEOW_LIVE_HEADLESS").is_some() {
+            warn!("MEOW_LIVE_HEADLESS requires MEOW_DATA_DIR; falling back to pure headless mode");
+        }
         run_app(AppState::default(), None);
         return;
     }
 
-    let app_id = if std::env::var_os("MEOW_DESKTOP_DEV").is_some() {
-        DEV_APP_ID
-    } else {
-        APP_ID
-    };
-    if !acquire_single_instance(app_id) {
-        info!("another Meow desktop instance is already running; exiting");
-        return;
+    if !live_headless {
+        let app_id = if std::env::var_os("MEOW_DESKTOP_DEV").is_some() {
+            DEV_APP_ID
+        } else {
+            APP_ID
+        };
+        if !acquire_single_instance(app_id) {
+            info!("another Meow desktop instance is already running; exiting");
+            return;
+        }
     }
 
-    let dirs = AppDirs::default_platform();
-    let settings = load_settings(&dirs);
+    let dirs = resolve_app_dirs(env_data_dir.as_deref());
+    let settings = load_settings_with_env(
+        &dirs,
+        std::env::var_os("MEOW_DESKTOP_DEV").is_some(),
+        std::env::var_os("MEOW_MIXED_PORT").as_deref(),
+    );
     let mut initial_state = AppState::default();
     initial_state.port_draft = settings.mixed_port.to_string();
     initial_state.settings = settings;
     initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();
 
-    if std::env::var_os("MEOW_DESKTOP_DEMO").is_some() {
+    if !live_headless && std::env::var_os("MEOW_DESKTOP_DEMO").is_some() {
         initial_state = AppState::demo_fixture(initial_state.settings.theme, false);
         run_app(initial_state, None);
         return;
@@ -55,7 +74,7 @@ fn main() {
 
     let (bridge, shutdown) = build_live_bridge(dirs, initial_state.settings.clone());
     run_app(initial_state, Some(bridge));
-    // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits & `--native --frames`).
+    // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits, `--native --frames`, and `--realtime`).
     shutdown.shutdown();
 }
 
@@ -158,29 +177,99 @@ fn build_live_bridge(dirs: AppDirs, actor_settings: AppSettings) -> (UiBridge, S
     (bridge, shutdown)
 }
 
-fn load_settings(dirs: &AppDirs) -> AppSettings {
-    if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+fn resolve_app_dirs(env_data_dir: Option<&OsStr>) -> AppDirs {
+    if let Some(dir) = env_data_dir
+        && !dir.is_empty()
+    {
+        return AppDirs::from_root(PathBuf::from(dir));
+    }
+    AppDirs::default_platform()
+}
+
+fn should_run_live_headless(
+    headless: bool,
+    live_flag: Option<&OsStr>,
+    data_dir: Option<&OsStr>,
+) -> bool {
+    let enabled = live_flag.is_some_and(|v| v == "1" || v == "true");
+    let has_isolated_dir = data_dir.is_some_and(|d| !d.is_empty());
+    headless && enabled && has_isolated_dir
+}
+
+fn load_settings_with_env(
+    dirs: &AppDirs,
+    dev_mode: bool,
+    env_mixed_port: Option<&OsStr>,
+) -> AppSettings {
+    let mut settings = if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
         && let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw)
     {
-        return parsed;
+        parsed
+    } else {
+        let mut defaults = AppSettings::default();
+        if dev_mode {
+            defaults.mixed_port = Port::DEV_MIXED;
+        }
+        defaults
+    };
+    if let Some(port) = env_mixed_port
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.parse::<u16>().ok())
+        .and_then(|p| Port::try_new(p).ok())
+    {
+        settings.mixed_port = port;
     }
-    let mut defaults = AppSettings::default();
-    if std::env::var_os("MEOW_DESKTOP_DEV").is_some() {
-        defaults.mixed_port = meow_desktop_model::Port::DEV_MIXED;
-    }
-    defaults
+    settings
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meow_desktop_model::Port;
 
     fn pick_free_port() -> Port {
         let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
         let port = sock.local_addr().expect("local addr").port();
         drop(sock);
         Port::try_new(port).expect("ephemeral port >= 1024")
+    }
+
+    #[test]
+    fn live_headless_requires_explicit_isolated_data_dir() {
+        assert!(!should_run_live_headless(
+            true,
+            None,
+            Some(OsStr::new("/tmp/a"))
+        ));
+        assert!(!should_run_live_headless(true, Some(OsStr::new("1")), None));
+        assert!(!should_run_live_headless(
+            true,
+            Some(OsStr::new("1")),
+            Some(OsStr::new(""))
+        ));
+        assert!(!should_run_live_headless(
+            false,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("/tmp/a"))
+        ));
+        assert!(should_run_live_headless(
+            true,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("/tmp/a"))
+        ));
+    }
+
+    #[test]
+    fn env_overrides_data_dir_and_mixed_port_safely() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = resolve_app_dirs(Some(tmp.path().as_os_str()));
+        assert_eq!(dirs.root, tmp.path());
+
+        let settings = load_settings_with_env(&dirs, false, Some(OsStr::new("18999")));
+        assert_eq!(settings.mixed_port.get(), 18999);
+
+        // Privileged port (< 1024) is ignored and falls back safely.
+        let fallback = load_settings_with_env(&dirs, true, Some(OsStr::new("80")));
+        assert_eq!(fallback.mixed_port, Port::DEV_MIXED);
     }
 
     #[test]

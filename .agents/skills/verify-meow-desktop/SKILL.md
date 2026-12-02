@@ -19,12 +19,13 @@ Build the desktop binary once before driving:
 cargo build -p meow-desktop
 ```
 
-`meow-desktop` has two fully isolated verification surfaces (safe to run concurrently across worktrees and never touch your real OS system proxy or real app data):
+`meow-desktop` has three fully isolated verification surfaces (safe to run concurrently across worktrees and never touch your real OS system proxy or real app data):
 
 1. **Headless Rune UI surface (primary AI-first UI harness)**: invoking `target/debug/meow-desktop` with Rune tooling flags (`--scene`, `--script`, `--tree`, `--snap`, `--crop`, `--chrome`, `--trace`, `--strip`, `--video`, `--first-pixels`) triggers `is_headless_invocation()`, bypasses the single-instance lock, renders GPU-complete frames offscreen in ~150 ms, and exits cleanly when finished.
-2. **Isolated live-core backend surface**: `cargo test -p meow-desktop backend::tests::live_backend_` and `cargo test -p meow-core-manager --test lifecycle` create a disposable `tempfile::tempdir()` (`AppDirs::from_root`), validate generated YAML with real `meow -t`, spawn a real `meow` process on ephemeral loopback ports, exercise the Unix control socket, and shut down cleanly.
+2. **Full-stack headless GUI + live `meow` core (`live-e2e`)**: setting `MEOW_LIVE_HEADLESS=1` together with an explicit isolated `MEOW_DATA_DIR` and ephemeral `MEOW_MIXED_PORT` and running with Rune's `--realtime` executes `on_ready`, spawns a real `meow` core in the disposable directory, feeds live `BackendEvent`s into the real Rune UI (`内核运行中`), replays UI interactions, captures `.png` + `.tree.json`, and tears down `meow.pid` and `control.sock` cleanly on exit. (`MEOW_LIVE_HEADLESS=1` is refused if `MEOW_DATA_DIR` is missing.)
+3. **Isolated live-core backend tests (`live-backend`)**: `cargo test -p meow-desktop backend::tests::live_backend_` and `cargo test -p meow-core-manager --test lifecycle` create a disposable `tempfile::tempdir()` (`AppDirs::from_root`), validate generated YAML with real `meow -t`, spawn a real `meow` process on ephemeral loopback ports, exercise the Unix control socket, and shut down cleanly.
 
-**Live interactive window caution**: `MEOW_DESKTOP_DEV=1 cargo run -p meow-desktop` isolates the single-instance lock (`app.meow.desktop.dev`) and default mixed port (`Port::DEV_MIXED`), **but still reads/writes `AppDirs::default_platform()`**. Prefer headless Rune drives + `live-backend` tests unless explicitly verifying native AppKit windowing.
+**Live interactive window tip**: `MEOW_DESKTOP_DEV=1 MEOW_DATA_DIR=/tmp/meow-dev-manual cargo run -p meow-desktop` isolates single-instance lock (`app.meow.desktop.dev`), default port (`Port::DEV_MIXED`), and data directory (`MEOW_DATA_DIR`) when manually inspecting native AppKit windowing.
 
 ## Doctor
 
@@ -100,7 +101,17 @@ Capture `--trace` JSONL over an interaction script and run Rune's `motion-audit/
   --script /tmp/meow-verify-<RUN_ID>/open-drawer.json
 ```
 
-### 5. Live-core & UI runtime integration checks (`live-backend`)
+### 5. Full-stack GUI + live `meow` core E2E (`live-e2e`)
+
+Run the real desktop binary with Rune `--realtime`, an isolated `MEOW_DATA_DIR`, and an ephemeral `MEOW_MIXED_PORT` to prove `UI <-> backend.rs <-> real meow core` end to end:
+
+```bash
+.agents/skills/verify-meow-desktop/scripts/verify-meow.sh live-e2e --run-id <RUN_ID>
+```
+
+You can also pass a custom `--script FILE.json`, `--at mark:end`, and `--label <name>`. `live-e2e` automatically verifies `内核运行中` appears in the rendered accessibility tree and that `meow.pid` and `control.sock` are cleanly removed on exit.
+
+### 6. Live-core & UI runtime integration checks (`live-backend`)
 
 Run isolated real-`meow` backend tests and headless Rune `Runtime` interaction tests:
 
@@ -137,4 +148,4 @@ Confirm after cleanup that `target/verify-proof/<RUN_ID>/` still contains every 
 
 ## Helpers
 
-- [`.agents/skills/verify-meow-desktop/scripts/verify-meow.sh`](scripts/verify-meow.sh) — executable helper implementing `doctor`, `drive`, `assert-key`, `chrome-audit`, `motion-audit`, `live-backend`, and `cleanup`.
+- [`.agents/skills/verify-meow-desktop/scripts/verify-meow.sh`](scripts/verify-meow.sh) — executable helper implementing `doctor`, `drive`, `assert-key`, `chrome-audit`, `motion-audit`, `live-e2e`, `live-backend`, and `cleanup`.

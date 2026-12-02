@@ -29,6 +29,7 @@ Usage:
   verify-meow.sh chrome-audit --run-id ID --feature NAME --scene SCENE [--size WxH]
   verify-meow.sh motion-audit --run-id ID --feature NAME --scene SCENE --script FILE.json [--frames N]
   verify-meow.sh live-backend --run-id ID
+  verify-meow.sh live-e2e --run-id ID [--script FILE.json] [--at TIME] [--label LABEL]
   verify-meow.sh cleanup --run-id ID
 EOF
 }
@@ -295,6 +296,67 @@ cmd_live_backend() {
   fi
 }
 
+cmd_live_e2e() {
+  local run_id="" script_file="" at_time="mark:end" label="live-settings"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-id) run_id="${2:?}"; shift 2 ;;
+      --script) script_file="${2:?}"; shift 2 ;;
+      --at) at_time="${2:?}"; shift 2 ;;
+      --label) label="${2:?}"; shift 2 ;;
+      *) echo "Unknown live-e2e arg: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [[ -z "$run_id" ]]; then
+    echo "live-e2e requires --run-id" >&2
+    exit 2
+  fi
+  if [[ ! -x "$BIN" ]]; then
+    echo "Missing binary ${BIN}. Run: cargo build -p meow-desktop" >&2
+    exit 1
+  fi
+
+  local scratch="/tmp/meow-verify-${run_id}"
+  local data_dir="${scratch}/live-data"
+  mkdir -p "$data_dir"
+
+  if [[ -z "$script_file" ]]; then
+    script_file="${scratch}/live-e2e-default.json"
+    cat > "$script_file" <<'JSON'
+[
+  {"t": 1.8, "type": "tap", "key": "nav-Settings"},
+  {"t": 2.2, "type": "mark", "name": "end"}
+]
+JSON
+  fi
+
+  local port
+  port="$(uv run python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+  local out_dir="${PROOF_ROOT}/${run_id}/live-e2e"
+  mkdir -p "$out_dir"
+  local tree_out="${out_dir}/${label}.tree.json"
+  local snap_out="${out_dir}/${label}.png"
+  local log_out="${out_dir}/${label}.log"
+
+  MEOW_LIVE_HEADLESS=1 MEOW_DATA_DIR="$data_dir" MEOW_MIXED_PORT="$port" \
+    "$BIN" --realtime --script "$script_file" --at "$at_time" \
+    --tree "$tree_out" --snap "$snap_out" --chrome >"$log_out" 2>&1
+
+  if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/control.sock" ]]; then
+    echo "[live-e2e] FAIL: stale meow.pid or control.sock left in ${data_dir}" >&2
+    ls -la "$data_dir" >&2
+    exit 1
+  fi
+
+  if ! grep -q '"内核运行中"' "$tree_out"; then
+    echo "[live-e2e] FAIL: UI did not show '内核运行中' in ${tree_out} (check ${log_out})" >&2
+    exit 1
+  fi
+
+  echo "[live-e2e] OK (port=${port}, clean teardown) -> ${snap_out} | ${tree_out} | ${log_out}"
+}
+
 cmd_cleanup() {
   local run_id=""
   while [[ $# -gt 0 ]]; do
@@ -326,6 +388,7 @@ case "$sub" in
   chrome-audit) cmd_chrome_audit "$@" ;;
   motion-audit) cmd_motion_audit "$@" ;;
   live-backend) cmd_live_backend "$@" ;;
+  live-e2e) cmd_live_e2e "$@" ;;
   cleanup) cmd_cleanup "$@" ;;
   *) usage; exit 2 ;;
 esac

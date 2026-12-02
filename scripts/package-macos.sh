@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build and package Meow desktop as a native macOS .app bundle (`dist/Meow.app`),
+# and by default install it into `/Applications/Meow.app` (or `~/Applications/Meow.app`).
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_NAME="Meow"
+BIN_NAME="meow-desktop"
+BUNDLE_ID="app.meow.desktop"
+DIST_DIR="$ROOT_DIR/dist"
+APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
+
+PROFILE="release"
+DO_INSTALL=1
+INSTALL_DIR=""
+DO_OPEN=0
+BUNDLE_CORE=1
+CORE_OVERRIDE="${MEOW_CORE_BINARY:-}"
+SIGN_ID="${MEOW_CODESIGN_IDENTITY:--}"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/package-macos.sh [options]
+
+Build Meow.app for macOS, bundle the meow core binary and app icon, ad-hoc sign it,
+and install to /Applications/Meow.app by default.
+
+Options:
+  --debug              Build debug binary instead of release (faster local iteration)
+  --no-install         Only produce dist/Meow.app; do not install into Applications
+  --install-dir <dir>  Install Meow.app into a custom directory
+  --core <path>        Explicit path to the meow core binary to bundle
+  --no-core            Skip bundling the meow core binary into Resources/core/meow
+  --sign <identity>    codesign identity (default: "-", ad-hoc)
+  --open               Launch Meow.app after packaging/installing
+  -h, --help           Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --debug)
+      PROFILE="debug"
+      shift
+      ;;
+    --no-install)
+      DO_INSTALL=0
+      shift
+      ;;
+    --install-dir)
+      [[ $# -ge 2 ]] || { echo "error: --install-dir requires a path" >&2; exit 2; }
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --core)
+      [[ $# -ge 2 ]] || { echo "error: --core requires a path" >&2; exit 2; }
+      CORE_OVERRIDE="$2"
+      shift 2
+      ;;
+    --no-core)
+      BUNDLE_CORE=0
+      shift
+      ;;
+    --sign)
+      [[ $# -ge 2 ]] || { echo "error: --sign requires an identity" >&2; exit 2; }
+      SIGN_ID="$2"
+      shift 2
+      ;;
+    --open)
+      DO_OPEN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "error: scripts/package-macos.sh only supports macOS" >&2
+  exit 1
+fi
+
+# Read workspace version from Cargo.toml.
+APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT_DIR/Cargo.toml")"
+APP_VERSION="${APP_VERSION:-0.1.0}"
+BUILD_NUMBER="$APP_VERSION"
+if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  REV_COUNT="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || true)"
+  if [[ -n "$REV_COUNT" ]]; then
+    BUILD_NUMBER="${APP_VERSION}.${REV_COUNT}"
+  fi
+fi
+
+# Resolve meow core binary when bundling is enabled.
+CORE_BIN=""
+if [[ "$BUNDLE_CORE" -eq 1 ]]; then
+  if [[ -n "$CORE_OVERRIDE" ]]; then
+    CORE_BIN="$CORE_OVERRIDE"
+  else
+    for candidate in \
+      "$ROOT_DIR/../meow-rs/target/release/meow" \
+      "/opt/homebrew/bin/meow" \
+      "/usr/local/bin/meow" \
+      "$(command -v meow 2>/dev/null || true)"
+    do
+      if [[ -n "$candidate" && -f "$candidate" ]]; then
+        CORE_BIN="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$CORE_BIN" || ! -f "$CORE_BIN" ]]; then
+    echo "error: meow core binary not found; pass --core <path> or --no-core" >&2
+    exit 1
+  fi
+  CORE_VER="$("$CORE_BIN" -v 2>/dev/null | head -n 1 || echo "unknown")"
+fi
+
+echo "==> Building ${BIN_NAME} (${PROFILE})..."
+if [[ "$PROFILE" == "release" ]]; then
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME"
+  BIN_PATH="$ROOT_DIR/target/release/$BIN_NAME"
+else
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME"
+  BIN_PATH="$ROOT_DIR/target/debug/$BIN_NAME"
+fi
+
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "error: built binary missing at $BIN_PATH" >&2
+  exit 1
+fi
+
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/meow-package.XXXXXX")"
+cleanup() {
+  rm -rf "$WORK_TMP"
+}
+trap cleanup EXIT
+
+echo "==> Rendering macOS app icon (AppIcon.icns)..."
+MASTER_PNG="$WORK_TMP/icon-1024.png"
+ICONSET_DIR="$WORK_TMP/AppIcon.iconset"
+ICNS_PATH="$WORK_TMP/AppIcon.icns"
+mkdir -p "$ICONSET_DIR"
+swift "$ROOT_DIR/scripts/render-icon.swift" "$MASTER_PNG"
+
+for spec in \
+  "16 icon_16x16.png" \
+  "32 icon_16x16@2x.png" \
+  "32 icon_32x32.png" \
+  "64 icon_32x32@2x.png" \
+  "128 icon_128x128.png" \
+  "256 icon_128x128@2x.png" \
+  "256 icon_256x256.png" \
+  "512 icon_256x256@2x.png" \
+  "512 icon_512x512.png" \
+  "1024 icon_512x512@2x.png"
+do
+  sz="${spec%% *}"
+  name="${spec#* }"
+  sips -z "$sz" "$sz" "$MASTER_PNG" --out "$ICONSET_DIR/$name" >/dev/null
+done
+iconutil -c icns "$ICONSET_DIR" -o "$ICNS_PATH"
+
+echo "==> Assembling ${APP_BUNDLE}..."
+STAGE_APP="$WORK_TMP/${APP_NAME}.app"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/$BIN_NAME"
+chmod 0755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
+cp "$ICNS_PATH" "$STAGE_APP/Contents/Resources/AppIcon.icns"
+printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
+
+if [[ "$BUNDLE_CORE" -eq 1 ]]; then
+  mkdir -p "$STAGE_APP/Contents/Resources/core"
+  cp -L "$CORE_BIN" "$STAGE_APP/Contents/Resources/core/meow"
+  chmod 0755 "$STAGE_APP/Contents/Resources/core/meow"
+fi
+
+cat > "$STAGE_APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleExecutable</key>
+  <string>${BIN_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${APP_VERSION}</string>
+  <key>CFBundleSignature</key>
+  <string>????</string>
+  <key>CFBundleVersion</key>
+  <string>${BUILD_NUMBER}</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+echo "==> Code signing (${SIGN_ID})..."
+if [[ "$BUNDLE_CORE" -eq 1 ]]; then
+  codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/core/meow"
+fi
+codesign --force --sign "$SIGN_ID" "$STAGE_APP"
+codesign --verify --deep --strict "$STAGE_APP"
+
+mkdir -p "$DIST_DIR"
+rm -rf "$APP_BUNDLE"
+ditto "$STAGE_APP" "$APP_BUNDLE"
+
+FINAL_APP="$APP_BUNDLE"
+if [[ "$DO_INSTALL" -eq 1 ]]; then
+  if [[ -z "$INSTALL_DIR" ]]; then
+    if [[ -w "/Applications" ]]; then
+      INSTALL_DIR="/Applications"
+    else
+      INSTALL_DIR="$HOME/Applications"
+    fi
+  fi
+  mkdir -p "$INSTALL_DIR"
+  TARGET_APP="$INSTALL_DIR/${APP_NAME}.app"
+
+  # Ask an already-running Meow.app to quit cleanly so system proxy and core tear down properly.
+  if pgrep -f "/${APP_NAME}.app/Contents/MacOS/${BIN_NAME}$" >/dev/null 2>&1; then
+    echo "==> Quitting running ${APP_NAME}.app before replacing..."
+    osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+      if ! pgrep -f "/${APP_NAME}.app/Contents/MacOS/${BIN_NAME}$" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+
+  echo "==> Installing to ${TARGET_APP}..."
+  rm -rf "$TARGET_APP"
+  ditto "$APP_BUNDLE" "$TARGET_APP"
+  touch "$TARGET_APP"
+  FINAL_APP="$TARGET_APP"
+fi
+
+echo ""
+echo "Done!"
+echo "  App:     ${FINAL_APP}"
+echo "  Dist:    ${APP_BUNDLE}"
+echo "  Version: ${APP_VERSION} (${BUILD_NUMBER}, ${PROFILE})"
+if [[ "$BUNDLE_CORE" -eq 1 ]]; then
+  echo "  Core:    ${CORE_VER} (from ${CORE_BIN})"
+else
+  echo "  Core:    not bundled"
+fi
+
+if [[ "$DO_OPEN" -eq 1 ]]; then
+  echo "==> Launching ${FINAL_APP}..."
+  open "$FINAL_APP"
+fi

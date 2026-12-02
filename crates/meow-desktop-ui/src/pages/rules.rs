@@ -2,8 +2,9 @@
 //! with hit counters, enable/disable toggle, and reorder controls.
 
 use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use meow_desktop_model::format::format_count;
+use meow_desktop_model::format::{format_count, format_relative_time, format_updated_at};
 use meow_desktop_model::{RuleEntry, UiCommand};
 use rune::{Cursor, El, col, el, icon, row, text, text_input};
 
@@ -17,6 +18,10 @@ use crate::widgets::{
 
 pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     let narrow = content_w < 840.0;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let providers: Vec<_> = s.app.rule_providers.providers.values().collect();
     let provider_cards: Vec<El> = providers
         .iter()
@@ -66,13 +71,10 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                         .child(text("条").font(sans(11.0, 400.0)).color(p.ink3).pb(2.0)),
                 )
                 .child(
-                    text(if prov.updated_at.is_empty() {
-                        "已加载"
-                    } else {
-                        prov.updated_at.as_str()
-                    })
-                    .font(sans(11.0, 400.0))
-                    .color(p.ink3),
+                    text(format_updated_at(&prov.updated_at, now_unix))
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3)
+                        .truncate(),
                 )
         })
         .collect();
@@ -283,7 +285,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     if !narrow {
         header = header.child(
             row()
-                .w(76.0)
+                .w(80.0)
                 .justify_end()
                 .child(text("最近").font(sans(11.0, 400.0)).color(p.ink3)),
         );
@@ -293,7 +295,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     let rows: Vec<El> = filtered
         .into_iter()
         .take(150)
-        .map(|r| rule_row(r, max_hits, total_rules, narrow, is_filtered, p))
+        .map(|r| rule_row(r, max_hits, total_rules, now_unix, narrow, is_filtered, p))
         .collect();
 
     page.child(
@@ -318,6 +320,7 @@ fn rule_row(
     r: &RuleEntry,
     max_hits: u64,
     total_rules: usize,
+    now_unix: i64,
     narrow: bool,
     is_filtered: bool,
     p: Palette,
@@ -360,11 +363,9 @@ fn rule_row(
 
     let hit_ratio = r.extra.hit_count as f32 / max_hits as f32;
     let recent_label = if disabled {
-        "已停用"
-    } else if r.extra.hit_at.is_empty() || r.extra.hit_at.starts_with("1970") {
-        "—"
+        "已停用".into()
     } else {
-        r.extra.hit_at.as_str()
+        format_relative_time(&r.extra.hit_at, now_unix)
     };
 
     let type_w = if narrow { 98.0 } else { 128.0 };
@@ -454,9 +455,15 @@ fn rule_row(
     if !narrow {
         row_el = row_el.child(
             row()
-                .w(76.0)
+                .w(80.0)
+                .min_w(0.0)
                 .justify_end()
-                .child(text(recent_label).font(sans(11.0, 400.0)).color(p.ink3)),
+                .child(
+                    text(recent_label)
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3)
+                        .truncate(),
+                ),
         );
     }
     row_el = row_el.child(switch_control(

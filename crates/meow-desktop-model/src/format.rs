@@ -239,6 +239,137 @@ pub fn redact_subscription_url(url: &str) -> String {
     "订阅链接".into()
 }
 
+/// Formats an RFC 3339 timestamp as a compact Chinese relative time label (e.g. `"刚刚"`, `"5 分钟前"`).
+/// Passes through already-formatted display strings, and returns `"—"` for empty or epoch-zero values.
+#[must_use]
+pub fn format_relative_time(raw: &str, now_unix_secs: i64) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_zero_timestamp(trimmed) {
+        return "—".into();
+    }
+    let Some(ts) = parse_rfc3339_unix_secs(trimmed) else {
+        return trimmed.to_string();
+    };
+    if ts <= 0 {
+        return "—".into();
+    }
+    let delta = now_unix_secs.saturating_sub(ts);
+    if delta < 60 {
+        "刚刚".into()
+    } else if delta < 3_600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前", delta / 3_600)
+    } else if delta < 2 * 86_400 {
+        "昨天".into()
+    } else if delta < 30 * 86_400 {
+        format!("{} 天前", delta / 86_400)
+    } else {
+        trimmed.get(..10).unwrap_or(trimmed).to_string()
+    }
+}
+
+/// Formats a rule-provider `updated_at` timestamp (e.g. `"2 小时前更新"`).
+#[must_use]
+pub fn format_updated_at(raw: &str, now_unix_secs: i64) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_zero_timestamp(trimmed) {
+        return "已加载".into();
+    }
+    if parse_rfc3339_unix_secs(trimmed).is_none() {
+        return trimmed.to_string();
+    }
+    let rel = format_relative_time(trimmed, now_unix_secs);
+    if rel == "—" {
+        "已加载".into()
+    } else if rel.contains('-') {
+        format!("{rel} 更新")
+    } else {
+        format!("{rel}更新")
+    }
+}
+
+fn is_zero_timestamp(s: &str) -> bool {
+    s.starts_with("0001-") || s.starts_with("1970-")
+}
+
+/// Parses RFC 3339 / ISO-8601 timestamps like `2026-12-02T09:51:27Z` or `2026-12-02T17:51:27.123+08:00`.
+fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = s.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = after_dot.get(frac_len..)?;
+    }
+
+    let offset_secs: i64 = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign: i64 = match rest.as_bytes().first().copied()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            if rest.len() != 6 || rest.as_bytes()[3] != b':' {
+                return None;
+            }
+            let oh: i64 = rest.get(1..3)?.parse().ok()?;
+            let om: i64 = rest.get(4..6)?.parse().ok()?;
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            sign * (oh * 3_600 + om * 60)
+        }
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_secs)
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +397,41 @@ mod tests {
             ),
             "https://sub.example.com"
         );
+    }
+
+    #[test]
+    fn formats_rfc3339_relative_timestamps() {
+        // 2026-12-02T09:51:27Z
+        let base = parse_rfc3339_unix_secs("2026-12-02T09:51:27Z").expect("valid rfc3339");
+        assert_eq!(format_relative_time("", base), "—");
+        assert_eq!(format_relative_time("1970-01-01T00:00:00Z", base), "—");
+        assert_eq!(format_relative_time("0001-01-01T00:00:00Z", base), "—");
+        assert_eq!(format_relative_time("2026-12-02T09:51:27Z", base + 30), "刚刚");
+        assert_eq!(
+            format_relative_time("2026-12-02T17:51:27.456+08:00", base + 300),
+            "5 分钟前"
+        );
+        assert_eq!(
+            format_relative_time("2026-12-02T09:51:27Z", base + 7_200),
+            "2 小时前"
+        );
+        assert_eq!(
+            format_relative_time("2026-12-02T09:51:27Z", base + 90_000),
+            "昨天"
+        );
+        assert_eq!(
+            format_relative_time("2026-12-02T09:51:27Z", base + 3 * 86_400),
+            "3 天前"
+        );
+        assert_eq!(
+            format_relative_time("2026-12-02T09:51:27Z", base + 40 * 86_400),
+            "2026-12-02"
+        );
+        assert_eq!(format_relative_time("刚刚", base), "刚刚");
+        assert_eq!(
+            format_updated_at("2026-12-02T09:51:27Z", base + 7_200),
+            "2 小时前更新"
+        );
+        assert_eq!(format_updated_at("2 小时前更新", base), "2 小时前更新");
     }
 }

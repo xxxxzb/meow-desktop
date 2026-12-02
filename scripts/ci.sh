@@ -148,7 +148,7 @@ fi
 
 echo "[ci] All checks passed in ${ELAPSED}s."
 
-# Remove ephemeral CI proof artifacts on pass so the self-hosted runner cache stays bounded.
+# Remove ephemeral CI proof artifacts on pass so the local target cache stays bounded.
 rm -rf "${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/verify-proof/${CI_RUN_ID}"
 
 if [[ "$PUSH" == true ]]; then

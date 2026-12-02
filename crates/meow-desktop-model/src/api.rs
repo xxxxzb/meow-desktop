@@ -88,7 +88,18 @@ impl ProxyNode {
     pub fn is_builtin(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+            "DIRECT"
+                | "REJECT"
+                | "REJECT-DROP"
+                | "PASS"
+                | "PASS-RULE"
+                | "COMPATIBLE"
+                | "GLOBAL"
+                | "BLOCK"
+                | "DNS"
+        ) || matches!(
+            self.proxy_type.as_str(),
+            "RejectDrop" | "Pass" | "PassRule" | "Compatible" | "Rematch" | "Dns"
         )
     }
 
@@ -421,5 +432,48 @@ mod tests {
             },
         );
         assert_eq!(snap.resolve_chain("A"), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn leaf_node_count_ignores_all_meow_builtins_and_bootstrap_group() {
+        let mut snap = ProxiesSnapshot::default();
+        for (name, kind) in [
+            ("DIRECT", "Direct"),
+            ("REJECT", "Reject"),
+            ("REJECT-DROP", "RejectDrop"),
+            ("COMPATIBLE", "Compatible"),
+            ("PASS", "Pass"),
+            ("PASS-RULE", "PassRule"),
+        ] {
+            snap.proxies.insert(
+                name.into(),
+                ProxyNode {
+                    name: name.into(),
+                    proxy_type: kind.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        snap.proxies.insert(
+            "GLOBAL".into(),
+            ProxyNode {
+                name: "GLOBAL".into(),
+                proxy_type: "Selector".into(),
+                all: Some(vec!["DIRECT".into()]),
+                now: Some("DIRECT".into()),
+                ..Default::default()
+            },
+        );
+        snap.proxies.insert(
+            "节点选择".into(),
+            ProxyNode {
+                name: "节点选择".into(),
+                proxy_type: "Selector".into(),
+                all: Some(vec!["DIRECT".into()]),
+                now: Some("DIRECT".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap.leaf_node_count(), 0);
     }
 }

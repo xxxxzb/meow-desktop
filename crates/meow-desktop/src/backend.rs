@@ -1870,7 +1870,12 @@ mod tests {
                         assert!(!capabilities.dns_cache_stats);
                         saw_caps = true;
                     }
-                    BackendEvent::Proxies(_) => {
+                    BackendEvent::Proxies(proxies) => {
+                        assert_eq!(
+                            proxies.leaf_node_count(),
+                            0,
+                            "bootstrap config without subscriptions must report 0 leaf nodes"
+                        );
                         saw_proxies = true;
                     }
                     BackendEvent::Traffic(_) => {

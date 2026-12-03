@@ -4,7 +4,7 @@ use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
     AppUpdateStatus, ColorTheme, CompatibilityStatus, CoreStatus, OutboundMode, Page, UiCommand,
 };
-use rune::{Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, Cx, El, ScrollSpec, Spring, col, el, icon, row, text};
 
 use crate::icons;
 use crate::menubar;
@@ -202,6 +202,28 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     root
 }
 
+const NAV_ITEM_HEIGHT: f32 = 34.0;
+const NAV_ITEM_GAP: f32 = 2.0;
+const NAV_SECTION_HEIGHT: f32 = 34.0;
+const NAV_INDICATOR_WIDTH: f32 = 2.5;
+const NAV_INDICATOR_HEIGHT: f32 = 16.0;
+const NAV_INDICATOR_TOP_OFFSET: f32 = (NAV_ITEM_HEIGHT - NAV_INDICATOR_HEIGHT) * 0.5;
+
+fn nav_item_y(page: Page) -> f32 {
+    let slot = match page {
+        Page::Overview => 0,
+        Page::Proxies => 1,
+        Page::Connections => 2,
+        // Slot 3 is the "工具" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
+        Page::Rules => 4,
+        Page::Dns => 5,
+        Page::Logs => 6,
+        // Slot 7 is the "偏好" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
+        Page::Settings => 8,
+    };
+    slot as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
+}
+
 fn sidebar(s: &UiState, p: Palette) -> El {
     let ver = s.app.core_version_display();
     let ver_label = match s.app.core_compatibility {
@@ -214,7 +236,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         let mut r = row()
             .key(format!("nav-{page:?}"))
             .w_full()
-            .h(34.0)
+            .h(NAV_ITEM_HEIGHT)
             .px(10.0)
             .radius(6.0)
             .items_center()
@@ -232,34 +254,55 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         if let Some(b) = badge {
             r = r.child(text(b).font(mono(11.0, 400.0)).color(p.ink3));
         }
-        if active {
-            let mut bar = el()
-                .key("nav-active-indicator")
-                .matched("main:sidebar-indicator")
-                .motion(motion::INDICATOR)
-                .size(2.5, 16.0)
-                .radius(1.25)
-                .absolute(0.0, 9.0)
-                .a11y_hidden();
-            bar = if p.multi_pastel {
-                bar.gradient(p.accent_grad_start, p.accent_grad_end)
-            } else {
-                bar.fill(p.accent_fill)
-            };
-            r = r.fill(p.nav_active).child(bar);
-        } else {
+        if !active {
             r = r.hover(p.nav_hover);
         }
         r
     };
+
+    let nav_section = |label: &'static str| {
+        el().w_full()
+            .h(NAV_SECTION_HEIGHT)
+            .pt(14.0)
+            .pb(6.0)
+            .pl(10.0)
+            .child(text(label).font(sans(11.0, 400.0)).color(p.ink3))
+    };
+
+    // Single persistent selection pill + accent bar painted under nav items so switching pages
+    // glides smoothly on `motion::INDICATOR` without unmounting/remounting (`pop-in`/`pop-out`
+    // or `appear-then-jump`) or detaching the bar from the active highlight.
+    let mut bar = el()
+        .key("nav-active-indicator")
+        .size(NAV_INDICATOR_WIDTH, NAV_INDICATOR_HEIGHT)
+        .radius(NAV_INDICATOR_WIDTH * 0.5)
+        .absolute(0.0, NAV_INDICATOR_TOP_OFFSET)
+        .a11y_hidden();
+    bar = if p.multi_pastel {
+        bar.gradient(p.accent_grad_start, p.accent_grad_end)
+    } else {
+        bar.fill(p.accent_fill)
+    };
+    let active_pill = el()
+        .key("nav-active-bg")
+        .w_full()
+        .h(NAV_ITEM_HEIGHT)
+        .radius(6.0)
+        .fill(p.nav_active)
+        .absolute(0.0, nav_item_y(s.app.page))
+        .motion(motion::INDICATOR)
+        .a11y_hidden()
+        .child(bar);
 
     let leaf_count = s.app.proxies.leaf_node_count();
     let conn_count = s.app.connections.connections.len();
     let rule_count = s.app.rules.rules.len();
 
     let nav_group = col()
+        .key("sidebar-nav")
         .w_full()
-        .gap(2.0)
+        .gap(NAV_ITEM_GAP)
+        .child(active_pill)
         .child(nav_btn(Page::Overview, &icons::OVERVIEW, None))
         .child(nav_btn(
             Page::Proxies,
@@ -271,14 +314,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
             &icons::CONNECTIONS,
             (conn_count > 0).then(|| format_count(conn_count as u64)),
         ))
-        .child(
-            text("工具")
-                .font(sans(11.0, 400.0))
-                .color(p.ink3)
-                .pt(14.0)
-                .pb(6.0)
-                .pl(10.0),
-        )
+        .child(nav_section("工具"))
         .child(nav_btn(
             Page::Rules,
             &icons::RULES,
@@ -286,14 +322,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         ))
         .child(nav_btn(Page::Dns, &icons::DNS, None))
         .child(nav_btn(Page::Logs, &icons::LOGS, None))
-        .child(
-            text("偏好")
-                .font(sans(11.0, 400.0))
-                .color(p.ink3)
-                .pt(14.0)
-                .pb(6.0)
-                .pl(10.0),
-        )
+        .child(nav_section("偏好"))
         .child(nav_btn(Page::Settings, &icons::SETTINGS, None));
 
     let dot_color = match &s.app.core_status {
@@ -620,7 +649,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
             .color(p.ink),
     )
     .child(text(subtitle).font(sans(12.0, 400.0)).color(p.ink3))
-    .child(el().grow(1.0))
+    .child(el().grow(1.0).motion(Spring::NONE))
     .child(mode_seg)
     .child(el().size(1.0, 20.0).fill(p.line2))
     .child(sysproxy_cluster)

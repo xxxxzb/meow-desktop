@@ -14,7 +14,7 @@ use meowoo_model::{
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
     ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel,
 };
-use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial, motion_gate};
 
 use crate::menubar::{self, PopoverEvent, PopoverState};
 use crate::theme::SIDEBAR_WIDTH;
@@ -1524,65 +1524,194 @@ fn find_rect_by_suffix<S: 'static>(rt: &Runtime<S>, suffix: &str) -> Option<([f3
 #[test]
 fn sidebar_indicator_flies_smoothly_on_rapid_page_clicks_and_settles_at_rest() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
-    let (start_rect, start_moving) = find_rect_by_suffix(&rt, "/nav-Overview/nav-active-indicator")
-        .expect("initial sidebar indicator on nav-Overview");
-    assert!(!start_moving, "initial frame must be settled");
-    assert!((start_rect[2] - 2.5).abs() < 0.5 && (start_rect[3] - 16.0).abs() < 0.5);
+    let initial_ind = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("/nav-active-indicator"))
+        .expect("initial persistent sidebar indicator");
+    let initial_bg = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("/nav-active-bg"))
+        .expect("initial persistent sidebar active background");
+    let expected_ind_path = initial_ind.path;
+    let expected_bg_path = initial_bg.path;
+    assert!(!initial_ind.moving, "initial frame must be settled");
+    assert!(
+        (initial_ind.rect[2] - 2.5).abs() < 0.5 && (initial_ind.rect[3] - 16.0).abs() < 0.5,
+        "unexpected indicator size: {:?}",
+        initial_ind.rect
+    );
 
-    // Rapidly interrupt page switches mid-flight: Overview -> Proxies -> Settings -> Connections.
-    let mut last_rect = start_rect;
+    let (ov_rect, _) = rt.presented("nav-Overview").expect("nav-Overview");
+    let (set_rect, _) = rt.presented("nav-Settings").expect("nav-Settings");
+    let min_y = ov_rect[1] + 9.0;
+    let max_y = set_rect[1] + 9.0;
+
+    // 60fps cross-group transitions + rapid mid-flight interruptions:
+    // Overview -> Proxies -> Connections -> Settings -> Overview -> Rules -> Logs -> Connections.
+    let mut last_rect = initial_ind.rect;
     let mut saw_mid_flight = false;
-    let mut max_step = 0.0_f32;
-    for (target_key, suffix, step_frames) in [
-        ("nav-Proxies", "/nav-Proxies/nav-active-indicator", 6usize),
-        ("nav-Settings", "/nav-Settings/nav-active-indicator", 6usize),
-        (
-            "nav-Connections",
-            "/nav-Connections/nav-active-indicator",
-            120usize,
-        ),
+    for (target_key, step_frames) in [
+        ("nav-Proxies", 24usize),
+        ("nav-Connections", 24usize),
+        ("nav-Settings", 24usize),
+        ("nav-Overview", 24usize),
+        ("nav-Rules", 5usize),
+        ("nav-Logs", 5usize),
+        ("nav-Connections", 70usize),
     ] {
         let (x, y) = rt.find(target_key).expect("sidebar nav target present");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for f in 0..step_frames {
-            rt.frame(1.0 / 120.0);
-            let (rect, moving) = find_rect_by_suffix(&rt, suffix)
-                .unwrap_or_else(|| panic!("expected {suffix} on frame {f}"));
-            max_step = max_step.max(rect_max_delta(rect, last_rect));
-            assert!(
-                rect[0] >= 0.0 && rect[0] + rect[2] <= SIDEBAR_WIDTH,
-                "sidebar indicator overflowed sidebar horizontally: {rect:?}"
+            rt.frame(1.0 / 60.0);
+            let els = rt.elements();
+            let indicators: Vec<_> = els
+                .iter()
+                .filter(|e| e.path.ends_with("/nav-active-indicator"))
+                .collect();
+            assert_eq!(
+                indicators.len(),
+                1,
+                "expected exactly one persistent nav-active-indicator on {target_key} frame {f}, found {}",
+                indicators.len()
             );
-            saw_mid_flight |= moving;
-            last_rect = rect;
+            let ind = indicators[0];
+            assert_eq!(
+                ind.path, expected_ind_path,
+                "nav-active-indicator remounted under a different path ({} -> {}) on {target_key} frame {f} (causes pop-out/pop-in/appear-then-jump)",
+                expected_ind_path, ind.path
+            );
+            assert!(
+                !ind.exiting && ind.opacity >= 0.99,
+                "nav-active-indicator must stay continuously visible without pop-in/pop-out: exiting={}, opacity={}",
+                ind.exiting,
+                ind.opacity
+            );
+
+            let bg = els
+                .iter()
+                .find(|e| e.path == expected_bg_path)
+                .unwrap_or_else(|| {
+                    panic!("expected persistent {expected_bg_path} on {target_key} frame {f}")
+                });
+            assert!(
+                (ind.rect[0] - bg.rect[0]).abs() < 0.5
+                    && (ind.rect[1] - (bg.rect[1] + 9.0)).abs() < 0.5,
+                "nav-active-indicator detached from nav-active-bg on {target_key} frame {f}: ind={:?}, bg={:?}",
+                ind.rect,
+                bg.rect
+            );
+            assert!(
+                ind.rect[0] >= 0.0 && ind.rect[0] + ind.rect[2] <= SIDEBAR_WIDTH,
+                "sidebar indicator overflowed sidebar horizontally: {:?}",
+                ind.rect
+            );
+            assert!(
+                ind.rect[1] >= min_y - 0.5 && ind.rect[1] <= max_y + 0.5,
+                "sidebar indicator overshot vertical nav bounds [{min_y}, {max_y}]: {:?}",
+                ind.rect
+            );
+            if (ind.rect[1] - last_rect[1]).abs() > 0.1 {
+                saw_mid_flight = true;
+            }
+            saw_mid_flight |= ind.moving;
+            last_rect = ind.rect;
         }
     }
 
     assert!(
         saw_mid_flight,
-        "sidebar indicator must animate via El::matched during page transitions"
-    );
-    assert!(
-        max_step < 24.0,
-        "sidebar indicator jumped abruptly during rapid retargeting: max_step={max_step:.2}pt"
+        "sidebar indicator must glide smoothly during 60fps page transitions"
     );
 
     let (nav_conn_rect, _) = rt
         .presented("nav-Connections")
         .expect("nav-Connections presented");
-    let (final_rect, final_moving) =
-        find_rect_by_suffix(&rt, "/nav-Connections/nav-active-indicator")
-            .expect("final indicator on nav-Connections");
+    let (final_rect, final_moving) = find_rect_by_suffix(&rt, "/nav-active-indicator")
+        .expect("final persistent nav-active-indicator");
     assert!(
         !final_moving && !rt.animating,
         "sidebar indicator must settle cleanly with zero residual animation"
     );
     assert!(
-        (final_rect[0] - nav_conn_rect[0]).abs() < 1.0
-            && (final_rect[1] - (nav_conn_rect[1] + 9.0)).abs() < 1.0,
+        (final_rect[0] - nav_conn_rect[0]).abs() < 0.5
+            && (final_rect[1] - (nav_conn_rect[1] + 9.0)).abs() < 0.5,
         "indicator did not land cleanly on nav-Connections: indicator={final_rect:?}, nav={nav_conn_rect:?}"
     );
+}
+
+#[test]
+fn sidebar_indicator_60fps_cross_group_has_zero_motion_gate_findings_and_aligns_all_pages() {
+    let (rt, _cmd_rx) = make_runtime(Page::Overview);
+    let mut run = motion_gate::Run::new(rt, 60.0);
+    run.idle(0.1);
+    run.step();
+
+    // Exercise cross-group jumps (Overview -> Proxies -> Connections -> Settings -> Overview)
+    // and rapid mid-flight retargeting (Rules -> Logs -> Dns -> Overview) at 60fps.
+    for (target_key, settle_secs) in [
+        ("nav-Proxies", 0.40),
+        ("nav-Connections", 0.40),
+        ("nav-Settings", 0.45),
+        ("nav-Overview", 0.45),
+        ("nav-Rules", 0.12),
+        ("nav-Logs", 0.12),
+        ("nav-Dns", 0.40),
+        ("nav-Overview", 0.55),
+    ] {
+        run.act(&format!("tap {target_key}"), |rt| {
+            motion_gate::Run::tap(rt, target_key);
+        });
+        run.play(settle_secs);
+    }
+    run.quiet();
+    run.play(0.25);
+
+    // At 60fps, a 288pt critically damped spring launch has analytic acceleration ~21 pt/frame^2
+    // (exceeding motion_gate's 120Hz-calibrated 10 pt/frame `jerk` threshold), so gate every
+    // discontinuity / lifecycle / settle finding here (and verify zero findings at all at rest).
+    let indicator_findings: Vec<_> = run
+        .finish()
+        .into_iter()
+        .filter(|f| {
+            (f.element.contains("nav-active-indicator") || f.element.contains("nav-active-bg"))
+                && f.kind != "jerk"
+        })
+        .collect();
+    assert!(
+        indicator_findings.is_empty(),
+        "60fps cross-group sidebar transitions must have zero motion_gate findings (appear-then-jump/pop-in/pop-out/jump/overshoot/reversal/wakes-after-end): {indicator_findings:#?}"
+    );
+
+    // Every one of the 7 pages must land within 0.5pt of its nav item and settle cleanly.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
+    for page in Page::ALL {
+        let key = format!("nav-{page:?}");
+        click_key(&mut rt, &key, 0.016);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (nav_rect, _) = rt
+            .presented(&key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        let (ind_rect, ind_moving) = find_rect_by_suffix(&rt, "/nav-active-indicator")
+            .unwrap_or_else(|| panic!("missing nav-active-indicator on {page:?}"));
+        let (bg_rect, bg_moving) = find_rect_by_suffix(&rt, "/nav-active-bg")
+            .unwrap_or_else(|| panic!("missing nav-active-bg on {page:?}"));
+        assert!(
+            !ind_moving && !bg_moving && !rt.animating,
+            "sidebar indicator failed to settle at rest on {page:?}"
+        );
+        assert!(
+            (bg_rect[0] - nav_rect[0]).abs() < 0.5
+                && (bg_rect[1] - nav_rect[1]).abs() < 0.5
+                && (ind_rect[0] - nav_rect[0]).abs() < 0.5
+                && (ind_rect[1] - (nav_rect[1] + 9.0)).abs() < 0.5,
+            "sidebar indicator misaligned on {page:?}: nav={nav_rect:?}, bg={bg_rect:?}, ind={ind_rect:?}"
+        );
+    }
 }
 
 #[test]

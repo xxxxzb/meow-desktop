@@ -125,7 +125,8 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                         .color(p.ink3),
                 ),
         )
-        .children(group_rows);
+        .children(group_rows)
+        .into_el();
 
     let active_group = s.app.proxies.proxies.get(&active_group_name);
     let kind_label = match active_group.map(|g| g.proxy_type.as_str()) {

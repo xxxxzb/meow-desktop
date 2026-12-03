@@ -76,6 +76,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                         .color(p.ink3)
                         .truncate(),
                 )
+                .into_el()
         })
         .collect();
 
@@ -222,7 +223,8 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                         .child(button_tonal("add-rule-cancel", None, "取消", p, |st| {
                             st.app.add_rule_open = false;
                         })),
-                ),
+                )
+                .into_el(),
         );
     }
 
@@ -263,6 +265,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     let hit_w = if narrow { 92.0 } else { 148.0 };
 
     let mut header = row()
+        .key("rule-table-header")
         .w_full()
         .h(36.0)
         .px(16.0)
@@ -292,10 +295,19 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     }
     header = header.child(el().w(34.0));
 
-    let rows: Vec<El> = filtered
+    let visible: Vec<&RuleEntry> = filtered.into_iter().take(150).collect();
+    let row_count = visible.len();
+    let row_ctx = RuleRowCtx {
+        max_hits,
+        total_rules,
+        now_unix,
+        narrow,
+        is_filtered,
+    };
+    let rows: Vec<El> = visible
         .into_iter()
-        .take(150)
-        .map(|r| rule_row(r, max_hits, total_rules, now_unix, narrow, is_filtered, p))
+        .enumerate()
+        .map(|(i, r)| rule_row(r, row_ctx, i + 1 == row_count, p))
         .collect();
 
     page.child(
@@ -303,8 +315,18 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
             .key("rule-table-card")
             .w_full()
             .child(header)
-            .children(rows),
+            .children(rows)
+            .into_el(),
     )
+}
+
+#[derive(Clone, Copy)]
+struct RuleRowCtx {
+    max_hits: u64,
+    total_rules: usize,
+    now_unix: i64,
+    narrow: bool,
+    is_filtered: bool,
 }
 
 fn submit_new_rule(st: &mut UiState) {
@@ -316,15 +338,14 @@ fn submit_new_rule(st: &mut UiState) {
     }
 }
 
-fn rule_row(
-    r: &RuleEntry,
-    max_hits: u64,
-    total_rules: usize,
-    now_unix: i64,
-    narrow: bool,
-    is_filtered: bool,
-    p: Palette,
-) -> El {
+fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: Palette) -> El {
+    let RuleRowCtx {
+        max_hits,
+        total_rules,
+        now_unix,
+        narrow,
+        is_filtered,
+    } = ctx;
     let idx = r.index;
     let disabled = r.extra.disabled;
     let is_direct = r.proxy.eq_ignore_ascii_case("DIRECT");
@@ -410,7 +431,6 @@ fn rule_row(
         .px(16.0)
         .gap(10.0)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .hover(p.row_hover)
         .child(reorder_btn)
         .child(
@@ -475,6 +495,9 @@ fn rule_row(
         },
     ));
 
+    if !is_last {
+        row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+    }
     if disabled {
         row_el = row_el.opacity(0.45);
     }

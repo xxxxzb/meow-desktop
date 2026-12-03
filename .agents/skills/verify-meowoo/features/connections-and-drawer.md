@@ -4,9 +4,10 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 
 ## Sub-features
 
-- `conn-list-filters` filters active connections via `cx-all`, `cx-proxy`, `cx-direct`, and `cx-search`.
+- `conn-list-filters` filters active connections via `cx-all`, `cx-proxy`, `cx-direct`, and `cx-search`, while showing the live active count (`cx-active-count`) and table container (`conn-table-card` / `conn-table-header`).
 - `conn-drawer-open` opens the detail drawer when clicking a connection row (such as `conn-c2`).
 - `conn-drawer-escape` closes the open detail drawer when pressing `Escape`.
+- `conn-card-clip` keeps `conn-table-header` and first/last hovered or selected rows clipped cleanly inside `conn-table-card`'s 1px rounded border and unclipped outer shadow in both dark (Mocha) and light (Latte) themes.
 
 ## How to get to it (user POV)
 
@@ -21,7 +22,8 @@ Preconditions:
 - `verify-meowoo.sh doctor` reports `READY`.
 - Scratch directory `/tmp/meowoo-verify-$RUN_ID` exists.
 
-- **Capture baseline Connections list.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature connections --scene connections --label before-list --chrome`. Assert `page-Connections`, `cx-search`, and `conn-c2` are present.
+- **Capture baseline Connections list.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature connections --scene connections --label before-list --chrome`. Assert `page-Connections`, `cx-active-count`, `cx-search`, `conn-table-card`, `conn-table-header`, and `conn-c2` are present.
+- **Inspect table card corners across themes and sizes.** Capture both `connections` (Mocha) and `connections-light` (Latte) at `960x640` and `1280x820`, plus `--crop conn-table-card`, and visually verify all four rounded corners are continuous with intact 1px borders, unclipped outer drop shadow in Latte, and no sharp header/row corner bleed.
 - **Open drawer by clicking a connection row.** Write `/tmp/meowoo-verify-$RUN_ID/open-drawer.json` containing `[{"t": 0.1, "type": "tap", "key": "conn-c2"}, {"t": 0.35, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature connections --scene connections --label after-open-drawer --script "/tmp/meowoo-verify-$RUN_ID/open-drawer.json" --at mark:end`. Inspect `after-open-drawer.png` to confirm the drawer overlays the list with `chatgpt.com` details.
 - **Dismiss drawer with Escape.** Write `/tmp/meowoo-verify-$RUN_ID/close-drawer.json` containing `[{"t": 0.1, "type": "key", "name": "Escape"}, {"t": 0.35, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature connections --scene drawer --label after-escape --script "/tmp/meowoo-verify-$RUN_ID/close-drawer.json" --at mark:end`. Compare `after-escape.png` against `before-list.png` to confirm the drawer is dismissed.
 

@@ -1,7 +1,7 @@
 //! Auto-reconnecting WebSocket stream readers over Unix domain socket or loopback TCP.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use meowoo_model::{LogEntry, LogLevel};
@@ -20,8 +20,44 @@ use crate::{ClientError, ControlEndpoint, CoreClient};
 const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const INITIAL_RECONNECT: Duration = Duration::from_secs(1);
 const MAX_RECONNECT: Duration = Duration::from_secs(30);
+/// Minimum interval between repeated JSON decode failure warnings on the same control stream.
+const DECODE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 static LOG_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Rate-limits repeated JSON decode error logs while tracking how many errors were suppressed.
+#[derive(Debug)]
+struct DecodeErrorThrottle {
+    interval: Duration,
+    last_warn: Option<Instant>,
+    suppressed: u64,
+}
+
+impl DecodeErrorThrottle {
+    const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_warn: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last_warn)` when a warning should be emitted now.
+    fn record_error(&mut self, now: Instant) -> Option<u64> {
+        let should_log = self
+            .last_warn
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
+        if should_log {
+            let suppressed = self.suppressed;
+            self.last_warn = Some(now);
+            self.suppressed = 0;
+            Some(suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
 
 /// Cancels the underlying WebSocket background task when dropped.
 pub struct StreamHandle {
@@ -51,11 +87,22 @@ where
     let task = tokio::spawn(async move {
         let mut backoff = INITIAL_RECONNECT;
         let mut reported = false;
+        let mut decode_throttle = DecodeErrorThrottle::new(DECODE_WARN_INTERVAL);
         loop {
             match run_text_stream(&client, &path, |text| {
                 match serde_json::from_str::<T>(text) {
                     Ok(val) => tx.try_send(val).is_ok() || !tx.is_closed(),
-                    Err(_) => !tx.is_closed(),
+                    Err(err) => {
+                        if let Some(suppressed) = decode_throttle.record_error(Instant::now()) {
+                            warn!(
+                                path = %path,
+                                error = %err,
+                                suppressed,
+                                "control stream JSON decode failed; dropping frame"
+                            );
+                        }
+                        !tx.is_closed()
+                    }
                 }
             })
             .await
@@ -231,4 +278,41 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use meowoo_model::ConnectionsSnapshot;
+
+    use super::*;
+
+    #[test]
+    fn decode_error_throttle_emits_immediately_then_rate_limits_and_reports_suppressed() {
+        let mut throttle = DecodeErrorThrottle::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+
+        assert_eq!(throttle.record_error(t0), Some(0));
+        assert_eq!(throttle.record_error(t0 + Duration::from_secs(1)), None);
+        assert_eq!(throttle.record_error(t0 + Duration::from_secs(29)), None);
+        assert_eq!(throttle.record_error(t0 + Duration::from_secs(30)), Some(2));
+        assert_eq!(throttle.record_error(t0 + Duration::from_secs(31)), None);
+        assert_eq!(throttle.record_error(t0 + Duration::from_secs(60)), Some(1));
+    }
+
+    #[test]
+    fn serde_json_decodes_meow_rs_connections_frame_with_null_ips_and_null_list() {
+        let active_frame = r#"{"uploadTotal":0,"downloadTotal":0,"memory":13975552,"connections":[{"id":"c1","metadata":{"network":"tcp","type":"Https","sourceIP":null,"destinationIP":null,"sourcePort":53252,"destinationPort":"443","host":"probe.example.test","inboundPort":""},"upload":0,"download":0,"start":"2026-12-03T06:30:03Z","chains":["DIRECT"],"rule":"Domain","rulePayload":"probe.example.test"}]}"#;
+        let parsed: ConnectionsSnapshot =
+            serde_json::from_str(active_frame).expect("decode active meow-rs frame");
+        assert_eq!(parsed.connections.len(), 1);
+        assert_eq!(parsed.connections[0].metadata.host, "probe.example.test");
+        assert_eq!(parsed.connections[0].metadata.destination_ip, "");
+        assert_eq!(parsed.connections[0].metadata.source_ip, "");
+        assert_eq!(parsed.connections[0].metadata.destination_port, 443);
+
+        let null_list = r#"{"uploadTotal":0,"downloadTotal":0,"memory":0,"connections":null}"#;
+        let parsed_null: ConnectionsSnapshot =
+            serde_json::from_str(null_list).expect("decode null connections list");
+        assert!(parsed_null.connections.is_empty());
+    }
 }

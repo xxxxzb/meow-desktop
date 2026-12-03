@@ -7,10 +7,11 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use meowoo_model::{
-    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ConnectionFilter, CoreStatus,
-    DnsMode, LogLevel, ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
-    ProcessMemorySnapshot, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
-    ThemePreference, UiCommand, UpdateChannel,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ConnectionEntry,
+    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DnsMode, LogLevel,
+    ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot,
+    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
+    UiCommand, UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -442,6 +443,7 @@ fn texts_under_key(rt: &Runtime<UiState>, key: &str) -> Vec<String> {
     let nested_segment = format!("/{key}/");
     rt.elements()
         .into_iter()
+        .filter(|el| !el.exiting)
         .filter(|el| el.path.ends_with(&exact_suffix) || el.path.contains(&nested_segment))
         .filter_map(|el| el.text)
         .collect()
@@ -1088,4 +1090,222 @@ fn menubar_popover_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
             PopoverEvent::Command(UiCommand::OpenAppReleasePage(release_url.into())),
         ]
     );
+}
+
+#[test]
+fn connections_page_renders_non_empty_backend_snapshot_with_unresolved_ips() {
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    let mut app = AppState::default();
+    app.page = Page::Connections;
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    assert_eq!(texts_under_key(&rt, "cx-active-count"), vec!["0"]);
+    assert!(
+        rt.find("conn-empty-state").is_some(),
+        "empty connections table should render conn-empty-state"
+    );
+    assert!(
+        texts_under_key(&rt, "conn-table-card")
+            .iter()
+            .any(|t| t == "暂无活跃连接"),
+        "empty connections table should render empty-state copy"
+    );
+
+    // Deliver a snapshot matching real meow-rs domain traffic where destinationIP/sourceIP were null -> "".
+    ev_tx
+        .send(BackendEvent::Connections(ConnectionsSnapshot {
+            upload_total: 1024,
+            download_total: 8192,
+            memory: 13_975_552,
+            connections: vec![ConnectionEntry {
+                id: "live-1".into(),
+                metadata: ConnectionMetadata {
+                    network: "tcp".into(),
+                    conn_type: "Https".into(),
+                    source_ip: String::new(),
+                    destination_ip: String::new(),
+                    source_port: 53252,
+                    destination_port: 443,
+                    host: "chatgpt.com".into(),
+                    dns_mode: "normal".into(),
+                    process: String::new(),
+                    process_path: String::new(),
+                    sniff_host: String::new(),
+                    inbound_name: String::new(),
+                    inbound_port: 0,
+                },
+                upload: 256,
+                download: 4096,
+                start: "2026-12-03T06:30:03Z".into(),
+                chains: vec!["香港 01".into(), "节点选择".into()],
+                rule: "Domain".into(),
+                rule_payload: "chatgpt.com".into(),
+                down_speed: 0,
+                up_speed: 0,
+            }],
+        }))
+        .expect("send connections snapshot");
+
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.05);
+
+    assert_eq!(texts_under_key(&rt, "cx-active-count"), vec!["1"]);
+    assert!(
+        rt.find("conn-live-1").is_some(),
+        "live connection row must be rendered after BackendEvent::Connections"
+    );
+    assert!(
+        rt.find("conn-empty-state").is_none(),
+        "conn-empty-state must disappear once live connections arrive"
+    );
+    let table_texts = texts_under_key(&rt, "conn-table-card");
+    assert!(
+        table_texts.iter().any(|t| t == "chatgpt.com"),
+        "expected chatgpt.com in rendered table texts: {table_texts:?}"
+    );
+    assert!(
+        !table_texts.iter().any(|t| t == "暂无活跃连接"),
+        "empty-state copy must disappear once live connections arrive"
+    );
+
+    // Clicking the live row opens the detail drawer cleanly even with empty source/destination IP.
+    click_key(&mut rt, "conn-live-1", 0.10);
+    assert!(rt.find("conn-drawer").is_some());
+    let drawer_texts = texts_under_key(&rt, "conn-drawer");
+    assert!(
+        drawer_texts.iter().any(|t| t == "Domain,chatgpt.com"),
+        "expected rule text in drawer: {drawer_texts:?}"
+    );
+    assert!(
+        drawer_texts.iter().any(|t| t == ":53252"),
+        "expected fallback source port formatting when sourceIP is empty: {drawer_texts:?}"
+    );
+}
+
+#[test]
+fn table_cards_separate_outer_shadow_and_1px_border_from_inner_clipped_content() {
+    let sizes = [(960.0, 640.0), (1280.0, 820.0)];
+    let themes = [ThemePreference::Light, ThemePreference::Dark];
+    let pages: &[(Page, &str, &str)] = &[
+        (Page::Connections, "conn-table-card", "conn-table-header"),
+        (Page::Rules, "rule-table-card", "rule-table-header"),
+        (Page::Dns, "dns-table-card", "dns-table-header"),
+        (Page::Logs, "log-table-card", "log-1"),
+    ];
+
+    for theme in themes {
+        for size in sizes {
+            for &(page, card_key, first_child_key) in pages {
+                let mut app = AppState::demo_fixture(theme, false);
+                app.page = page;
+                if page == Page::Connections {
+                    // Also select the last connection row to verify selected fill stays inset.
+                    app.selected_conn_id = app.connections.connections.last().map(|c| c.id.clone());
+                }
+                let mut rt = Runtime::new(
+                    UiState::new(app, None),
+                    shell::view,
+                    size,
+                    Env::new(theme == ThemePreference::Dark, 2.0),
+                );
+                rt.frame(0.0);
+
+                let ([cx, cy, cw, ch], _) = rt
+                    .presented(card_key)
+                    .unwrap_or_else(|| panic!("{page:?} {theme:?} {size:?}: missing {card_key}"));
+                let ([fx, fy, fw, _fh], _) = rt.presented(first_child_key).unwrap_or_else(|| {
+                    panic!("{page:?} {theme:?} {size:?}: missing {first_child_key}")
+                });
+
+                // Outer card reserves 1px border on all sides via border_layout; inner content
+                // starts strictly inside the 1px frame so filled headers/rows never overwrite it.
+                assert!(
+                    (fx - (cx + 1.0)).abs() <= 0.5,
+                    "{page:?} {theme:?} {size:?}: {first_child_key} left ({fx}) must sit 1pt inside {card_key} ({cx})"
+                );
+                assert!(
+                    (fy - (cy + 1.0)).abs() <= 0.5,
+                    "{page:?} {theme:?} {size:?}: {first_child_key} top ({fy}) must sit 1pt inside {card_key} ({cy})"
+                );
+                assert!(
+                    ((fx + fw) - (cx + cw - 1.0)).abs() <= 0.5,
+                    "{page:?} {theme:?} {size:?}: {first_child_key} right ({}) must sit 1pt inside {card_key} ({})",
+                    fx + fw,
+                    cx + cw
+                );
+
+                // Verify the two-layer structure: card outer -> dedicated inner clip container -> header/row.
+                let elements = rt.elements();
+                let card_idx = elements
+                    .iter()
+                    .position(|e| e.key.as_deref() == Some(card_key))
+                    .expect("card element present");
+                let child_el = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(first_child_key))
+                    .expect("first child element present");
+                let inner_idx = child_el.parent.expect("child has inner clip parent");
+                assert_ne!(
+                    inner_idx, card_idx,
+                    "{page:?}: {first_child_key} must live inside inner clip container, not directly under outer {card_key}"
+                );
+                assert_eq!(
+                    elements[inner_idx].parent,
+                    Some(card_idx),
+                    "{page:?}: inner clip container must be a direct child of outer {card_key}"
+                );
+
+                // In Latte light theme, the outer card shell must retain its unclipped outer drop shadow.
+                let pose = rt
+                    .presented_pose(card_key)
+                    .expect("card pose should be present");
+                if theme == ThemePreference::Light {
+                    assert!(
+                        pose.shadows().iter().any(|sh| !sh.inset),
+                        "{page:?} {size:?}: Latte {card_key} must keep its outer box_shadow on outer shell"
+                    );
+                }
+
+                // For Connections, verify the selected last row stays strictly above the bottom 1px border.
+                if page == Page::Connections {
+                    let last_id = rt
+                        .state
+                        .app
+                        .connections
+                        .connections
+                        .last()
+                        .expect("demo connections non-empty")
+                        .id
+                        .clone();
+                    let last_key = format!("conn-{last_id}");
+                    let ([_lx, ly, _lw, lh], _) = rt
+                        .presented(&last_key)
+                        .unwrap_or_else(|| panic!("missing {last_key}"));
+                    assert!(
+                        ((ly + lh) - (cy + ch - 1.0)).abs() <= 0.5,
+                        "{page:?} {theme:?} {size:?}: last row bottom ({}) must sit 1pt above {card_key} bottom ({})",
+                        ly + lh,
+                        cy + ch
+                    );
+                }
+            }
+        }
+    }
 }

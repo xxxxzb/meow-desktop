@@ -499,6 +499,11 @@ fn bypass_domains_match(existing: &[String], desired: &[&str]) -> bool {
 /// Runs per-service command lists in parallel across distinct network services while keeping
 /// commands for each individual service strictly sequential to prevent macOS SCPreferences
 /// lost-update races within a single service's Proxies dictionary.
+///
+/// If any service fails during the parallel pass (for example due to transient macOS
+/// `SCPreferencesLock` contention across services), all parallel workers finish first so the
+/// database lock is released, and failed services are retried once serially to prevent partial
+/// half-applied proxy state.
 fn execute_service_command_plans<F>(
     plans: Vec<Vec<Vec<String>>>,
     runner: &F,
@@ -515,34 +520,44 @@ where
             }
             Ok(())
         }
-        _ => std::thread::scope(|scope| {
-            let handles: Vec<_> = active
-                .iter()
-                .map(|cmds| {
-                    scope.spawn(move || -> Result<(), SystemProxyError> {
-                        for cmd in cmds {
-                            runner(cmd)?;
-                        }
-                        Ok(())
+        _ => {
+            let mut failed_indices: Vec<usize> = std::thread::scope(|scope| {
+                let handles: Vec<_> = active
+                    .iter()
+                    .map(|cmds| {
+                        scope.spawn(move || -> Result<(), SystemProxyError> {
+                            for cmd in cmds {
+                                runner(cmd)?;
+                            }
+                            Ok(())
+                        })
                     })
-                })
-                .collect();
+                    .collect();
 
+                let mut failed = Vec::new();
+                for (idx, handle) in handles.into_iter().enumerate() {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => failed.push(idx),
+                    }
+                }
+                failed
+            });
+
+            if failed_indices.is_empty() {
+                return Ok(());
+            }
+
+            // Serial fallback pass after all concurrent writers have exited cleanly.
+            failed_indices.sort_unstable();
             let mut first_err: Option<SystemProxyError> = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
+            for idx in failed_indices {
+                for cmd in &active[idx] {
+                    if let Err(err) = runner(cmd) {
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(SystemProxyError::Command(
-                                "system proxy worker thread panicked".into(),
-                            ));
-                        }
+                        break;
                     }
                 }
             }
@@ -550,7 +565,7 @@ where
                 Some(err) => Err(err),
                 None => Ok(()),
             }
-        }),
+        }
     }
 }
 
@@ -1483,7 +1498,7 @@ mod tests {
         assert_eq!(recorded["Wi-Fi"], vec!["step1", "step2"]);
         assert_eq!(recorded["USB LAN"], vec!["step1", "step2"]);
 
-        // Error from any service propagates cleanly.
+        // Persistent error still propagates after serial fallback retry.
         let err = execute_service_command_plans(
             vec![
                 vec![vec!["ok".into(), "Wi-Fi".into()]],
@@ -1499,5 +1514,53 @@ mod tests {
         )
         .expect_err("error must propagate");
         assert!(err.to_string().contains("simulated failure"));
+    }
+
+    #[test]
+    fn execute_service_command_plans_retries_failed_service_serially_after_parallel_contention() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = AtomicUsize::new(0);
+        let usb_attempts = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        let plans = vec![
+            vec![
+                vec!["step1".into(), "Wi-Fi".into()],
+                vec!["step2".into(), "Wi-Fi".into()],
+            ],
+            vec![
+                vec!["step1".into(), "USB LAN".into()],
+                vec!["step2".into(), "USB LAN".into()],
+            ],
+        ];
+
+        execute_service_command_plans(plans, &|args| {
+            let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = if args[1] == "USB LAN" && args[0] == "step1" {
+                let attempt = usb_attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    barrier.wait();
+                    Err(SystemProxyError::Command(
+                        "Unable to commit changes to network database.".into(),
+                    ))
+                } else {
+                    // Serial fallback must run with zero concurrent writers.
+                    assert_eq!(
+                        active, 1,
+                        "serial fallback retry must not overlap with other workers"
+                    );
+                    Ok(())
+                }
+            } else {
+                if args[1] == "Wi-Fi" && args[0] == "step1" {
+                    barrier.wait();
+                }
+                Ok(())
+            };
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        })
+        .expect("transient contention during parallel pass must recover in serial fallback");
+        assert_eq!(usb_attempts.load(Ordering::SeqCst), 2);
     }
 }

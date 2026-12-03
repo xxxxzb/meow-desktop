@@ -301,7 +301,7 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     // Bridge blocking UI command receiver onto an async channel so UI commands wake the backend
     // immediately instead of waiting for the 250ms housekeeping ticker.
     let (async_cmd_tx, mut async_cmd_rx) = async_mpsc::channel::<UiCommand>(128);
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("meowoo-cmd-bridge".into())
         .spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
@@ -310,7 +310,10 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                     break;
                 }
             }
-        });
+        })
+    {
+        warn!(error = %err, "failed to spawn UI command bridge thread");
+    }
 
     // Channel for internal async completion callbacks (e.g. upgrade or health check).
     let (internal_tx, mut internal_rx) = async_mpsc::channel::<CoreEvent>(32);
@@ -426,6 +429,14 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
             Some(done) = sysproxy_coord.done_rx.recv() => {
                 sysproxy_coord.on_task_done(done, &emit);
             }
+            Some((started_gen, observed)) = sysproxy_coord.inspect_rx.recv() => {
+                sysproxy_coord.on_periodic_inspect_done(
+                    started_gen,
+                    observed,
+                    !async_cmd_rx.is_empty(),
+                    &emit,
+                );
+            }
             _ = ticker.tick() => {
                 let mut should_sample_memory = false;
 
@@ -531,11 +542,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                     && let Some(c) = client.as_ref()
                 {
                     refresh_snapshots(c, &emit).await;
-                    if !sysproxy_coord.is_busy()
-                        && let Ok(sp) = inspect_sysproxy(sysproxy_coord.service(), active_port.get()).await
-                    {
-                        sysproxy_coord.note_observed_state(sp.clone());
-                        emit.send(BackendEvent::SystemProxy(sp));
+                    if async_cmd_rx.is_empty() {
+                        sysproxy_coord.request_periodic_inspect(active_port.get());
                     }
                 }
             }
@@ -618,8 +626,10 @@ async fn teardown_core_and_proxy<B: SystemProxyBackend + 'static>(
     if let Some(cancel) = delay_cancel.take() {
         cancel.cancel();
     }
-    sysproxy_coord.drain_for_barrier().await;
-    let _ = disable_sysproxy_if_ours(sysproxy_coord.service(), active_port.get()).await;
+    sysproxy_coord.drain_for_shutdown().await;
+    if let Ok(st) = disable_sysproxy_if_ours(sysproxy_coord.service(), active_port.get()).await {
+        sysproxy_coord.note_observed_state(st);
+    }
     drop(streams.take());
     if let Some(mut core) = managed_core.take() {
         core.stop_gracefully().await;
@@ -1224,17 +1234,9 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                     settings.mixed_port = new_port;
                     save_settings(dirs, settings);
                     emit.send(BackendEvent::ActivePort(new_port));
-                    sysproxy_coord.drain_for_barrier().await;
-                    if let Ok(sp) = follow_sysproxy_port(
-                        sysproxy_coord.service(),
-                        old_port.get(),
-                        new_port.get(),
-                    )
-                    .await
-                    {
-                        sysproxy_coord.note_observed_state(sp.clone());
-                        emit.send(BackendEvent::SystemProxy(sp));
-                    }
+                    sysproxy_coord
+                        .settle_for_port_change(old_port.get(), new_port.get(), emit)
+                        .await;
                     if let Some(c) = client.as_ref() {
                         if let Ok(cfg) = c.configs().await {
                             emit.send(BackendEvent::Config(cfg));
@@ -2202,6 +2204,9 @@ async fn step_app_update<B: SystemProxyBackend + 'static>(
                 // 3. Spawn detached helper; if spawn fails, recover core so the user is never stranded.
                 if let Err(err) = handoff.spawn_detached() {
                     handoff.cleanup();
+                    emit.send(BackendEvent::SystemProxy(
+                        sysproxy_coord.known_state().clone(),
+                    ));
                     let fail_fx = app_updater.machine.step(AppUpdateEvent::HandoffFailed {
                         reason: format!("启动独立更新器进程失败: {err}"),
                     });
@@ -2431,11 +2436,15 @@ struct SysproxyCoordinator<B: SystemProxyBackend + 'static> {
     pending: Option<(u64, SysproxyIntent)>,
     done_tx: async_mpsc::Sender<SysproxyTaskDone>,
     done_rx: async_mpsc::Receiver<SysproxyTaskDone>,
+    periodic_inspect_in_flight: bool,
+    inspect_tx: async_mpsc::Sender<(u64, Option<SystemProxyState>)>,
+    inspect_rx: async_mpsc::Receiver<(u64, Option<SystemProxyState>)>,
 }
 
 impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
     fn new(service: Arc<SystemProxyService<B>>, initial_state: SystemProxyState) -> Self {
         let (done_tx, done_rx) = async_mpsc::channel(16);
+        let (inspect_tx, inspect_rx) = async_mpsc::channel(4);
         Self {
             service,
             known_state: initial_state,
@@ -2444,11 +2453,18 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             pending: None,
             done_tx,
             done_rx,
+            periodic_inspect_in_flight: false,
+            inspect_tx,
+            inspect_rx,
         }
     }
 
     fn service(&self) -> &Arc<SystemProxyService<B>> {
         &self.service
+    }
+
+    fn known_state(&self) -> &SystemProxyState {
+        &self.known_state
     }
 
     fn is_busy(&self) -> bool {
@@ -2457,6 +2473,67 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
 
     fn note_observed_state(&mut self, state: SystemProxyState) {
         self.known_state = state;
+    }
+
+    fn request_periodic_inspect(&mut self, port: u16) {
+        if self.is_busy() || self.periodic_inspect_in_flight {
+            return;
+        }
+        let started_gen = self.latest_generation;
+        self.periodic_inspect_in_flight = true;
+        let svc = Arc::clone(&self.service);
+        let tx = self.inspect_tx.clone();
+        tokio::spawn(async move {
+            let observed = inspect_sysproxy(&svc, port).await.ok();
+            let _ = tx.send((started_gen, observed)).await;
+        });
+    }
+
+    fn on_periodic_inspect_done(
+        &mut self,
+        started_gen: u64,
+        observed: Option<SystemProxyState>,
+        has_queued_ui_cmds: bool,
+        emit: &Emitter,
+    ) {
+        self.periodic_inspect_in_flight = false;
+        // Drop stale periodic snapshots whenever a user toggle/port-change advanced the
+        // generation, an OS write is still running, or a fresh UI command is already queued.
+        if self.is_busy() || started_gen != self.latest_generation || has_queued_ui_cmds {
+            return;
+        }
+        if let Some(sp) = observed {
+            self.known_state = sp.clone();
+            emit.send(BackendEvent::SystemProxy(sp));
+        }
+    }
+
+    fn sync_known_state_from_done(&mut self, done: &SysproxyTaskDone) {
+        match &done.outcome {
+            SysproxyExecOutcome::Enable(Ok(
+                EnableSystemProxyOutcome::Enabled(st)
+                | EnableSystemProxyOutcome::ReplacedStale { state: st, .. },
+            ))
+            | SysproxyExecOutcome::ForceTakeover(Ok(st))
+            | SysproxyExecOutcome::Disable(Ok(st)) => {
+                self.known_state = st.clone();
+            }
+            SysproxyExecOutcome::Enable(Ok(EnableSystemProxyOutcome::Conflict {
+                endpoint,
+                ..
+            })) => {
+                self.known_state = SystemProxyState::OtherApp {
+                    endpoint: endpoint.clone(),
+                };
+            }
+            SysproxyExecOutcome::Enable(Err(_))
+            | SysproxyExecOutcome::ForceTakeover(Err(_))
+            | SysproxyExecOutcome::Disable(Err(_)) => {
+                if let Some(st) = &done.fallback_state {
+                    self.known_state = st.clone();
+                }
+            }
+        }
     }
 
     fn latest_expected_enabled(&self) -> bool {
@@ -2558,31 +2635,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         }
 
         // Always keep `known_state` synchronized with the latest real OS result.
-        match &done.outcome {
-            SysproxyExecOutcome::Enable(Ok(
-                EnableSystemProxyOutcome::Enabled(st)
-                | EnableSystemProxyOutcome::ReplacedStale { state: st, .. },
-            ))
-            | SysproxyExecOutcome::ForceTakeover(Ok(st))
-            | SysproxyExecOutcome::Disable(Ok(st)) => {
-                self.known_state = st.clone();
-            }
-            SysproxyExecOutcome::Enable(Ok(EnableSystemProxyOutcome::Conflict {
-                endpoint,
-                ..
-            })) => {
-                self.known_state = SystemProxyState::OtherApp {
-                    endpoint: endpoint.clone(),
-                };
-            }
-            SysproxyExecOutcome::Enable(Err(_))
-            | SysproxyExecOutcome::ForceTakeover(Err(_))
-            | SysproxyExecOutcome::Disable(Err(_)) => {
-                if let Some(st) = &done.fallback_state {
-                    self.known_state = st.clone();
-                }
-            }
-        }
+        self.sync_known_state_from_done(&done);
 
         // Discard stale generation completions and immediately launch the latest coalesced intent.
         if done.generation != self.latest_generation {
@@ -2681,15 +2734,87 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         }
     }
 
-    /// Cancels queued intents and waits for any in-flight OS mutation before a port change or
-    /// shutdown teardown touches the system proxy.
-    async fn drain_for_barrier(&mut self) {
-        self.pending = None;
-        self.latest_generation = self.latest_generation.wrapping_add(1);
+    async fn wait_in_flight_and_sync_state(&mut self) {
         if let Some((_, _, handle)) = self.in_flight.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
-        while self.done_rx.try_recv().is_ok() {}
+        while let Ok(done) = self.done_rx.try_recv() {
+            self.sync_known_state_from_done(&done);
+        }
+    }
+
+    /// Cancels queued intents and waits for any in-flight OS mutation before shutdown teardown.
+    async fn drain_for_shutdown(&mut self) {
+        self.pending = None;
+        self.latest_generation = self.latest_generation.wrapping_add(1);
+        self.wait_in_flight_and_sync_state().await;
+    }
+
+    /// Settles in-flight/queued proxy intents across a mixed-port change without losing a pending
+    /// disable or leaving `known_state` stale if `follow_port` fails.
+    async fn settle_for_port_change(&mut self, old_port: u16, new_port: u16, emit: &Emitter) {
+        let queued_intent = self.pending.take().map(|(_, intent)| intent);
+        self.latest_generation = self.latest_generation.wrapping_add(1);
+        self.wait_in_flight_and_sync_state().await;
+
+        match queued_intent {
+            Some(SysproxyIntent::Disable { .. }) => {
+                let res = disable_sysproxy_if_ours(&self.service, old_port).await;
+                match res {
+                    Ok(st) => {
+                        self.known_state = st.clone();
+                        emit.send(BackendEvent::SystemProxy(st));
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "disable system proxy during port change failed");
+                        if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
+                            self.known_state = actual;
+                        }
+                        emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
+                        emit.toast(
+                            ToastLevel::Error,
+                            "切换系统代理失败",
+                            Some(format_sysproxy_error_zh(&err)),
+                        );
+                    }
+                }
+            }
+            Some(SysproxyIntent::Enable { force, .. }) => {
+                if self.known_state.is_ours() {
+                    match follow_sysproxy_port(&self.service, old_port, new_port).await {
+                        Ok(sp) => {
+                            self.known_state = sp.clone();
+                            emit.send(BackendEvent::SystemProxy(sp));
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "follow system proxy port failed");
+                            if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
+                                self.known_state = actual;
+                            }
+                            emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
+                        }
+                    }
+                } else {
+                    self.enqueue(SysproxyIntent::Enable {
+                        port: new_port,
+                        force,
+                    });
+                }
+            }
+            None => match follow_sysproxy_port(&self.service, old_port, new_port).await {
+                Ok(sp) => {
+                    self.known_state = sp.clone();
+                    emit.send(BackendEvent::SystemProxy(sp));
+                }
+                Err(err) => {
+                    warn!(error = %err, "follow system proxy port failed");
+                    if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
+                        self.known_state = actual;
+                    }
+                    emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
+                }
+            },
+        }
     }
 }
 
@@ -3787,6 +3912,193 @@ mod tests {
         assert_eq!(
             inspect_sysproxy(&svc, expected_port).await.unwrap(),
             SystemProxyState::Off
+        );
+    }
+
+    #[tokio::test]
+    async fn sysproxy_coordinator_periodic_inspect_drops_stale_result_on_generation_change_or_queued_cmd()
+     {
+        let (emit, ev_rx) = test_emitter();
+        let svc = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let mut coord = SysproxyCoordinator::new(Arc::clone(&svc), SystemProxyState::Off);
+
+        // 1. Periodic inspect starts at gen=0, but a UI command is already queued when it finishes -> must drop.
+        coord.request_periodic_inspect(17890);
+        let (started_gen, observed) =
+            tokio::time::timeout(Duration::from_secs(2), coord.inspect_rx.recv())
+                .await
+                .expect("inspect timed out")
+                .expect("inspect channel closed");
+        coord.on_periodic_inspect_done(started_gen, observed, true, &emit);
+        assert!(
+            drain_events(&ev_rx).is_empty(),
+            "periodic inspect must not emit stale SystemProxy while UI commands are queued"
+        );
+
+        // 2. Periodic inspect starts at gen=0, user clicks ToggleSystemProxy (gen=1) before inspect completes -> must drop.
+        coord.request_periodic_inspect(17890);
+        let (started_gen, observed) =
+            tokio::time::timeout(Duration::from_secs(2), coord.inspect_rx.recv())
+                .await
+                .expect("inspect timed out")
+                .expect("inspect channel closed");
+        coord.request_toggle(17890);
+        coord.on_periodic_inspect_done(started_gen, observed, false, &emit);
+        assert!(
+            drain_events(&ev_rx).is_empty(),
+            "stale periodic inspect must not overwrite an in-flight user toggle"
+        );
+        drive_coord_until_idle(&mut coord, &emit).await;
+        assert!(matches!(
+            drain_events(&ev_rx).as_slice(),
+            [BackendEvent::SystemProxy(SystemProxyState::Ours {
+                port: 17890
+            })]
+        ));
+
+        // 3. When idle, generation matches, and no UI commands are queued -> periodic inspect emits cleanly.
+        coord.request_periodic_inspect(17890);
+        let (started_gen, observed) =
+            tokio::time::timeout(Duration::from_secs(2), coord.inspect_rx.recv())
+                .await
+                .expect("inspect timed out")
+                .expect("inspect channel closed");
+        coord.on_periodic_inspect_done(started_gen, observed, false, &emit);
+        assert!(matches!(
+            drain_events(&ev_rx).as_slice(),
+            [BackendEvent::SystemProxy(SystemProxyState::Ours {
+                port: 17890
+            })]
+        ));
+    }
+
+    #[tokio::test]
+    async fn sysproxy_coordinator_port_change_respects_pending_disable_and_keeps_known_state_synced()
+     {
+        let (emit, ev_rx) = test_emitter();
+        let mock = MockSystemProxy::new(OsProxySnapshot::default(), vec![])
+            .with_write_delay(Duration::from_millis(60));
+        let svc = Arc::new(SystemProxyService::new(mock));
+        let mut coord = SysproxyCoordinator::new(Arc::clone(&svc), SystemProxyState::Off);
+
+        // User toggles On (in-flight Enable on 17890) then immediately toggles Off (pending Disable),
+        // then changes mixed port to 17891 before the in-flight Enable finishes.
+        coord.request_toggle(17890);
+        coord.request_toggle(17890);
+        coord.settle_for_port_change(17890, 17891, &emit).await;
+
+        assert_eq!(
+            inspect_sysproxy(&svc, 17891).await.unwrap(),
+            SystemProxyState::Off,
+            "pending Disable must not be dropped and turned into an enabled proxy on new port"
+        );
+        assert_eq!(*coord.known_state(), SystemProxyState::Off);
+        assert!(matches!(
+            drain_events(&ev_rx).as_slice(),
+            [BackendEvent::SystemProxy(SystemProxyState::Off)]
+        ));
+
+        // If follow_port fails after an in-flight Enable succeeded on old_port, known_state must
+        // refresh from reality instead of remaining stuck at stale pre-flight Off.
+        let mock2 = MockSystemProxy::new(OsProxySnapshot::default(), vec![]);
+        let svc2 = Arc::new(SystemProxyService::new(mock2));
+        let mut coord2 = SysproxyCoordinator::new(Arc::clone(&svc2), SystemProxyState::Off);
+        coord2.request_toggle(17890);
+        coord2.settle_for_port_change(17890, 17891, &emit).await;
+        assert_eq!(
+            inspect_sysproxy(&svc2, 17891).await.unwrap(),
+            SystemProxyState::Ours { port: 17891 }
+        );
+        assert_eq!(
+            *coord2.known_state(),
+            SystemProxyState::Ours { port: 17891 }
+        );
+
+        let ep = ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 17890,
+        };
+        let ours_old = OsProxySnapshot {
+            http: ep.clone(),
+            https: ep.clone(),
+            socks: ep,
+            auto_config: false,
+        };
+        let failing_follow = MockSystemProxy::failing_writes(ours_old, "networksetup failed");
+        let svc3 = Arc::new(SystemProxyService::new(failing_follow));
+        let mut coord3 = SysproxyCoordinator::new(Arc::clone(&svc3), SystemProxyState::Off);
+        coord3.settle_for_port_change(17890, 17891, &emit).await;
+        assert_eq!(
+            *coord3.known_state(),
+            SystemProxyState::OtherApp {
+                endpoint: "127.0.0.1:17890".into(),
+            },
+            "known_state must refresh from real OS state when follow_port fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn sysproxy_coordinator_other_app_double_toggle_and_toggle_then_force_takeover_converge()
+    {
+        let (emit, ev_rx) = test_emitter();
+        let active_snap = OsProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+            },
+            ..OsProxySnapshot::default()
+        };
+        let mock = MockSystemProxy::new(active_snap, vec![("127.0.0.1", 7897)])
+            .with_write_delay(Duration::from_millis(40));
+        let svc = Arc::new(SystemProxyService::new(mock));
+        let mut coord = SysproxyCoordinator::new(
+            Arc::clone(&svc),
+            SystemProxyState::OtherApp {
+                endpoint: "127.0.0.1:7897".into(),
+            },
+        );
+
+        // 1. From OtherApp, rapid double-toggle (try on -> immediately cancel) must leave OtherApp
+        // untouched and emit only SystemProxy(OtherApp) without popping a stale takeover prompt.
+        coord.request_toggle(17890);
+        coord.request_toggle(17890);
+        drive_coord_until_idle(&mut coord, &emit).await;
+        let events = drain_events(&ev_rx);
+        assert!(matches!(
+            events.as_slice(),
+            [BackendEvent::SystemProxy(SystemProxyState::OtherApp { endpoint })]
+                if endpoint == "127.0.0.1:7897"
+        ));
+        assert_eq!(
+            inspect_sysproxy(&svc, 17890).await.unwrap(),
+            SystemProxyState::OtherApp {
+                endpoint: "127.0.0.1:7897".into()
+            }
+        );
+
+        // 2. Toggle immediately followed by ForceTakeover must converge to Ours without leaking conflict.
+        coord.request_toggle(17890);
+        coord.request_force_takeover(17890);
+        drive_coord_until_idle(&mut coord, &emit).await;
+        let events = drain_events(&ev_rx);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BackendEvent::SystemProxyTakeoverRequired(_))),
+            "stale conflict must not surface after ForceTakeover was requested: {events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BackendEvent::SystemProxy(SystemProxyState::Ours { port: 17890 })
+        )));
+        assert_eq!(
+            inspect_sysproxy(&svc, 17890).await.unwrap(),
+            SystemProxyState::Ours { port: 17890 }
         );
     }
 

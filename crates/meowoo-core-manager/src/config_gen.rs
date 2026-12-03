@@ -85,7 +85,6 @@ pub fn build_runtime_config(
                 "enable": true,
                 "stack": "system",
                 "auto-route": true,
-                "auto-detect-interface": true,
                 "dns-hijack": ["any:53"]
             }),
         );
@@ -310,5 +309,20 @@ rules:
         assert_eq!(info.used_bytes, Some(350));
         assert_eq!(info.total_bytes, Some(1000));
         assert_eq!(info.expire_unix, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn tun_enabled_emits_supported_meow_tun_section_only_when_requested() {
+        let settings = AppSettings::default();
+        let off_yaml = build_runtime_config(&settings, OutboundMode::Rule, false, None).unwrap();
+        let off_parsed: Value = serde_saphyr::from_str(&off_yaml).unwrap();
+        assert!(off_parsed.get("tun").is_none());
+
+        let on_yaml = build_runtime_config(&settings, OutboundMode::Rule, true, None).unwrap();
+        let on_parsed: Value = serde_saphyr::from_str(&on_yaml).unwrap();
+        assert_eq!(on_parsed["tun"]["enable"], true);
+        assert_eq!(on_parsed["tun"]["stack"], "system");
+        assert_eq!(on_parsed["tun"]["auto-route"], true);
+        assert_eq!(on_parsed["tun"]["dns-hijack"], json!(["any:53"]));
     }
 }

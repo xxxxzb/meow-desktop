@@ -15,7 +15,8 @@ use tracing::{info, warn};
 
 use crate::paths::{AppDirs, atomic_write_private, atomic_write_public};
 
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+/// Allows `meow-rs` enough time on `SIGTERM` to tear down TUN routes and restore macOS DNS.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -128,7 +129,17 @@ pub fn reap_stale_pid(dirs: &AppDirs) {
 
     #[cfg(unix)]
     {
-        let cmdline = std::process::Command::new("ps")
+        let ps_bin = if Path::new("/bin/ps").is_file() {
+            "/bin/ps"
+        } else {
+            "ps"
+        };
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let cmdline = std::process::Command::new(ps_bin)
             .args(["-p", &pid.to_string(), "-o", "command="])
             .output()
             .ok()
@@ -140,11 +151,11 @@ pub fn reap_stale_pid(dirs: &AppDirs) {
             && cmd.contains(home_str.as_ref())
         {
             info!(pid, "reaping stale meow core belonging to this app home");
-            let _ = std::process::Command::new("kill")
+            let _ = std::process::Command::new(kill_bin)
                 .args(["-TERM", &pid.to_string()])
                 .status();
             std::thread::sleep(Duration::from_millis(300));
-            let _ = std::process::Command::new("kill")
+            let _ = std::process::Command::new(kill_bin)
                 .args(["-KILL", &pid.to_string()])
                 .status();
         }
@@ -196,6 +207,14 @@ pub struct ManagedCore {
 
 impl ManagedCore {
     pub fn spawn(binary: &Path, dirs: &AppDirs) -> Result<Self, ProcessError> {
+        Self::spawn_with_args(binary, dirs, &[])
+    }
+
+    pub fn spawn_with_args(
+        binary: &Path,
+        dirs: &AppDirs,
+        extra_args: &[&str],
+    ) -> Result<Self, ProcessError> {
         let _ = fs::remove_file(&dirs.control_sock);
         let mut cmd = Command::new(binary);
         cmd.arg("-d")
@@ -204,6 +223,7 @@ impl ManagedCore {
             .arg(&dirs.config_yaml)
             .arg("--secret-file")
             .arg(&dirs.secret_file)
+            .args(extra_args)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
@@ -242,7 +262,12 @@ impl ManagedCore {
         if let Some(pid) = self.pid {
             #[cfg(unix)]
             {
-                let _ = std::process::Command::new("kill")
+                let kill_bin = if Path::new("/bin/kill").is_file() {
+                    "/bin/kill"
+                } else {
+                    "kill"
+                };
+                let _ = std::process::Command::new(kill_bin)
                     .args(["-TERM", &pid.to_string()])
                     .status();
             }

@@ -2042,6 +2042,7 @@ dependencies = [
  "hex",
  "meowoo-core-client",
  "meowoo-core-manager",
+ "meowoo-helper-proto",
  "meowoo-model",
  "meowoo-platform",
  "meowoo-ui",
@@ -2105,9 +2106,11 @@ name = "meowoo-helper"
 version = "0.3.0"
 dependencies = [
  "flate2",
+ "meowoo-core-client",
  "meowoo-core-manager",
  "meowoo-helper-proto",
  "meowoo-model",
+ "meowoo-platform",
  "serde-saphyr",
  "serde_json",
  "tar",
@@ -2142,6 +2145,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libproc",
+ "meowoo-helper-proto",
  "meowoo-model",
  "reqwest",
  "serde",

@@ -81,8 +81,15 @@ pub enum ProtoError {
 }
 
 pub fn encode_request(request: HelperRequest) -> Result<Vec<u8>, ProtoError> {
+    encode_request_with_version(PROTOCOL_VERSION, request)
+}
+
+pub fn encode_request_with_version(
+    protocol_version: u32,
+    request: HelperRequest,
+) -> Result<Vec<u8>, ProtoError> {
     let env = HelperRequestEnvelope {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version,
         request,
     };
     let mut bytes = serde_json::to_vec(&env)?;
@@ -101,6 +108,16 @@ pub fn decode_request(line: &[u8]) -> Result<HelperRequest, ProtoError> {
     Ok(env.request)
 }
 
+pub fn encode_response(response: &HelperResponse) -> Result<Vec<u8>, ProtoError> {
+    let mut bytes = serde_json::to_vec(response)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub fn decode_response(line: &[u8]) -> Result<HelperResponse, ProtoError> {
+    Ok(serde_json::from_slice(line)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,8 +127,29 @@ mod tests {
         let encoded = encode_request(HelperRequest::Ping).unwrap();
         assert_eq!(decode_request(&encoded).unwrap(), HelperRequest::Ping);
 
-        let bad = br#"{"protocol_version":99,"request":{"op":"ping"}}"#;
-        let err = decode_request(bad).unwrap_err();
-        assert!(matches!(err, ProtoError::VersionMismatch { .. }));
+        let bad = encode_request_with_version(99, HelperRequest::Ping).unwrap();
+        let err = decode_request(&bad).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtoError::VersionMismatch {
+                installed: PROTOCOL_VERSION,
+                expected: 99,
+            }
+        ));
+
+        let resp = HelperResponse::Ok {
+            status: HelperStatus {
+                protocol_version: PROTOCOL_VERSION,
+                core_running: true,
+                core_version: Some("0.30.0".into()),
+                core_pid: Some(42),
+                tun_enabled: true,
+                restart_count: 1,
+                gave_up: false,
+            },
+        };
+        let encoded_resp = encode_response(&resp).unwrap();
+        assert!(encoded_resp.ends_with(b"\n"));
+        assert_eq!(decode_response(&encoded_resp).unwrap(), resp);
     }
 }

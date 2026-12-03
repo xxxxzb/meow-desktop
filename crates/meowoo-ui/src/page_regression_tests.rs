@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ColorTheme, ConnectionEntry,
-    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DnsMode, LogLevel,
-    ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot,
-    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
-    ToastLevel, ToastNotice, UiCommand, UpdateChannel,
+    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DnsMode,
+    HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page,
+    Port, ProcessMemorySnapshot, SystemProxyConflictKind, SystemProxyState,
+    SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TunStatus, UiCommand,
+    UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial};
 
@@ -192,8 +193,8 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
         UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
     ));
 
-    // Scroll down to reach DNS, update channel, and log level sections below Appearance.
-    rt.wheel(640.0, 400.0, -320.0);
+    // Scroll down to reach DNS settings below Appearance and the network/helper rows.
+    rt.wheel(640.0, 400.0, -360.0);
     rt.frame(0.08);
 
     click_key(&mut rt, "dns-mode-redir", 0.10);
@@ -203,7 +204,7 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
     );
 
     // Scroll further down to reach lower settings sections (update channel & log level).
-    rt.wheel(640.0, 400.0, -520.0);
+    rt.wheel(640.0, 400.0, -560.0);
     rt.frame(0.15);
 
     click_key(&mut rt, "ch-alpha", 0.20);
@@ -2316,4 +2317,330 @@ fn all_eight_palettes_render_all_seven_pages_and_menubar_without_overflow_or_pan
             );
         }
     }
+}
+
+#[test]
+fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_light_sizes() {
+    for (theme, size, label) in [
+        (ThemePreference::Dark, (1280.0, 820.0), "dark-1280x820"),
+        (ThemePreference::Light, (960.0, 640.0), "light-960x640"),
+    ] {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Settings;
+        let mut rt = Runtime::new(
+            UiState::new(app, Some(bridge)),
+            shell::view,
+            size,
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Scroll network section (TUN + Privileged Helper rows) cleanly into view.
+        rt.wheel(size.0 * 0.6, size.1 * 0.5, -240.0);
+        rt.frame(0.05);
+
+        // 1. Default Off + NotInstalled -> ToggleTun & InstallHelper.
+        let ([trx, _, trw, _], _) = rt
+            .presented("set-tun-row")
+            .unwrap_or_else(|| panic!("{label}: set-tun-row missing"));
+        let ([tx, _, tw, _], _) = rt
+            .presented("set-tun")
+            .unwrap_or_else(|| panic!("{label}: set-tun missing"));
+        assert!(tx + tw <= trx + trw + 0.5, "{label}: set-tun overflows row");
+
+        let ([hrx, _, hrw, _], _) = rt
+            .presented("set-helper-row")
+            .unwrap_or_else(|| panic!("{label}: set-helper-row missing"));
+        let ([ix, _, iw, _], _) = rt
+            .presented("set-helper-install")
+            .unwrap_or_else(|| panic!("{label}: set-helper-install missing"));
+        assert!(
+            ix + iw <= hrx + hrw + 0.5,
+            "{label}: set-helper-install overflows row"
+        );
+
+        click_key(&mut rt, "set-tun", 0.10);
+        assert_eq!(
+            cmd_rx.try_recv().expect("ToggleTun dispatched"),
+            UiCommand::ToggleTun
+        );
+        click_key(&mut rt, "set-helper-install", 0.15);
+        assert_eq!(
+            cmd_rx.try_recv().expect("InstallHelper dispatched"),
+            UiCommand::InstallHelper
+        );
+
+        // 2. InstallingHelper + Installing -> busy guard ignores ToggleTun click.
+        ev_tx
+            .send(BackendEvent::Tun(TunStatus::InstallingHelper))
+            .expect("send installing tun");
+        ev_tx
+            .send(BackendEvent::HelperService(HelperServiceState::Installing))
+            .expect("send installing helper");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.20);
+        assert!(rt.find("set-tun-status-badge").is_some());
+        assert!(rt.find("set-helper-busy").is_some());
+        click_key(&mut rt, "set-tun", 0.25);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "{label}: busy InstallingHelper state must ignore duplicate ToggleTun click"
+        );
+
+        // 3. Running + Installed + under_helper -> UninstallHelper & ToggleTun work and fit.
+        ev_tx
+            .send(BackendEvent::CoreStatus(CoreStatus::Running {
+                version: "0.30.0".into(),
+                pid: Some(4242),
+                started_at_unix: 100,
+                under_helper: true,
+            }))
+            .expect("send under-helper core");
+        ev_tx
+            .send(BackendEvent::HelperService(HelperServiceState::Installed))
+            .expect("send installed helper");
+        ev_tx
+            .send(BackendEvent::Tun(TunStatus::Running))
+            .expect("send running tun");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.30);
+        assert!(rt.find("set-tun-status-badge").is_some());
+        let ([hrx, _, hrw, _], _) = rt
+            .presented("set-helper-row")
+            .expect("set-helper-row installed");
+        let ([ux, _, uw, _], _) = rt
+            .presented("set-helper-uninstall")
+            .expect("set-helper-uninstall presented");
+        assert!(
+            ux + uw <= hrx + hrw + 0.5,
+            "{label}: set-helper-uninstall overflows row"
+        );
+        click_key(&mut rt, "set-tun", 0.35);
+        assert_eq!(
+            cmd_rx.try_recv().expect("ToggleTun off dispatched"),
+            UiCommand::ToggleTun
+        );
+        click_key(&mut rt, "set-helper-uninstall", 0.40);
+        assert_eq!(
+            cmd_rx.try_recv().expect("UninstallHelper dispatched"),
+            UiCommand::UninstallHelper
+        );
+
+        // 4. BlockedByOther -> badge + detail rendered within row bounds.
+        ev_tx
+            .send(BackendEvent::Tun(TunStatus::BlockedByOther {
+                reason: "utun 已被其他代理占用".into(),
+            }))
+            .expect("send blocked tun");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.45);
+        assert!(rt.find("set-tun-status-badge").is_some());
+        let ([trx, _, trw, _], _) = rt.presented("set-tun-row").expect("set-tun-row blocked");
+        let ([dx, _, dw, _], _) = rt
+            .presented("set-tun-status-detail")
+            .expect("set-tun-status-detail blocked");
+        assert!(
+            dx + dw <= trx + trw + 0.5,
+            "{label}: blocked detail overflows set-tun-row"
+        );
+
+        // 5. HelperVersionMismatch -> repair & uninstall both fit and dispatch commands.
+        ev_tx
+            .send(BackendEvent::HelperService(
+                HelperServiceState::VersionMismatch {
+                    installed: 1,
+                    expected: 2,
+                },
+            ))
+            .expect("send mismatch helper");
+        ev_tx
+            .send(BackendEvent::Tun(TunStatus::HelperVersionMismatch {
+                installed: 1,
+                expected: 2,
+            }))
+            .expect("send mismatch tun");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.50);
+        let ([hrx, _, hrw, _], _) = rt
+            .presented("set-helper-row")
+            .expect("set-helper-row mismatch");
+        let ([rx, _, rw, _], _) = rt
+            .presented("set-helper-repair")
+            .expect("set-helper-repair presented");
+        let ([ux, _, uw, _], _) = rt
+            .presented("set-helper-uninstall")
+            .expect("set-helper-uninstall mismatch presented");
+        assert!(
+            rx + rw <= hrx + hrw + 0.5 && ux + uw <= hrx + hrw + 0.5,
+            "{label}: mismatch helper buttons overflow row"
+        );
+        click_key(&mut rt, "set-helper-repair", 0.55);
+        assert_eq!(
+            cmd_rx.try_recv().expect("InstallHelper repair dispatched"),
+            UiCommand::InstallHelper
+        );
+        click_key(&mut rt, "set-helper-uninstall", 0.60);
+        assert_eq!(
+            cmd_rx
+                .try_recv()
+                .expect("UninstallHelper mismatch dispatched"),
+            UiCommand::UninstallHelper
+        );
+
+        // 6. Uninstalling -> busy indicator shown, ToggleTun ignored.
+        ev_tx
+            .send(BackendEvent::Tun(TunStatus::Off))
+            .expect("send tun off");
+        ev_tx
+            .send(BackendEvent::HelperService(
+                HelperServiceState::Uninstalling,
+            ))
+            .expect("send uninstalling helper");
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.65);
+        assert!(rt.find("set-tun-status-badge").is_some());
+        assert!(rt.find("set-helper-busy").is_some());
+        click_key(&mut rt, "set-tun", 0.70);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "{label}: Uninstalling state must ignore ToggleTun click"
+        );
+    }
+}
+
+#[test]
+fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.system_proxy = SystemProxyState::Off;
+    app.tun_status = TunStatus::Off;
+    app.helper_service = HelperServiceState::NotInstalled;
+
+    let mut rt = Runtime::new(
+        PopoverState::new(app, Some(sink)),
+        menubar::popover_view,
+        (340.0, 900.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    // Off -> clicking mb-tun dispatches ToggleTun.
+    assert!(rt.find("mb-tun-notice").is_none());
+    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile rendered");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.05);
+
+    // InstallingHelper -> shows mb-tun-notice within 340pt bounds and ignores click.
+    rt.update(|s, _| {
+        s.app.tun_status = TunStatus::InstallingHelper;
+        s.app.helper_service = HelperServiceState::Installing;
+    });
+    rt.frame(0.10);
+    let ([nx, _, nw, _], _) = rt
+        .presented("mb-tun-notice")
+        .expect("mb-tun-notice rendered during install");
+    assert!(
+        nx + nw <= 326.5,
+        "mb-tun-notice overflows 340pt popover: x={nx}, w={nw}"
+    );
+    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile during install");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.15);
+
+    // Running -> takes over traffic (hides mb-tun-notice) even when system_proxy is Off.
+    rt.update(|s, _| {
+        s.app.tun_status = TunStatus::Running;
+        s.app.helper_service = HelperServiceState::Installed;
+    });
+    rt.frame(0.20);
+    assert!(
+        rt.find("mb-tun-notice").is_none(),
+        "active TUN should display speed/sparkline hero instead of notice"
+    );
+    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile when running");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.25);
+
+    // BlockedByOther -> shows warning notice within bounds.
+    rt.update(|s, _| {
+        s.app.tun_status = TunStatus::BlockedByOther {
+            reason: "检测到其他 VPN 冲突".into(),
+        };
+    });
+    rt.frame(0.30);
+    let ([nx, _, nw, _], _) = rt
+        .presented("mb-tun-notice")
+        .expect("mb-tun-notice rendered when blocked");
+    assert!(nx + nw <= 326.5, "blocked notice overflows 340pt popover");
+
+    // HelperVersionMismatch -> shows mismatch notice and allows click to trigger repair.
+    rt.update(|s, _| {
+        s.app.tun_status = TunStatus::HelperVersionMismatch {
+            installed: 1,
+            expected: 2,
+        };
+        s.app.helper_service = HelperServiceState::VersionMismatch {
+            installed: 1,
+            expected: 2,
+        };
+    });
+    rt.frame(0.35);
+    let ([nx, _, nw, _], _) = rt
+        .presented("mb-tun-notice")
+        .expect("mb-tun-notice rendered on mismatch");
+    assert!(nx + nw <= 326.5, "mismatch notice overflows 340pt popover");
+    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile on mismatch");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.40);
+
+    // Uninstalling -> shows notice and suppresses clicks.
+    rt.update(|s, _| {
+        s.app.tun_status = TunStatus::Off;
+        s.app.helper_service = HelperServiceState::Uninstalling;
+    });
+    rt.frame(0.45);
+    assert!(rt.find("mb-tun-notice").is_some());
+    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile when uninstalling");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.50);
+
+    assert_eq!(
+        *events.lock().expect("lock popover events"),
+        vec![
+            PopoverEvent::Command(UiCommand::ToggleTun),
+            PopoverEvent::Command(UiCommand::ToggleTun),
+            PopoverEvent::Command(UiCommand::ToggleTun),
+        ]
+    );
 }

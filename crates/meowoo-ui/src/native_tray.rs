@@ -32,7 +32,7 @@ mod imp {
     use super::NativeTrayEvent;
     use crate::tray_logic::{
         AppKitScreenFrame, DisplayBounds, RawTrayRect, STATUS_ICON_SCALE, StatusBarPresentation,
-        TrayAppUpdateItem, TrayMenuChecks, display_bounds_from_appkit_screens,
+        TrayAppUpdateItem, TrayMenuChecks, TrayTunItem, display_bounds_from_appkit_screens,
         rasterize_status_bar_icon,
     };
 
@@ -55,6 +55,7 @@ mod imp {
         app_update_item: MenuItem,
         last_presentation: StatusBarPresentation,
         last_checks: Option<TrayMenuChecks>,
+        last_tun: Option<TrayTunItem>,
         last_app_update: Option<TrayAppUpdateItem>,
     }
 
@@ -134,6 +135,8 @@ mod imp {
             }
 
             let checks = TrayMenuChecks::from_app(initial_app);
+            let tun_meta =
+                TrayTunItem::from_status(&initial_app.tun_status, initial_app.helper_service);
             let app_update_meta = TrayAppUpdateItem::from_status(&initial_app.app_update);
             let sysproxy_item = CheckMenuItem::with_id(
                 MENU_SYSPROXY_ID,
@@ -142,7 +145,13 @@ mod imp {
                 checks.system_proxy,
                 None,
             );
-            let tun_item = CheckMenuItem::with_id(MENU_TUN_ID, "TUN 模式", true, checks.tun, None);
+            let tun_item = CheckMenuItem::with_id(
+                MENU_TUN_ID,
+                &tun_meta.title,
+                tun_meta.enabled,
+                tun_meta.checked,
+                None,
+            );
             let sep = PredefinedMenuItem::separator();
             let app_update_item = MenuItem::with_id(
                 MENU_APP_UPDATE_ID,
@@ -186,6 +195,7 @@ mod imp {
                     app_update_item,
                     last_presentation: presentation,
                     last_checks: Some(checks),
+                    last_tun: Some(tun_meta),
                     last_app_update: Some(app_update_meta),
                 });
             }
@@ -210,8 +220,15 @@ mod imp {
             let checks = TrayMenuChecks::from_app(app);
             if force_checks || native.last_checks != Some(checks) {
                 native.sysproxy_item.set_checked(checks.system_proxy);
-                native.tun_item.set_checked(checks.tun);
                 native.last_checks = Some(checks);
+            }
+
+            let tun_meta = TrayTunItem::from_status(&app.tun_status, app.helper_service);
+            if force_checks || native.last_tun.as_ref() != Some(&tun_meta) {
+                native.tun_item.set_text(&tun_meta.title);
+                native.tun_item.set_checked(tun_meta.checked);
+                native.tun_item.set_enabled(tun_meta.enabled);
+                native.last_tun = Some(tun_meta);
             }
 
             let app_update_meta = TrayAppUpdateItem::from_status(&app.app_update);

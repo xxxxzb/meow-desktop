@@ -4,7 +4,9 @@ Core lifecycle and backend supervise a real `meow` proxy core binary in an isola
 
 ## Sub-features
 
-- `core-config-lifecycle` validates generated config with `meow -t`, spawns real `meow`, passes Unix socket health check, and stops cleanly.
+- `core-config-lifecycle` validates generated config (both standard and `tun:` enabled) with `meow -t`, spawns real `meow`, passes Unix socket health check, and stops cleanly.
+- `helper-security-and-hot-tun` launches a real `meowoo-helper` process on an isolated temporary `--socket` / `--root` to verify UID peer-credential enforcement, `VersionMismatch`, low-version and symlink archive rejection, privileged config policy enforcement, hot-reloading `tun.enable` on/off without changing `meow` PID or dropping `mixed-port`, graceful SIGTERM shutdown, and pure plist/`plutil -lint`/install-uninstall script generation.
+- `backend-helper-unified-hosting` proves unified helper takeover on install, hot TUN toggle without restart, unexpected helper-core exit backoff recovery, `VersionMismatch` repair, smooth migration back to user-mode `ManagedCore` on uninstall, and strict `DisabledForIsolation` refusal on dev/headless runs.
 - `backend-live-commands` rebinds mixed port, imports a valid URI, rejects a broken URI, deletes a profile, and streams traffic.
 - `backend-sysproxy-async` executes `ToggleSystemProxy` and `ForceTakeoverSystemProxy` asynchronously via single-flight intent coalescing (never blocking other UI commands, discarding stale generations on rapid bursts, rolling back UI state on conflict/failure, and parallelizing macOS `networksetup` writes across network services while skipping unchanged state).
 - `backend-dual-memory` samples both client (`meowoo`) and supervised core (`meow`) macOS `phys_footprint` in `meowoo-platform`, resets core memory to `None` when core stops while keeping client memory live, and preserves `peak >= current`.
@@ -25,9 +27,17 @@ Preconditions:
 
 - **Run isolated live-backend and lifecycle suite.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-backend --run-id "$RUN_ID"`. Confirm exit code `0` and inspect `target/verify-proof/$RUN_ID/live-backend/transcript.log` for:
   - `lifecycle_tests::generated_config_validates_spawns_and_health_checks_real_meow ... ok`
+  - `lifecycle_tests::generated_tun_config_passes_real_meow_validation ... ok`
+  - `helper::install::tests::launchd_plist_renders_allow_uid_escapes_xml_and_passes_plutil_lint ... ok`
+  - `unix_integration::real_helper_rejects_unauthorized_peer_uid ... ok`
+  - `unix_integration::real_helper_enforces_security_boundaries_version_mismatch_hot_tun_reload_and_sigterm ... ok`
+  - `unix_integration::real_helper_supervises_real_meow_hot_reloads_and_stops_cleanly ... ok`
+  - `backend::tests::live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uninstall ... ok`
+  - `backend::tests::live_backend_helper_version_mismatch_repair_and_isolation_guard ... ok`
   - `backend::tests::live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes ... ok`
   - `backend::tests::live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly ... ok`
-  - Absence of `skipping lifecycle test`.
+  - Absence of `skipping lifecycle test` or `skipping real meow`.
+- **Confirm zero host LaunchDaemon / helper socket side effects.** Verify `/Library/LaunchDaemons/app.meowoo.helper.plist` and `/var/run/meowoo-helper.sock` were not created or modified during verification.
 - **Run full-stack GUI + live `meow` core E2E.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-e2e --run-id "$RUN_ID"`. This automatically picks a free port, creates `/tmp/meowoo-verify-$RUN_ID/live-data`, launches `MEOWOO_LIVE_HEADLESS=1 MEOWOO_DATA_DIR=... MEOWOO_MIXED_PORT=... target/debug/meowoo --realtime`, waits for real `meow` core startup, taps `nav-Settings`, captures `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` and `.tree.json`, asserts `"内核运行中"` is visible in the UI tree, and verifies `meow.pid` and `controller.sock` are cleanly removed on exit.
 - **Verify live Overview dual-memory readings.** Pass a custom script `[{"t": 2.5, "type": "mark", "name": "end"}]` with `--label live-overview --at mark:end` to `live-e2e`, assert `ov-mem-cell`, `ov-mem-total`, `ov-mem-peak`, `ov-mem-client`, and `ov-mem-core` are present with live non-placeholder client + core values, and cross-check against macOS `footprint`/`top` when auditing accuracy.
 - **Visual proof.** Inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` to confirm the live sidebar shows `内核运行中` and the Settings page shows the isolated config path.

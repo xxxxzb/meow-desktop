@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meowoo_model::{
-    AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, ManualUpdateReason,
-    PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter,
-    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
-    UiCommand,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, CoreStatus, HelperServiceState,
+    ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProxiesSnapshot, ProxyNode,
+    RegionCode, RegionFilter, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
+    ThemePreference, TunStatus, UiCommand,
 };
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker,
@@ -413,7 +413,180 @@ static SCENES: &[SceneSpec] = &[
             },
         )
     }),
+    ("settings-tun-running", |s| {
+        load_tun_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            TunStatus::Running,
+            HelperServiceState::Installed,
+            true,
+        )
+    }),
+    ("settings-tun-running-light", |s| {
+        load_tun_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Light,
+            false,
+            TunStatus::Running,
+            HelperServiceState::Installed,
+            true,
+        )
+    }),
+    ("settings-tun-installing", |s| {
+        load_tun_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            TunStatus::InstallingHelper,
+            HelperServiceState::Installing,
+            false,
+        )
+    }),
+    ("settings-tun-blocked", |s| {
+        load_tun_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            TunStatus::BlockedByOther {
+                reason: "检测到其他 VPN / TUN 虚拟网卡冲突（utun4 已被占用）".into(),
+            },
+            HelperServiceState::Installed,
+            true,
+        )
+    }),
+    ("settings-tun-mismatch", |s| {
+        load_tun_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            TunStatus::HelperVersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            HelperServiceState::VersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            false,
+        )
+    }),
+    ("settings-tun-mismatch-light", |s| {
+        load_tun_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Light,
+            false,
+            TunStatus::HelperVersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            HelperServiceState::VersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            false,
+        )
+    }),
+    ("menubar-tun-running", |s| {
+        load_tun_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            true,
+            TunStatus::Running,
+            HelperServiceState::Installed,
+            true,
+        )
+    }),
+    ("menubar-tun-running-light", |s| {
+        load_tun_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            true,
+            TunStatus::Running,
+            HelperServiceState::Installed,
+            true,
+        )
+    }),
+    ("menubar-tun-installing", |s| {
+        load_tun_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            true,
+            TunStatus::InstallingHelper,
+            HelperServiceState::Installing,
+            false,
+        )
+    }),
+    ("menubar-tun-blocked", |s| {
+        load_tun_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            true,
+            TunStatus::BlockedByOther {
+                reason: "检测到其他 VPN / TUN 虚拟网卡冲突（utun4 已被占用）".into(),
+            },
+            HelperServiceState::Installed,
+            true,
+        )
+    }),
+    ("menubar-tun-mismatch", |s| {
+        load_tun_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            true,
+            TunStatus::HelperVersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            HelperServiceState::VersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            false,
+        )
+    }),
 ];
+
+fn load_tun_scene(
+    s: &mut UiState,
+    page: Page,
+    theme: ThemePreference,
+    menubar_only: bool,
+    tun_status: TunStatus,
+    helper_service: HelperServiceState,
+    under_helper: bool,
+) {
+    load_scene(s, page, theme, false);
+    s.menubar_only = menubar_only;
+    s.app.system_proxy = SystemProxyState::Off;
+    s.app.tun_status = tun_status;
+    s.app.helper_service = helper_service;
+    if let CoreStatus::Running {
+        version,
+        pid,
+        started_at_unix,
+        ..
+    } = &s.app.core_status
+    {
+        s.app.core_status = CoreStatus::Running {
+            version: version.clone(),
+            pid: *pid,
+            started_at_unix: *started_at_unix,
+            under_helper,
+        };
+    }
+}
 
 fn load_app_update_scene(
     s: &mut UiState,
@@ -774,7 +947,11 @@ fn install_live_tray(
         }
         NativeTrayEvent::ToggleTun => {
             main_handle.update(|s, _| {
-                s.dispatch_from_tray_menu(UiCommand::ToggleTun);
+                if !s.app.tun_status.is_busy() && !s.app.helper_service.is_busy() {
+                    s.dispatch_from_tray_menu(UiCommand::ToggleTun);
+                } else {
+                    s.sync_external_surfaces(true);
+                }
             });
         }
         NativeTrayEvent::AppUpdateAction => {

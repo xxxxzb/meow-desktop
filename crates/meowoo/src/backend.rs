@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::helper_bridge::{HelperAsyncMsg, HelperBridge, HelperOpError};
 use meowoo_core_client::{ControlEndpoint, CoreClient, StreamHandle};
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private, atomic_write_public};
 use meowoo_core_manager::process::{
@@ -18,10 +19,10 @@ use meowoo_core_manager::{
 use meowoo_model::format::redact_subscription_url;
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
-    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, LogEntry, OutboundMode, Port,
-    ProcessMemorySnapshot, SubscriptionKind, SubscriptionMeta, SystemProxyState,
-    SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel,
-    UpgradeStage,
+    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, HelperServiceState, LogEntry,
+    OutboundMode, Port, ProcessMemorySnapshot, SubscriptionKind, SubscriptionMeta,
+    SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand,
+    UpdateChannel, UpgradeStage,
 };
 use meowoo_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, DEFAULT_APP_UPDATE_MANIFEST_URL,
@@ -30,6 +31,9 @@ use meowoo_platform::app_update::{
     cleanup_stale_update_artifacts, consume_rollback_notice, current_macos_arch,
     default_codesign_policy, detect_current_install_env, prepare_same_volume_handoff,
     unpack_and_verify_app_bundle, verify_archive_file,
+};
+use meowoo_platform::helper::{
+    HelperClientError, HelperEndpointPolicy, HelperServiceInstaller, MacHelperInstaller,
 };
 use meowoo_platform::{
     CredentialStore as _, EnableSystemProxyOutcome, MacSystemProxy, PlatformKeychain,
@@ -232,12 +236,14 @@ pub async fn run_backend(
     dirs: AppDirs,
     settings: AppSettings,
     allow_auto_app_update: bool,
+    helper_policy: HelperEndpointPolicy,
     cmd_rx: mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
 ) {
     let sysproxy = Arc::new(SystemProxyService::new(MacSystemProxy));
-    run_backend_with_sysproxy(
+    let helper = HelperBridge::new(helper_policy, Arc::new(MacHelperInstaller), false);
+    run_backend_with_services(
         dirs,
         settings,
         allow_auto_app_update,
@@ -245,11 +251,16 @@ pub async fn run_backend(
         ev_tx,
         waker,
         sysproxy,
+        helper,
     )
     .await;
 }
 
-async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
+#[allow(clippy::too_many_arguments)]
+async fn run_backend_with_services<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+>(
     dirs: AppDirs,
     mut settings: AppSettings,
     allow_auto_app_update: bool,
@@ -257,6 +268,7 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
     sysproxy: Arc<SystemProxyService<B>>,
+    mut helper: HelperBridge<H>,
 ) {
     let emit = Arc::new(Emitter { tx: ev_tx, waker });
     emit.send(BackendEvent::ConfigPath(
@@ -272,9 +284,15 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     let mut active_port = pick_startup_port(settings.mixed_port, &emit);
     emit.send(BackendEvent::ActivePort(active_port));
 
+    // Probe helper daemon (isolated dev/headless/test runs skip production socket cleanly).
+    let (init_helper_state, init_tun_state) = helper.probe().await;
+    emit.send(BackendEvent::HelperService(init_helper_state));
+    emit.send(BackendEvent::Tun(init_tun_state));
+
     let mut mode = OutboundMode::Rule;
     let mut machine = CoreMachine::new();
     let mut managed_core: Option<ManagedCore> = None;
+    let mut pending_under_helper = false;
     let mut client: Option<CoreClient> = None;
     let mut streams: Option<ActiveStreams> = None;
     let mut delay_cancel: Option<CancellationToken> = None;
@@ -318,7 +336,7 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     // Channel for internal async completion callbacks (e.g. upgrade or health check).
     let (internal_tx, mut internal_rx) = async_mpsc::channel::<CoreEvent>(32);
 
-    // Kick off initial core start.
+    // Kick off initial core start (unified model: under helper when installed, else user-mode).
     let start_fx = machine.step(CoreEvent::StartRequested);
     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
     let eff = effective_settings(&settings, active_port);
@@ -330,6 +348,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
         mode,
         &emit,
         &mut managed_core,
+        &mut pending_under_helper,
+        &mut helper,
         &mut client,
         &mut streams,
         &mut backoff_deadline,
@@ -338,7 +358,7 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     .await;
     sample_and_emit_memory(
         machine.status.is_running(),
-        managed_core.as_ref(),
+        active_core_pid(managed_core.as_ref(), &helper),
         streams.as_ref(),
         &mut last_emitted_memory,
         &emit,
@@ -376,6 +396,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                             mode,
                             &mut machine,
                             &mut managed_core,
+                            &mut pending_under_helper,
+                            &mut helper,
                             &mut client,
                             &mut streams,
                             &mut delay_cancel,
@@ -404,6 +426,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                         &mut mode,
                         &mut machine,
                         &mut managed_core,
+                        &mut pending_under_helper,
+                        &mut helper,
                         &mut client,
                         &mut streams,
                         &mut delay_cancel,
@@ -419,7 +443,7 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                 if should_sample_memory {
                     sample_and_emit_memory(
                         machine.status.is_running(),
-                        managed_core.as_ref(),
+                        active_core_pid(managed_core.as_ref(), &helper),
                         streams.as_ref(),
                         &mut last_emitted_memory,
                         &emit,
@@ -456,6 +480,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                             mode,
                             &mut machine,
                             &mut managed_core,
+                            &mut pending_under_helper,
+                            &mut helper,
                             &mut client,
                             &mut streams,
                             &mut delay_cancel,
@@ -468,7 +494,7 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                     }
                 }
 
-                // Supervise running core child process BEFORE sampling memory so exited children
+                // Supervise running user-mode core child process BEFORE sampling memory so exited children
                 // are reaped and never fall back to stale memory readings.
                 if let Some(core) = managed_core.as_mut()
                     && let Ok(Some(exit)) = core.try_wait()
@@ -488,6 +514,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                         mode,
                         &emit,
                         &mut managed_core,
+                        &mut pending_under_helper,
+                        &mut helper,
                         &mut client,
                         &mut streams,
                         &mut backoff_deadline,
@@ -512,6 +540,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                         mode,
                         &emit,
                         &mut managed_core,
+                        &mut pending_under_helper,
+                        &mut helper,
                         &mut client,
                         &mut streams,
                         &mut backoff_deadline,
@@ -526,10 +556,41 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                     should_sample_memory = true;
                 }
 
+                // Supervise helper-managed core every 2s (detect unexpected core exit or helper disconnect)
+                if slow_poll_ticks.is_multiple_of(8)
+                    && machine.status.is_under_helper()
+                    && !helper.op_in_flight
+                    && let Some(exit_reason) = supervise_helper_core(&mut helper, &emit).await
+                {
+                    let fx = machine.step(CoreEvent::ProcessExited {
+                        code: None,
+                        reason: exit_reason,
+                    });
+                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    let eff = effective_settings(&settings, active_port);
+                    execute_effects(
+                        fx,
+                        &dirs,
+                        &store,
+                        &eff,
+                        mode,
+                        &emit,
+                        &mut managed_core,
+                        &mut pending_under_helper,
+                        &mut helper,
+                        &mut client,
+                        &mut streams,
+                        &mut backoff_deadline,
+                        &internal_tx,
+                    )
+                    .await;
+                    should_sample_memory = true;
+                }
+
                 if should_sample_memory {
                     sample_and_emit_memory(
                         machine.status.is_running(),
-                        managed_core.as_ref(),
+                        active_core_pid(managed_core.as_ref(), &helper),
                         streams.as_ref(),
                         &mut last_emitted_memory,
                         &emit,
@@ -559,6 +620,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                     mode,
                     &emit,
                     &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
                     &mut client,
                     &mut streams,
                     &mut backoff_deadline,
@@ -566,7 +629,34 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                 ).await;
                 sample_and_emit_memory(
                     machine.status.is_running(),
-                    managed_core.as_ref(),
+                    active_core_pid(managed_core.as_ref(), &helper),
+                    streams.as_ref(),
+                    &mut last_emitted_memory,
+                    &emit,
+                );
+            }
+            Some(helper_msg) = helper.rx.recv() => {
+                handle_helper_async_msg(
+                    helper_msg,
+                    &dirs,
+                    &store,
+                    &settings,
+                    active_port,
+                    mode,
+                    &mut machine,
+                    &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
+                    &mut client,
+                    &mut streams,
+                    &mut backoff_deadline,
+                    &internal_tx,
+                    &emit,
+                )
+                .await;
+                sample_and_emit_memory(
+                    machine.status.is_running(),
+                    active_core_pid(managed_core.as_ref(), &helper),
                     streams.as_ref(),
                     &mut last_emitted_memory,
                     &emit,
@@ -583,6 +673,8 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
                     mode,
                     &mut machine,
                     &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
                     &mut client,
                     &mut streams,
                     &mut delay_cancel,
@@ -601,12 +693,13 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     }
 
     if !already_torn_down {
-        // Strict §7.3 teardown order: restore system proxy -> stop core -> exit.
+        // Strict §7.3 teardown order: restore system proxy -> drop streams -> stop core (user or helper) -> exit.
         teardown_core_and_proxy(
             &mut sysproxy_coord,
             active_port,
             &mut machine,
             &mut managed_core,
+            &mut helper,
             &mut streams,
             &mut delay_cancel,
         )
@@ -614,11 +707,15 @@ async fn run_backend_with_sysproxy<B: SystemProxyBackend + 'static>(
     }
 }
 
-async fn teardown_core_and_proxy<B: SystemProxyBackend + 'static>(
+async fn teardown_core_and_proxy<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+>(
     sysproxy_coord: &mut SysproxyCoordinator<B>,
     active_port: Port,
     machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
+    helper: &mut HelperBridge<H>,
     streams: &mut Option<ActiveStreams>,
     delay_cancel: &mut Option<CancellationToken>,
 ) {
@@ -634,11 +731,25 @@ async fn teardown_core_and_proxy<B: SystemProxyBackend + 'static>(
     if let Some(mut core) = managed_core.take() {
         core.stop_gracefully().await;
     }
+    if (machine.status.is_under_helper() || helper.core_pid.is_some())
+        && let Some(hc) = helper.client()
+    {
+        let _ = hc.with_timeout(Duration::from_secs(6)).stop_core().await;
+        helper.core_pid = None;
+        helper.tun_status = TunStatus::Off;
+    }
     let _ = machine.step(CoreEvent::StopRequested);
 }
 
+fn active_core_pid<H: HelperServiceInstaller + 'static>(
+    managed_core: Option<&ManagedCore>,
+    helper: &HelperBridge<H>,
+) -> Option<u32> {
+    managed_core.and_then(ManagedCore::pid).or(helper.core_pid)
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn execute_effects(
+async fn execute_effects<H: HelperServiceInstaller + 'static>(
     effects: Vec<CoreEffect>,
     dirs: &AppDirs,
     store: &CoreStore,
@@ -646,6 +757,8 @@ async fn execute_effects(
     mode: OutboundMode,
     emit: &Arc<Emitter>,
     managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut Option<ActiveStreams>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
@@ -654,21 +767,39 @@ async fn execute_effects(
     for effect in effects {
         match effect {
             CoreEffect::ReapStalePid => {
-                reap_stale_pid(dirs);
+                if !helper.should_supervise_under_helper() {
+                    reap_stale_pid(dirs);
+                }
             }
             CoreEffect::SpawnCore => {
-                if let Err(err) =
-                    prepare_and_spawn_core(dirs, store, settings, mode, managed_core, client).await
+                match prepare_and_spawn_core(
+                    dirs,
+                    store,
+                    settings,
+                    mode,
+                    managed_core,
+                    helper,
+                    client,
+                    emit,
+                )
+                .await
                 {
-                    let _ = internal_tx
-                        .send(CoreEvent::HealthCheckFailed { reason: err })
-                        .await;
+                    Ok(under_helper) => {
+                        *pending_under_helper = under_helper;
+                    }
+                    Err(err) => {
+                        *pending_under_helper = false;
+                        let _ = internal_tx
+                            .send(CoreEvent::HealthCheckFailed { reason: err })
+                            .await;
+                    }
                 }
             }
             CoreEffect::StartHealthCheck => {
                 if let Some(c) = client.clone() {
                     let port = settings.mixed_port.get();
-                    let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+                    let under_helper = *pending_under_helper;
+                    let pid = active_core_pid(managed_core.as_ref(), helper);
                     let tx = internal_tx.clone();
                     tokio::spawn(async move {
                         match health_check(&c, port, Duration::from_secs(5)).await {
@@ -682,7 +813,7 @@ async fn execute_effects(
                                         version,
                                         pid,
                                         started_at_unix: started,
-                                        under_helper: false,
+                                        under_helper,
                                     })
                                     .await;
                             }
@@ -704,6 +835,16 @@ async fn execute_effects(
             CoreEffect::StopCore => {
                 if let Some(mut core) = managed_core.take() {
                     core.stop_gracefully().await;
+                }
+                if helper.core_pid.is_some()
+                    && let Some(hc) = helper.client()
+                {
+                    let _ = hc.with_timeout(Duration::from_secs(6)).stop_core().await;
+                    helper.core_pid = None;
+                    if helper.tun_status.is_active() {
+                        helper.tun_status = TunStatus::Off;
+                        emit.send(BackendEvent::Tun(TunStatus::Off));
+                    }
                 }
             }
             CoreEffect::DisconnectStreams => {
@@ -742,6 +883,7 @@ async fn execute_effects(
                     &target_version,
                     emit,
                     managed_core,
+                    helper,
                     client,
                     streams,
                     internal_tx,
@@ -749,7 +891,9 @@ async fn execute_effects(
                 .await;
             }
             CoreEffect::SpawnPreviousCore => {
-                if let Err(err) = store.rollback() {
+                if !helper.should_supervise_under_helper()
+                    && let Err(err) = store.rollback()
+                {
                     let _ = internal_tx
                         .send(CoreEvent::RollbackFailed {
                             reason: err.to_string(),
@@ -757,22 +901,32 @@ async fn execute_effects(
                         .await;
                     continue;
                 }
-                match prepare_and_spawn_core(dirs, store, settings, mode, managed_core, client)
-                    .await
+                match prepare_and_spawn_core(
+                    dirs,
+                    store,
+                    settings,
+                    mode,
+                    managed_core,
+                    helper,
+                    client,
+                    emit,
+                )
+                .await
                 {
-                    Ok(()) => {
+                    Ok(under_helper) => {
+                        *pending_under_helper = under_helper;
                         if let Some(c) = client.as_ref() {
                             match health_check(c, settings.mixed_port.get(), Duration::from_secs(5))
                                 .await
                             {
                                 Ok(ver) => {
-                                    let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+                                    let pid = active_core_pid(managed_core.as_ref(), helper);
                                     let _ = internal_tx
                                         .send(CoreEvent::RollbackSucceeded {
                                             version: ver,
                                             pid,
                                             started_at_unix: unix_now(),
-                                            under_helper: false,
+                                            under_helper,
                                         })
                                         .await;
                                 }
@@ -800,40 +954,172 @@ async fn execute_effects(
     }
 }
 
-async fn prepare_and_spawn_core(
+#[allow(clippy::too_many_arguments)]
+async fn prepare_and_spawn_core<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
     mode: OutboundMode,
     managed_core: &mut Option<ManagedCore>,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    emit: &Arc<Emitter>,
+) -> Result<bool, String> {
+    dirs.ensure_layout().map_err(|e| e.to_string())?;
+    let secret = ensure_secret_file(dirs).map_err(|e| e.to_string())?;
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+
+    if helper.should_supervise_under_helper()
+        && let Some(hc) = helper.client()
+    {
+        // Stop any stray user-mode process before handing off to helper.
+        if let Some(mut old) = managed_core.take() {
+            old.stop_gracefully().await;
+        }
+        let tun_req = helper.tun_desired;
+        let yaml = build_runtime_config(settings, mode, tun_req, active_sub_yaml.as_deref())
+            .map_err(|e| e.to_string())?;
+        match hc
+            .apply_core(
+                yaml.clone(),
+                tun_req,
+                &dirs.control_sock,
+                &dirs.secret_file,
+                &dirs.home_dir,
+            )
+            .await
+        {
+            Ok(status) => {
+                let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+                helper.core_pid = status.core_pid;
+                helper.consecutive_probe_failures = 0;
+                let next_tun = if status.tun_enabled {
+                    TunStatus::Running
+                } else {
+                    TunStatus::Off
+                };
+                if helper.tun_status != next_tun {
+                    helper.tun_status = next_tun.clone();
+                    emit.send(BackendEvent::Tun(next_tun));
+                }
+                *client = Some(make_core_client(dirs, secret));
+                return Ok(true);
+            }
+            Err(HelperClientError::VersionMismatch {
+                installed,
+                expected,
+            }) => {
+                helper.service_state = HelperServiceState::VersionMismatch {
+                    installed,
+                    expected,
+                };
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::HelperVersionMismatch {
+                    installed,
+                    expected,
+                };
+                helper.core_pid = None;
+                emit.send(BackendEvent::HelperService(helper.service_state));
+                emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+                // Fall through to user-mode ManagedCore so proxy remains available.
+            }
+            Err(HelperClientError::Remote { code, message })
+                if tun_req && (code == "tun_blocked" || code == "tun_apply_failed") =>
+            {
+                helper.tun_desired = false;
+                helper.tun_status = if code == "tun_blocked" {
+                    TunStatus::BlockedByOther {
+                        reason: message.clone(),
+                    }
+                } else {
+                    TunStatus::Off
+                };
+                emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+                emit.toast(ToastLevel::Error, "恢复 TUN 模式失败", Some(message));
+                let fallback_yaml =
+                    build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
+                        .map_err(|e| e.to_string())?;
+                let st = hc
+                    .apply_core(
+                        fallback_yaml.clone(),
+                        false,
+                        &dirs.control_sock,
+                        &dirs.secret_file,
+                        &dirs.home_dir,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ = atomic_write_private(&dirs.config_yaml, fallback_yaml.as_bytes());
+                helper.core_pid = st.core_pid;
+                *client = Some(make_core_client(dirs, secret));
+                return Ok(true);
+            }
+            Err(err) if err.is_unavailable() && helper.is_permanently_absent_on_host() => {
+                warn!(error = %err, "helper removed externally; falling back to user-mode core");
+                helper.service_state = HelperServiceState::NotInstalled;
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::Off;
+                helper.core_pid = None;
+                emit.send(BackendEvent::HelperService(helper.service_state));
+                emit.send(BackendEvent::Tun(TunStatus::Off));
+                // Fall through to user-mode ManagedCore so connectivity recovers automatically.
+            }
+            Err(err) => {
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    spawn_user_mode_core(
+        dirs,
+        store,
+        settings,
+        mode,
+        active_sub_yaml.as_deref(),
+        secret,
+        managed_core,
+        client,
+    )
+    .await?;
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_user_mode_core(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    active_sub_yaml: Option<&str>,
+    secret: String,
+    managed_core: &mut Option<ManagedCore>,
     client: &mut Option<CoreClient>,
 ) -> Result<(), String> {
-    dirs.ensure_layout().map_err(|e| e.to_string())?;
     let binary = store.resolve_binary().map_err(|e| e.to_string())?;
-
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
-    let yaml = build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
-        .map_err(|e| e.to_string())?;
+    let yaml =
+        build_runtime_config(settings, mode, false, active_sub_yaml).map_err(|e| e.to_string())?;
     atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
 
     validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
         .await
         .map_err(|e| e.to_string())?;
 
-    let secret = ensure_secret_file(dirs).map_err(|e| e.to_string())?;
     let core = ManagedCore::spawn(&binary, dirs).map_err(|e| e.to_string())?;
     *managed_core = Some(core);
+    *client = Some(make_core_client(dirs, secret));
+    Ok(())
+}
 
+fn make_core_client(dirs: &AppDirs, secret: String) -> CoreClient {
     #[cfg(unix)]
     let endpoint = ControlEndpoint::Unix(dirs.control_sock.clone());
     #[cfg(not(unix))]
     let endpoint = ControlEndpoint::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 19090)));
-    *client = Some(CoreClient::new(endpoint, Some(secret)));
-    Ok(())
+    CoreClient::new(endpoint, Some(secret))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_upgrade_flow(
+async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
@@ -841,6 +1127,7 @@ async fn run_upgrade_flow(
     target_version: &str,
     emit: &Arc<Emitter>,
     managed_core: &mut Option<ManagedCore>,
+    helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut Option<ActiveStreams>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -935,7 +1222,81 @@ async fn run_upgrade_flow(
         return;
     }
 
-    // Step 5-7: stop old core, start new core on identical port, health check within 5s.
+    if helper.should_supervise_under_helper()
+        && let Some(hc) = helper.client()
+    {
+        let archive_path = store.archive_path_for_version(&asset.version, &asset.archive_name);
+        if let Err(e) = hc
+            .install_core_archive(
+                asset.version.clone(),
+                &archive_path,
+                expected_sha.clone(),
+                Some(settings.mixed_port.get()),
+            )
+            .await
+        {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: format!("特权助手校验新内核归档失败：{e}"),
+                })
+                .await;
+            return;
+        }
+        *streams = None;
+        let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+        let yaml = match build_runtime_config(
+            settings,
+            mode,
+            helper.tun_desired,
+            active_sub_yaml.as_deref(),
+        ) {
+            Ok(y) => y,
+            Err(e) => {
+                let _ = internal_tx
+                    .send(CoreEvent::UpgradeFailed {
+                        reason: e.to_string(),
+                    })
+                    .await;
+                return;
+            }
+        };
+        match hc
+            .apply_core(
+                yaml.clone(),
+                helper.tun_desired,
+                &dirs.control_sock,
+                &dirs.secret_file,
+                &dirs.home_dir,
+            )
+            .await
+        {
+            Ok(status) => {
+                let _ = store.commit_version(&asset.version, &expected_sha);
+                let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+                helper.core_pid = status.core_pid;
+                let ver = status.core_version.unwrap_or(asset.version);
+                emit.toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
+                let _ = internal_tx
+                    .send(CoreEvent::UpgradeSucceeded {
+                        version: ver,
+                        pid: status.core_pid,
+                        started_at_unix: unix_now(),
+                        under_helper: true,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = internal_tx
+                    .send(CoreEvent::UpgradeFailed {
+                        reason: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+        return;
+    }
+
+    // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
     *streams = None;
     if let Some(mut old) = managed_core.take() {
         old.stop_gracefully().await;
@@ -989,7 +1350,7 @@ async fn run_upgrade_flow(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_command<B: SystemProxyBackend + 'static>(
+async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstaller + 'static>(
     cmd: UiCommand,
     dirs: &AppDirs,
     store: &CoreStore,
@@ -1000,6 +1361,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
     mode: &mut OutboundMode,
     machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut Option<ActiveStreams>,
     delay_cancel: &mut Option<CancellationToken>,
@@ -1031,12 +1394,45 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
             sysproxy_coord.request_force_takeover(active_port.get());
         }
         UiCommand::ToggleTun => {
-            emit.send(BackendEvent::Tun(TunStatus::Off));
-            emit.toast(
-                ToastLevel::Info,
-                "TUN 模式需要安装特权助手",
-                Some("请通过 SMAppService 授权安装 meowoo-helper 后再开启 TUN；普通用户进程不会主动调用 sudo。".into()),
-            );
+            handle_toggle_tun(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                managed_core,
+                pending_under_helper,
+                helper,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+                emit,
+            )
+            .await;
+        }
+        UiCommand::InstallHelper => {
+            handle_install_helper(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                managed_core,
+                pending_under_helper,
+                helper,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+                emit,
+            )
+            .await;
+        }
+        UiCommand::UninstallHelper => {
+            handle_uninstall_helper(dirs, helper, emit);
         }
         UiCommand::SelectProxy { group, node } => {
             if let Some(c) = client.as_ref() {
@@ -1222,7 +1618,9 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 *mode,
                 new_port,
                 old_port,
+                machine,
                 managed_core,
+                helper,
                 client,
                 streams,
                 emit,
@@ -1262,8 +1660,18 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
         UiCommand::SetAllowLan(v) => {
             let prev = settings.allow_lan;
             settings.allow_lan = v;
-            if !apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
-                .await
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                emit,
+            )
+            .await
             {
                 settings.allow_lan = prev;
                 if let Some(c) = client.as_ref()
@@ -1276,8 +1684,18 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
         UiCommand::SetDnsMode(m) => {
             let prev = settings.dns_mode;
             settings.dns_mode = m;
-            if !apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
-                .await
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                emit,
+            )
+            .await
             {
                 settings.dns_mode = prev;
             }
@@ -1285,8 +1703,18 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
         UiCommand::SetDnsUpstream(up) => {
             let prev = settings.dns_upstream.clone();
             settings.dns_upstream = up;
-            if !apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
-                .await
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                emit,
+            )
+            .await
             {
                 settings.dns_upstream = prev;
             }
@@ -1325,6 +1753,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 *mode,
                 machine,
                 managed_core,
+                pending_under_helper,
+                helper,
                 client,
                 streams,
                 delay_cancel,
@@ -1351,6 +1781,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                     *mode,
                     machine,
                     managed_core,
+                    pending_under_helper,
+                    helper,
                     client,
                     streams,
                     delay_cancel,
@@ -1406,6 +1838,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 *mode,
                 emit,
                 managed_core,
+                pending_under_helper,
+                helper,
                 client,
                 streams,
                 backoff_deadline,
@@ -1414,7 +1848,18 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
             .await;
         }
         UiCommand::ReloadConfig => {
-            if apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit).await
+            if apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                emit,
+            )
+            .await
             {
                 emit.toast(ToastLevel::Success, "配置已重新载入", None);
             }
@@ -1492,6 +1937,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 settings,
                 *active_port,
                 *mode,
+                machine,
+                helper,
                 client,
                 delay_cancel,
                 emit,
@@ -1573,6 +2020,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 settings,
                 *active_port,
                 *mode,
+                machine,
+                helper,
                 client,
                 delay_cancel,
                 emit,
@@ -1636,6 +2085,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 settings,
                 *active_port,
                 *mode,
+                machine,
+                helper,
                 client,
                 delay_cancel,
                 emit,
@@ -1657,7 +2108,18 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 return;
             }
             settings.active_subscription_id = Some(id);
-            if apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit).await
+            if apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                emit,
+            )
+            .await
             {
                 emit.send(BackendEvent::Subscriptions(
                     settings.subscriptions.clone(),
@@ -1719,6 +2181,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                             settings,
                             *active_port,
                             *mode,
+                            machine,
+                            helper,
                             client,
                             emit,
                         )
@@ -1745,8 +2209,18 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 settings.active_subscription_id.clone(),
             ));
             if was_active {
-                if apply_settings_change(dirs, store, settings, *active_port, *mode, client, emit)
-                    .await
+                if apply_settings_change(
+                    dirs,
+                    store,
+                    settings,
+                    *active_port,
+                    *mode,
+                    machine,
+                    helper,
+                    client,
+                    emit,
+                )
+                .await
                 {
                     emit.toast(ToastLevel::Success, "已删除订阅", None);
                 }
@@ -1767,6 +2241,8 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
                 *mode,
                 emit,
                 managed_core,
+                pending_under_helper,
+                helper,
                 client,
                 streams,
                 backoff_deadline,
@@ -1786,7 +2262,10 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_app_update_internal<B: SystemProxyBackend + 'static>(
+async fn handle_app_update_internal<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+>(
     msg: AppUpdateInternalMsg,
     dirs: &AppDirs,
     store: &CoreStore,
@@ -1796,6 +2275,8 @@ async fn handle_app_update_internal<B: SystemProxyBackend + 'static>(
     mode: OutboundMode,
     machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut Option<ActiveStreams>,
     delay_cancel: &mut Option<CancellationToken>,
@@ -1816,6 +2297,8 @@ async fn handle_app_update_internal<B: SystemProxyBackend + 'static>(
                 mode,
                 machine,
                 managed_core,
+                pending_under_helper,
+                helper,
                 client,
                 streams,
                 delay_cancel,
@@ -1851,6 +2334,8 @@ async fn handle_app_update_internal<B: SystemProxyBackend + 'static>(
                 mode,
                 machine,
                 managed_core,
+                pending_under_helper,
+                helper,
                 client,
                 streams,
                 delay_cancel,
@@ -1895,6 +2380,8 @@ async fn handle_app_update_internal<B: SystemProxyBackend + 'static>(
                 mode,
                 machine,
                 managed_core,
+                pending_under_helper,
+                helper,
                 client,
                 streams,
                 delay_cancel,
@@ -1920,7 +2407,7 @@ async fn handle_app_update_internal<B: SystemProxyBackend + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn step_app_update<B: SystemProxyBackend + 'static>(
+async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstaller + 'static>(
     event: AppUpdateEvent,
     dirs: &AppDirs,
     store: &CoreStore,
@@ -1930,6 +2417,8 @@ async fn step_app_update<B: SystemProxyBackend + 'static>(
     mode: OutboundMode,
     machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut Option<ActiveStreams>,
     delay_cancel: &mut Option<CancellationToken>,
@@ -2196,6 +2685,7 @@ async fn step_app_update<B: SystemProxyBackend + 'static>(
                     active_port,
                     machine,
                     managed_core,
+                    helper,
                     streams,
                     delay_cancel,
                 )
@@ -2230,6 +2720,8 @@ async fn step_app_update<B: SystemProxyBackend + 'static>(
                         mode,
                         emit,
                         managed_core,
+                        pending_under_helper,
+                        helper,
                         client,
                         streams,
                         backoff_deadline,
@@ -2902,13 +3394,15 @@ fn spawn_group_delay_test(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn commit_new_subscription(
+async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
     meta: SubscriptionMeta,
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &mut AppSettings,
     active_port: Port,
     mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
     delay_cancel: &mut Option<CancellationToken>,
     emit: &Arc<Emitter>,
@@ -2918,8 +3412,18 @@ async fn commit_new_subscription(
     let prev_active = settings.active_subscription_id.clone();
     settings.subscriptions.push(meta);
     settings.active_subscription_id = Some(id.clone());
-    if let Some(proxies) =
-        apply_settings_change_inner(dirs, store, settings, active_port, mode, client, emit).await
+    if let Some(proxies) = apply_settings_change_inner(
+        dirs,
+        store,
+        settings,
+        active_port,
+        mode,
+        machine,
+        helper,
+        client,
+        emit,
+    )
+    .await
     {
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
@@ -2983,24 +3487,85 @@ async fn validate_candidate_profile(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn restart_core_on_port(
+async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
     mode: OutboundMode,
     new_port: Port,
     old_port: Port,
+    machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
+    helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut Option<ActiveStreams>,
     emit: &Arc<Emitter>,
 ) -> Result<(), String> {
-    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
     let eff_new = effective_settings(settings, new_port);
-    let new_yaml = build_runtime_config(&eff_new, mode, false, active_sub_yaml.as_deref())
+    let tun_req = machine.status.is_under_helper() && helper.tun_desired;
+    let new_yaml = build_runtime_config(&eff_new, mode, tun_req, active_sub_yaml.as_deref())
         .map_err(|e| e.to_string())?;
+    let prev_yaml = std::fs::read_to_string(&dirs.config_yaml).ok();
 
+    if machine.status.is_under_helper()
+        && let Some(hc) = helper.client()
+    {
+        *streams = None;
+        match hc
+            .apply_core(
+                new_yaml.clone(),
+                tun_req,
+                &dirs.control_sock,
+                &dirs.secret_file,
+                &dirs.home_dir,
+            )
+            .await
+        {
+            Ok(status) => {
+                let _ = atomic_write_private(&dirs.config_yaml, new_yaml.as_bytes());
+                helper.core_pid = status.core_pid;
+                if let Some(c) = client.as_ref() {
+                    let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
+                    let _ = machine.step(CoreEvent::SupervisionTransferred {
+                        version: ver,
+                        pid: status.core_pid,
+                        started_at_unix: unix_now(),
+                        under_helper: true,
+                    });
+                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                let rollback_yaml = prev_yaml.unwrap_or_else(|| {
+                    let eff_old = effective_settings(settings, old_port);
+                    build_runtime_config(&eff_old, mode, tun_req, active_sub_yaml.as_deref())
+                        .unwrap_or_default()
+                });
+                if let Ok(st) = hc
+                    .apply_core(
+                        rollback_yaml.clone(),
+                        tun_req,
+                        &dirs.control_sock,
+                        &dirs.secret_file,
+                        &dirs.home_dir,
+                    )
+                    .await
+                {
+                    let _ = atomic_write_private(&dirs.config_yaml, rollback_yaml.as_bytes());
+                    helper.core_pid = st.core_pid;
+                    if let Some(c) = client.as_ref() {
+                        *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+                    }
+                }
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let candidate_path = dirs.root.join("config.candidate.yaml");
     atomic_write_private(&candidate_path, new_yaml.as_bytes()).map_err(|e| e.to_string())?;
     if let Err(e) = validate_config(&binary, &dirs.home_dir, &candidate_path).await {
@@ -3008,8 +3573,6 @@ async fn restart_core_on_port(
         return Err(e.to_string());
     }
     let _ = std::fs::remove_file(&candidate_path);
-
-    let prev_yaml = std::fs::read_to_string(&dirs.config_yaml).ok();
 
     *streams = None;
     if let Some(mut old_core) = managed_core.take() {
@@ -3025,7 +3588,6 @@ async fn restart_core_on_port(
             if let Some(c) = client.as_ref() {
                 healthy = health_check(c, new_port.get(), Duration::from_secs(5))
                     .await
-                    .map(|_| ())
                     .map_err(|e| e.to_string());
             }
         }
@@ -3034,58 +3596,85 @@ async fn restart_core_on_port(
         }
     }
 
-    if let Err(err) = healthy {
-        // Roll back to previous config and restart on `old_port`.
-        if let Some(mut bad) = managed_core.take() {
-            bad.stop_gracefully().await;
-        }
-        let rollback_yaml = prev_yaml.unwrap_or_else(|| {
-            let eff_old = effective_settings(settings, old_port);
-            build_runtime_config(&eff_old, mode, false, active_sub_yaml.as_deref())
-                .unwrap_or_default()
-        });
-        let _ = atomic_write_private(&dirs.config_yaml, rollback_yaml.as_bytes());
-        if let Ok(restored) = ManagedCore::spawn(&binary, dirs) {
-            *managed_core = Some(restored);
-            if let Some(c) = client.as_ref() {
-                let _ = health_check(c, old_port.get(), Duration::from_secs(5)).await;
-                *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+    let live_ver = match healthy {
+        Ok(v) => v,
+        Err(err) => {
+            // Roll back to previous config and restart on `old_port`.
+            if let Some(mut bad) = managed_core.take() {
+                bad.stop_gracefully().await;
             }
+            let rollback_yaml = prev_yaml.unwrap_or_else(|| {
+                let eff_old = effective_settings(settings, old_port);
+                build_runtime_config(&eff_old, mode, false, active_sub_yaml.as_deref())
+                    .unwrap_or_default()
+            });
+            let _ = atomic_write_private(&dirs.config_yaml, rollback_yaml.as_bytes());
+            if let Ok(restored) = ManagedCore::spawn(&binary, dirs) {
+                *managed_core = Some(restored);
+                if let Some(c) = client.as_ref() {
+                    let _ = health_check(c, old_port.get(), Duration::from_secs(5)).await;
+                    *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+                }
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
+    let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+    let _ = machine.step(CoreEvent::SupervisionTransferred {
+        version: live_ver,
+        pid,
+        started_at_unix: unix_now(),
+        under_helper: false,
+    });
+    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
     if let Some(c) = client.as_ref() {
         *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
     }
     Ok(())
 }
 
-async fn apply_settings_change(
+#[allow(clippy::too_many_arguments)]
+async fn apply_settings_change<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
     active_port: Port,
     mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
     emit: &Arc<Emitter>,
 ) -> bool {
-    apply_settings_change_inner(dirs, store, settings, active_port, mode, client, emit)
-        .await
-        .is_some()
+    apply_settings_change_inner(
+        dirs,
+        store,
+        settings,
+        active_port,
+        mode,
+        machine,
+        helper,
+        client,
+        emit,
+    )
+    .await
+    .is_some()
 }
 
-async fn apply_settings_change_inner(
+#[allow(clippy::too_many_arguments)]
+async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
     active_port: Port,
     mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
     emit: &Arc<Emitter>,
 ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
     let eff = effective_settings(settings, active_port);
-    if let Err(err) = hot_apply_config(dirs, store, &eff, mode, client).await {
+    if let Err(err) = hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
         emit.toast(ToastLevel::Error, "应用配置失败（已保留旧配置）", Some(err));
         return None;
     }
@@ -3098,18 +3687,39 @@ async fn apply_settings_change_inner(
     Some(proxies)
 }
 
-async fn hot_apply_config(
+async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
     mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
 ) -> Result<(), String> {
-    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
-    let yaml = build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
+    let tun_req = machine.status.is_under_helper() && helper.tun_desired;
+    let yaml = build_runtime_config(settings, mode, tun_req, active_sub_yaml.as_deref())
         .map_err(|e| e.to_string())?;
 
+    if machine.status.is_under_helper()
+        && let Some(hc) = helper.client()
+    {
+        let status = hc
+            .apply_core(
+                yaml.clone(),
+                tun_req,
+                &dirs.control_sock,
+                &dirs.secret_file,
+                &dirs.home_dir,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        helper.core_pid = status.core_pid;
+        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let candidate_path = dirs.root.join("config.candidate.yaml");
     atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
     if let Err(e) = validate_config(&binary, &dirs.home_dir, &candidate_path).await {
@@ -3125,6 +3735,965 @@ async fn hot_apply_config(
     }
     atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+async fn supervise_helper_core<H: HelperServiceInstaller + 'static>(
+    helper: &mut HelperBridge<H>,
+    emit: &Arc<Emitter>,
+) -> Option<String> {
+    let hc = helper.client()?;
+    match hc.with_timeout(Duration::from_secs(2)).status().await {
+        Ok(status) => {
+            helper.consecutive_probe_failures = 0;
+            if !status.core_running {
+                helper.core_pid = None;
+                if helper.tun_status.is_active() {
+                    helper.tun_status = TunStatus::Off;
+                    emit.send(BackendEvent::Tun(TunStatus::Off));
+                }
+                return Some("特权助手托管的内核进程意外退出".into());
+            }
+            helper.core_pid = status.core_pid;
+            if helper.tun_status.is_active() && !status.tun_enabled {
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::Off;
+                emit.send(BackendEvent::Tun(TunStatus::Off));
+            }
+            None
+        }
+        Err(HelperClientError::VersionMismatch {
+            installed,
+            expected,
+        }) => {
+            helper.service_state = HelperServiceState::VersionMismatch {
+                installed,
+                expected,
+            };
+            helper.tun_desired = false;
+            helper.tun_status = TunStatus::HelperVersionMismatch {
+                installed,
+                expected,
+            };
+            emit.send(BackendEvent::HelperService(helper.service_state));
+            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            None
+        }
+        Err(err) => {
+            helper.consecutive_probe_failures = helper.consecutive_probe_failures.saturating_add(1);
+            if helper.consecutive_probe_failures >= 2 {
+                helper.consecutive_probe_failures = 0;
+                helper.core_pid = None;
+                if helper.tun_status.is_active() {
+                    helper.tun_status = TunStatus::Off;
+                    emit.send(BackendEvent::Tun(TunStatus::Off));
+                }
+                warn!(error = %err, "privileged helper connection lost; triggering recovery");
+                return Some(format!("特权助手连接异常断开：{err}"));
+            }
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    if helper.op_in_flight {
+        emit.toast(
+            ToastLevel::Info,
+            "特权助手操作正在进行中",
+            Some("请等待当前安装或卸载完成。".into()),
+        );
+        return;
+    }
+    if let HelperEndpointPolicy::DisabledForIsolation { reason } = helper.policy {
+        helper.tun_status = TunStatus::Off;
+        emit.send(BackendEvent::Tun(TunStatus::Off));
+        emit.toast(
+            ToastLevel::Info,
+            "当前为隔离运行模式，未连接宿主机特权助手",
+            Some(format!(
+                "{reason}；如需在开发或测试中启用 TUN 助手，请设置 MEOWOO_HELPER_SOCKET。"
+            )),
+        );
+        return;
+    }
+
+    // Turning TUN OFF when already running: hot-reload `tun.enable: false` via helper without
+    // restarting the core, dropping active ports, or uninstalling the helper.
+    if helper.tun_status.is_active() || helper.tun_desired {
+        let Some(hc) = helper.client() else {
+            helper.tun_desired = false;
+            helper.tun_status = TunStatus::Off;
+            emit.send(BackendEvent::Tun(TunStatus::Off));
+            return;
+        };
+        let eff = effective_settings(settings, active_port);
+        let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+        let yaml = match build_runtime_config(&eff, mode, false, active_sub_yaml.as_deref()) {
+            Ok(y) => y,
+            Err(e) => {
+                emit.toast(ToastLevel::Error, "关闭 TUN 失败", Some(e.to_string()));
+                return;
+            }
+        };
+        match hc
+            .apply_core(
+                yaml.clone(),
+                false,
+                &dirs.control_sock,
+                &dirs.secret_file,
+                &dirs.home_dir,
+            )
+            .await
+        {
+            Ok(status) => {
+                let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::Off;
+                helper.core_pid = status.core_pid;
+                emit.send(BackendEvent::Tun(TunStatus::Off));
+                if let Some(c) = client.as_ref()
+                    && let Ok(cfg) = c.configs().await
+                {
+                    emit.send(BackendEvent::Config(cfg));
+                }
+                emit.toast(
+                    ToastLevel::Info,
+                    "TUN 模式已关闭",
+                    Some("已通过特权助手热重载配置并自动恢复路由与 DNS。".into()),
+                );
+            }
+            Err(HelperClientError::VersionMismatch {
+                installed,
+                expected,
+            }) => {
+                helper.service_state = HelperServiceState::VersionMismatch {
+                    installed,
+                    expected,
+                };
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::HelperVersionMismatch {
+                    installed,
+                    expected,
+                };
+                emit.send(BackendEvent::HelperService(helper.service_state));
+                emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            }
+            Err(err) if err.is_unavailable() => {
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::Off;
+                helper.core_pid = None;
+                emit.send(BackendEvent::Tun(TunStatus::Off));
+                let fx = machine.step(CoreEvent::ProcessExited {
+                    code: None,
+                    reason: format!("关闭 TUN 时特权助手断开：{err}"),
+                });
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                execute_effects(
+                    fx,
+                    dirs,
+                    store,
+                    &eff,
+                    mode,
+                    emit,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                )
+                .await;
+            }
+            Err(err) => {
+                emit.toast(ToastLevel::Error, "关闭 TUN 失败", Some(err.to_string()));
+            }
+        }
+        return;
+    }
+
+    // Turning TUN ON: probe helper first.
+    let Some(hc) = helper.client() else {
+        return;
+    };
+    match hc.clone().with_timeout(Duration::from_secs(2)).ping().await {
+        Ok(_status) => {
+            helper.service_state = HelperServiceState::Installed;
+            emit.send(BackendEvent::HelperService(HelperServiceState::Installed));
+            if machine.status.is_under_helper() {
+                // Already supervised by helper: seamless hot-reload `tun.enable: true`.
+                let eff = effective_settings(settings, active_port);
+                let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+                let yaml = match build_runtime_config(&eff, mode, true, active_sub_yaml.as_deref())
+                {
+                    Ok(y) => y,
+                    Err(e) => {
+                        emit.toast(ToastLevel::Error, "生成 TUN 配置失败", Some(e.to_string()));
+                        return;
+                    }
+                };
+                match hc
+                    .apply_core(
+                        yaml.clone(),
+                        true,
+                        &dirs.control_sock,
+                        &dirs.secret_file,
+                        &dirs.home_dir,
+                    )
+                    .await
+                {
+                    Ok(st) => {
+                        let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+                        helper.tun_desired = true;
+                        helper.tun_status = TunStatus::Running;
+                        helper.core_pid = st.core_pid;
+                        emit.send(BackendEvent::Tun(TunStatus::Running));
+                        if let Some(c) = client.as_ref()
+                            && let Ok(cfg) = c.configs().await
+                        {
+                            emit.send(BackendEvent::Config(cfg));
+                        }
+                        emit.toast(ToastLevel::Success, "TUN 模式已开启", None);
+                    }
+                    Err(HelperClientError::Remote { code, message })
+                        if code == "tun_blocked" || code == "tun_apply_failed" =>
+                    {
+                        helper.tun_desired = false;
+                        helper.tun_status = TunStatus::BlockedByOther {
+                            reason: message.clone(),
+                        };
+                        emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+                        emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
+                    }
+                    Err(HelperClientError::VersionMismatch {
+                        installed,
+                        expected,
+                    }) => {
+                        helper.service_state = HelperServiceState::VersionMismatch {
+                            installed,
+                            expected,
+                        };
+                        helper.tun_desired = false;
+                        helper.tun_status = TunStatus::HelperVersionMismatch {
+                            installed,
+                            expected,
+                        };
+                        emit.send(BackendEvent::HelperService(helper.service_state));
+                        emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+                    }
+                    Err(err) => {
+                        helper.tun_desired = false;
+                        helper.tun_status = TunStatus::Off;
+                        emit.send(BackendEvent::Tun(TunStatus::Off));
+                        emit.toast(ToastLevel::Error, "开启 TUN 失败", Some(err.to_string()));
+                    }
+                }
+            } else {
+                migrate_core_to_helper(
+                    dirs,
+                    store,
+                    settings,
+                    active_port,
+                    mode,
+                    true,
+                    machine,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                    emit,
+                )
+                .await;
+            }
+        }
+        Err(HelperClientError::VersionMismatch {
+            installed,
+            expected,
+        }) => {
+            helper.service_state = HelperServiceState::VersionMismatch {
+                installed,
+                expected,
+            };
+            helper.tun_status = TunStatus::HelperVersionMismatch {
+                installed,
+                expected,
+            };
+            emit.send(BackendEvent::HelperService(helper.service_state));
+            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            if helper.can_run_installer() {
+                helper.spawn_install(dirs, store, true);
+                emit.send(BackendEvent::HelperService(helper.service_state));
+                emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            } else {
+                emit.toast(
+                    ToastLevel::Error,
+                    "特权助手协议版本不匹配",
+                    Some(format!(
+                        "已安装协议 v{installed}，当前需要 v{expected}；请在非隔离环境中升级修复特权助手。"
+                    )),
+                );
+            }
+        }
+        Err(err) if err.is_unavailable() => {
+            if helper.can_run_installer() {
+                helper.spawn_install(dirs, store, true);
+                emit.send(BackendEvent::HelperService(helper.service_state));
+                emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            } else {
+                helper.tun_status = TunStatus::Off;
+                emit.send(BackendEvent::Tun(TunStatus::Off));
+                emit.toast(
+                    ToastLevel::Error,
+                    "隔离测试特权助手未运行",
+                    Some(err.to_string()),
+                );
+            }
+        }
+        Err(err) => {
+            helper.tun_status = TunStatus::BlockedByOther {
+                reason: err.to_string(),
+            };
+            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            emit.toast(ToastLevel::Error, "无法连接特权助手", Some(err.to_string()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    if helper.op_in_flight {
+        emit.toast(
+            ToastLevel::Info,
+            "特权助手操作正在进行中",
+            Some("请等待当前安装或卸载完成。".into()),
+        );
+        return;
+    }
+    if !helper.can_run_installer() {
+        emit.toast(
+            ToastLevel::Info,
+            "当前隔离模式已禁用宿主机特权助手安装",
+            Some("开发或无头验证环境不会改动宿主机 /Library/LaunchDaemons。".into()),
+        );
+        return;
+    }
+    if let Some(hc) = helper.client()
+        && hc.with_timeout(Duration::from_secs(2)).ping().await.is_ok()
+    {
+        helper.service_state = HelperServiceState::Installed;
+        emit.send(BackendEvent::HelperService(HelperServiceState::Installed));
+        if !machine.status.is_under_helper() {
+            migrate_core_to_helper(
+                dirs,
+                store,
+                settings,
+                active_port,
+                mode,
+                helper.tun_desired,
+                machine,
+                managed_core,
+                pending_under_helper,
+                helper,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+                emit,
+            )
+            .await;
+        } else {
+            emit.toast(ToastLevel::Info, "特权助手已处于运行状态", None);
+        }
+        return;
+    }
+
+    helper.spawn_install(dirs, store, false);
+    emit.send(BackendEvent::HelperService(helper.service_state));
+    emit.send(BackendEvent::Tun(TunStatus::InstallingHelper));
+}
+
+fn handle_uninstall_helper<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    helper: &mut HelperBridge<H>,
+    emit: &Arc<Emitter>,
+) {
+    if helper.op_in_flight {
+        emit.toast(
+            ToastLevel::Info,
+            "特权助手操作正在进行中",
+            Some("请等待当前安装或卸载完成。".into()),
+        );
+        return;
+    }
+    if !helper.can_run_installer() {
+        emit.toast(
+            ToastLevel::Info,
+            "当前隔离模式已禁用宿主机特权助手卸载",
+            Some("开发或无头验证环境不会改动宿主机 /Library/LaunchDaemons。".into()),
+        );
+        return;
+    }
+    helper.spawn_uninstall(dirs);
+    emit.send(BackendEvent::HelperService(helper.service_state));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
+    msg: HelperAsyncMsg,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    helper.op_in_flight = false;
+    match msg {
+        HelperAsyncMsg::InstallFinished {
+            enable_tun_after,
+            result,
+        } => match result {
+            Ok(_status) => {
+                helper.service_state = HelperServiceState::Installed;
+                emit.send(BackendEvent::HelperService(HelperServiceState::Installed));
+                migrate_core_to_helper(
+                    dirs,
+                    store,
+                    settings,
+                    active_port,
+                    mode,
+                    enable_tun_after,
+                    machine,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                    emit,
+                )
+                .await;
+            }
+            Err(HelperOpError::UserCanceled) => {
+                let (svc, tun) = helper.probe().await;
+                emit.send(BackendEvent::HelperService(svc));
+                emit.send(BackendEvent::Tun(tun));
+                emit.toast(ToastLevel::Info, "已取消管理员授权", None);
+            }
+            Err(HelperOpError::VersionMismatch {
+                installed,
+                expected,
+            }) => {
+                helper.service_state = HelperServiceState::VersionMismatch {
+                    installed,
+                    expected,
+                };
+                helper.tun_status = TunStatus::HelperVersionMismatch {
+                    installed,
+                    expected,
+                };
+                emit.send(BackendEvent::HelperService(helper.service_state));
+                emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+                emit.toast(
+                    ToastLevel::Error,
+                    "特权助手版本不匹配",
+                    Some(format!("检测到协议 v{installed}，需要 v{expected}")),
+                );
+            }
+            Err(HelperOpError::Failed(detail)) => {
+                let (svc, tun) = helper.probe().await;
+                emit.send(BackendEvent::HelperService(svc));
+                emit.send(BackendEvent::Tun(tun));
+                emit.toast(ToastLevel::Error, "安装特权助手失败", Some(detail));
+            }
+        },
+        HelperAsyncMsg::UninstallFinished { result } => match result {
+            Ok(()) => {
+                helper.service_state = HelperServiceState::NotInstalled;
+                helper.tun_desired = false;
+                helper.tun_status = TunStatus::Off;
+                helper.core_pid = None;
+                emit.send(BackendEvent::HelperService(
+                    HelperServiceState::NotInstalled,
+                ));
+                emit.send(BackendEvent::Tun(TunStatus::Off));
+                migrate_core_to_user_mode(
+                    dirs,
+                    store,
+                    settings,
+                    active_port,
+                    mode,
+                    machine,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                    emit,
+                )
+                .await;
+            }
+            Err(HelperOpError::UserCanceled) => {
+                let (svc, tun) = helper.probe().await;
+                emit.send(BackendEvent::HelperService(svc));
+                emit.send(BackendEvent::Tun(tun));
+                emit.toast(ToastLevel::Info, "已取消卸载特权助手", None);
+            }
+            Err(HelperOpError::Failed(detail)) => {
+                let (svc, tun) = helper.probe().await;
+                emit.send(BackendEvent::HelperService(svc));
+                emit.send(BackendEvent::Tun(tun));
+                emit.toast(ToastLevel::Error, "卸载特权助手失败", Some(detail));
+            }
+            Err(HelperOpError::VersionMismatch {
+                installed,
+                expected,
+            }) => {
+                let (svc, tun) = helper.probe().await;
+                emit.send(BackendEvent::HelperService(svc));
+                emit.send(BackendEvent::Tun(tun));
+                emit.toast(
+                    ToastLevel::Error,
+                    "卸载特权助手失败",
+                    Some(format!("协议版本不匹配（v{installed} / v{expected}）")),
+                );
+            }
+        },
+    }
+}
+
+/// Transfers core supervision from user-mode `ManagedCore` to `meowoo-helper`.
+#[allow(clippy::too_many_arguments)]
+async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    enable_tun: bool,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    let Some(hc) = helper.client() else {
+        return;
+    };
+    let eff = effective_settings(settings, active_port);
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let Ok(secret) = ensure_secret_file(dirs) else {
+        emit.toast(
+            ToastLevel::Error,
+            "切换至特权助手失败",
+            Some("无法读写密钥文件".into()),
+        );
+        return;
+    };
+    let Ok(yaml) = build_runtime_config(&eff, mode, enable_tun, active_sub_yaml.as_deref()) else {
+        emit.toast(
+            ToastLevel::Error,
+            "切换至特权助手失败",
+            Some("生成配置失败".into()),
+        );
+        return;
+    };
+
+    // Release user-mode core before helper binds the same mixed port & control socket.
+    *streams = None;
+    if let Some(mut old) = managed_core.take() {
+        old.stop_gracefully().await;
+    }
+
+    match hc
+        .apply_core(
+            yaml.clone(),
+            enable_tun,
+            &dirs.control_sock,
+            &dirs.secret_file,
+            &dirs.home_dir,
+        )
+        .await
+    {
+        Ok(status) => {
+            let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+            helper.core_pid = status.core_pid;
+            helper.tun_desired = status.tun_enabled;
+            helper.tun_status = if status.tun_enabled {
+                TunStatus::Running
+            } else {
+                TunStatus::Off
+            };
+            helper.consecutive_probe_failures = 0;
+            *client = Some(make_core_client(dirs, secret));
+            let ver = status.core_version.unwrap_or_else(|| "0.30.0".into());
+
+            if machine.status.is_running() {
+                let fx = machine.step(CoreEvent::SupervisionTransferred {
+                    version: ver,
+                    pid: status.core_pid,
+                    started_at_unix: unix_now(),
+                    under_helper: true,
+                });
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                execute_effects(
+                    fx,
+                    dirs,
+                    store,
+                    &eff,
+                    mode,
+                    emit,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                )
+                .await;
+            } else {
+                let _ = machine.step(CoreEvent::StartRequested);
+                let fx = machine.step(CoreEvent::HealthCheckPassed {
+                    version: ver,
+                    pid: status.core_pid,
+                    started_at_unix: unix_now(),
+                    under_helper: true,
+                });
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                execute_effects(
+                    fx,
+                    dirs,
+                    store,
+                    &eff,
+                    mode,
+                    emit,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                )
+                .await;
+            }
+
+            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            if helper.tun_status.is_active() {
+                emit.toast(
+                    ToastLevel::Success,
+                    "特权助手已接管内核并开启 TUN 模式",
+                    None,
+                );
+            } else {
+                emit.toast(
+                    ToastLevel::Success,
+                    "特权助手已就绪",
+                    Some("内核已切换至特权助手统一托管，后续开关 TUN 将热重载且不断流。".into()),
+                );
+            }
+        }
+        Err(HelperClientError::Remote { code, message })
+            if enable_tun && (code == "tun_blocked" || code == "tun_apply_failed") =>
+        {
+            // Keep proxy running under helper with TUN off so the user stays online while seeing the reason.
+            helper.tun_desired = false;
+            helper.tun_status = TunStatus::BlockedByOther {
+                reason: message.clone(),
+            };
+            if let Ok(yaml_off) =
+                build_runtime_config(&eff, mode, false, active_sub_yaml.as_deref())
+                && let Ok(st) = hc
+                    .apply_core(
+                        yaml_off.clone(),
+                        false,
+                        &dirs.control_sock,
+                        &dirs.secret_file,
+                        &dirs.home_dir,
+                    )
+                    .await
+            {
+                let _ = atomic_write_private(&dirs.config_yaml, yaml_off.as_bytes());
+                helper.core_pid = st.core_pid;
+                *client = Some(make_core_client(dirs, secret));
+                let ver = st.core_version.unwrap_or_else(|| "0.30.0".into());
+                let fx = machine.step(CoreEvent::SupervisionTransferred {
+                    version: ver,
+                    pid: st.core_pid,
+                    started_at_unix: unix_now(),
+                    under_helper: true,
+                });
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                execute_effects(
+                    fx,
+                    dirs,
+                    store,
+                    &eff,
+                    mode,
+                    emit,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                )
+                .await;
+            }
+            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
+        }
+        Err(err) => {
+            warn!(error = %err, "helper takeover failed; restoring user-mode ManagedCore");
+            helper.tun_desired = false;
+            helper.tun_status = TunStatus::Off;
+            helper.core_pid = None;
+            emit.send(BackendEvent::Tun(TunStatus::Off));
+            emit.toast(
+                ToastLevel::Error,
+                "切换至特权助手失败（已恢复普通内核）",
+                Some(err.to_string()),
+            );
+            // Restore user-mode core immediately so user never loses connectivity.
+            if spawn_user_mode_core(
+                dirs,
+                store,
+                &eff,
+                mode,
+                active_sub_yaml.as_deref(),
+                secret,
+                managed_core,
+                client,
+            )
+            .await
+            .is_ok()
+                && let Some(c) = client.as_ref()
+                && let Ok(ver) = health_check(c, active_port.get(), Duration::from_secs(5)).await
+            {
+                let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+                let fx = machine.step(CoreEvent::SupervisionTransferred {
+                    version: ver,
+                    pid,
+                    started_at_unix: unix_now(),
+                    under_helper: false,
+                });
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                execute_effects(
+                    fx,
+                    dirs,
+                    store,
+                    &eff,
+                    mode,
+                    emit,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    backoff_deadline,
+                    internal_tx,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Smoothly migrates core supervision from uninstalled `meowoo-helper` back to user-mode `ManagedCore`.
+#[allow(clippy::too_many_arguments)]
+async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut Option<ActiveStreams>,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    let eff = effective_settings(settings, active_port);
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    *streams = None;
+    let _ = std::fs::remove_file(&dirs.control_sock);
+
+    let Ok(secret) = ensure_secret_file(dirs) else {
+        emit.toast(
+            ToastLevel::Error,
+            "迁回普通内核失败",
+            Some("无法读写密钥文件".into()),
+        );
+        return;
+    };
+
+    // Wait briefly in case `launchctl bootout` is finishing graceful SIGTERM teardown of old `meow`.
+    let port_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !is_loopback_port_free(active_port.get()) && tokio::time::Instant::now() < port_deadline {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    match spawn_user_mode_core(
+        dirs,
+        store,
+        &eff,
+        mode,
+        active_sub_yaml.as_deref(),
+        secret,
+        managed_core,
+        client,
+    )
+    .await
+    {
+        Ok(()) => {
+            if let Some(c) = client.as_ref() {
+                match health_check(c, active_port.get(), Duration::from_secs(5)).await {
+                    Ok(ver) => {
+                        let pid = managed_core.as_ref().and_then(ManagedCore::pid);
+                        let fx = if machine.status.is_running() {
+                            machine.step(CoreEvent::SupervisionTransferred {
+                                version: ver,
+                                pid,
+                                started_at_unix: unix_now(),
+                                under_helper: false,
+                            })
+                        } else {
+                            let _ = machine.step(CoreEvent::StartRequested);
+                            machine.step(CoreEvent::HealthCheckPassed {
+                                version: ver,
+                                pid,
+                                started_at_unix: unix_now(),
+                                under_helper: false,
+                            })
+                        };
+                        emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                        execute_effects(
+                            fx,
+                            dirs,
+                            store,
+                            &eff,
+                            mode,
+                            emit,
+                            managed_core,
+                            pending_under_helper,
+                            helper,
+                            client,
+                            streams,
+                            backoff_deadline,
+                            internal_tx,
+                        )
+                        .await;
+                        emit.toast(
+                            ToastLevel::Success,
+                            "特权助手已卸载",
+                            Some("已平滑迁回普通用户态内核，代理端口与订阅配置保持不变。".into()),
+                        );
+                    }
+                    Err(e) => {
+                        let fx = machine.step(CoreEvent::ProcessExited {
+                            code: None,
+                            reason: format!("卸载特权助手后重启普通内核失败：{e}"),
+                        });
+                        emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                        execute_effects(
+                            fx,
+                            dirs,
+                            store,
+                            &eff,
+                            mode,
+                            emit,
+                            managed_core,
+                            pending_under_helper,
+                            helper,
+                            client,
+                            streams,
+                            backoff_deadline,
+                            internal_tx,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let fx = machine.step(CoreEvent::ProcessExited {
+                code: None,
+                reason: format!("卸载特权助手后启动普通内核失败：{e}"),
+            });
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+            execute_effects(
+                fx,
+                dirs,
+                store,
+                &eff,
+                mode,
+                emit,
+                managed_core,
+                pending_under_helper,
+                helper,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+            )
+            .await;
+        }
+    }
 }
 
 fn sample_process_memory(
@@ -3171,14 +4740,14 @@ fn emit_memory_if_changed(
 
 fn sample_and_emit_memory(
     core_running: bool,
-    managed_core: Option<&ManagedCore>,
+    core_pid: Option<u32>,
     streams: Option<&ActiveStreams>,
     last_emitted: &mut Option<ProcessMemorySnapshot>,
     emit: &Emitter,
 ) {
     let snapshot = sample_process_memory(
         core_running,
-        managed_core.and_then(ManagedCore::pid),
+        core_pid,
         streams.and_then(ActiveStreams::last_ws_memory_bytes),
     );
     emit_memory_if_changed(last_emitted, snapshot, emit);
@@ -3838,7 +5407,14 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
         let waker: SharedWaker = Arc::new(Mutex::new(None));
 
-        let actor = tokio::spawn(run_backend_with_sysproxy(
+        let helper = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "sysproxy unit test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+        let actor = tokio::spawn(run_backend_with_services(
             dirs,
             settings,
             false,
@@ -3846,6 +5422,7 @@ mod tests {
             ev_tx,
             waker,
             Arc::clone(&svc),
+            helper,
         ));
 
         // Wait for startup ActivePort + initial SystemProxy(Off) so the main loop is live.
@@ -4201,6 +5778,9 @@ mod tests {
             dirs.clone(),
             settings,
             false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
             cmd_rx,
             ev_tx,
             waker,
@@ -4336,6 +5916,9 @@ mod tests {
             dirs.clone(),
             settings,
             false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
             cmd_rx,
             ev_tx,
             waker,
@@ -4589,5 +6172,812 @@ mod tests {
                 assert_eq!(reloaded, expected);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uninstall() {
+        use meowoo_helper_proto::{
+            HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request,
+            encode_response,
+        };
+        use meowoo_platform::helper::{HelperInstallError, HelperInstallRequest};
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().join("app"));
+        dirs.ensure_layout().expect("layout");
+        let Ok(real_meow) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+            return;
+        };
+
+        let helper_sock = tmp.path().join("mock-helper.sock");
+        let helper_dirs = AppDirs::from_root(tmp.path().join("helper-root"));
+        helper_dirs.ensure_layout().expect("helper layout");
+        let fake_helper_bin = tmp.path().join("meowoo-helper");
+        std::fs::write(&fake_helper_bin, b"stub").expect("write helper bin");
+
+        struct FakeHelperState {
+            installed: AtomicBool,
+            simulate_disconnect: AtomicBool,
+            protocol_override: AtomicU32,
+            apply_count: AtomicU32,
+            core: tokio::sync::Mutex<Option<ManagedCore>>,
+            tun_enabled: AtomicBool,
+            helper_dirs: AppDirs,
+            meow_bin: PathBuf,
+            socket_path: PathBuf,
+        }
+
+        let state = Arc::new(FakeHelperState {
+            installed: AtomicBool::new(false),
+            simulate_disconnect: AtomicBool::new(false),
+            protocol_override: AtomicU32::new(PROTOCOL_VERSION),
+            apply_count: AtomicU32::new(0),
+            core: tokio::sync::Mutex::new(None),
+            tun_enabled: AtomicBool::new(false),
+            helper_dirs,
+            meow_bin: real_meow,
+            socket_path: helper_sock.clone(),
+        });
+
+        let server_cancel = CancellationToken::new();
+        let srv_state = Arc::clone(&state);
+        let srv_cancel = server_cancel.clone();
+        let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mock helper sock");
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let st = Arc::clone(&srv_state);
+                        tokio::spawn(async move {
+                            if !st.installed.load(Ordering::Acquire)
+                                || st.simulate_disconnect.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let proto_ver = st.protocol_override.load(Ordering::Acquire);
+                            let resp = if proto_ver != PROTOCOL_VERSION {
+                                HelperResponse::VersionMismatch {
+                                    installed: proto_ver,
+                                    expected: PROTOCOL_VERSION,
+                                }
+                            } else {
+                                match decode_request(line.as_bytes()) {
+                                    Ok(HelperRequest::Ping | HelperRequest::Status) => {
+                                        let mut guard = st.core.lock().await;
+                                        let running = match guard.as_mut() {
+                                            Some(c) => matches!(c.try_wait(), Ok(None)),
+                                            None => false,
+                                        };
+                                        if !running {
+                                            *guard = None;
+                                            st.tun_enabled.store(false, Ordering::Release);
+                                        }
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: running,
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: guard.as_ref().and_then(ManagedCore::pid),
+                                                tun_enabled: st.tun_enabled.load(Ordering::Acquire) && running,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                            },
+                                        }
+                                    }
+                                    Ok(HelperRequest::ApplyCore {
+                                        config_yaml,
+                                        tun_enabled,
+                                        control_socket_path,
+                                        secret_file_path,
+                                        home_dir,
+                                    }) => {
+                                        st.apply_count.fetch_add(1, Ordering::AcqRel);
+                                        // Strip `tun:` block before feeding unprivileged real `meow` so the
+                                        // mock privileged helper simulates root utun hot-reload cleanly.
+                                        let mut parsed: serde_json::Value =
+                                            serde_saphyr::from_str(&config_yaml).unwrap();
+                                        if let Some(obj) = parsed.as_object_mut() {
+                                            obj.remove("tun");
+                                        }
+                                        let safe_yaml = serde_saphyr::to_string(&parsed).unwrap();
+                                        let mut guard = st.core.lock().await;
+                                        let running = match guard.as_mut() {
+                                            Some(c) => matches!(c.try_wait(), Ok(None)),
+                                            None => false,
+                                        };
+                                        if running {
+                                            let secret = std::fs::read_to_string(&secret_file_path)
+                                                .unwrap_or_default()
+                                                .trim()
+                                                .to_string();
+                                            let c = CoreClient::new(
+                                                ControlEndpoint::Unix(PathBuf::from(&control_socket_path)),
+                                                Some(secret),
+                                            );
+                                            let _ = c.reload_config_yaml(&safe_yaml).await;
+                                            st.tun_enabled.store(tun_enabled, Ordering::Release);
+                                        } else {
+                                            let mut run_dirs = st.helper_dirs.clone();
+                                            run_dirs.home_dir = PathBuf::from(&home_dir);
+                                            run_dirs.control_sock = PathBuf::from(&control_socket_path);
+                                            run_dirs.secret_file = PathBuf::from(&secret_file_path);
+                                            atomic_write_private(&run_dirs.config_yaml, safe_yaml.as_bytes())
+                                                .unwrap();
+                                            let child = ManagedCore::spawn(&st.meow_bin, &run_dirs).unwrap();
+                                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                            while !run_dirs.control_sock.exists() && std::time::Instant::now() < deadline {
+                                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                            }
+                                            *guard = Some(child);
+                                            st.tun_enabled.store(tun_enabled, Ordering::Release);
+                                        }
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: true,
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: guard.as_ref().and_then(ManagedCore::pid),
+                                                tun_enabled,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                            },
+                                        }
+                                    }
+                                    Ok(HelperRequest::StopCore) => {
+                                        if let Some(mut c) = st.core.lock().await.take() {
+                                            c.stop_gracefully().await;
+                                        }
+                                        st.tun_enabled.store(false, Ordering::Release);
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: false,
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: None,
+                                                tun_enabled: false,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                            },
+                                        }
+                                    }
+                                    _ => HelperResponse::Error {
+                                        code: "bad_request".into(),
+                                        message: "unsupported".into(),
+                                    },
+                                }
+                            };
+                            let encoded = encode_response(&resp).unwrap();
+                            let _ = w.write_all(&encoded).await;
+                            let _ = w.flush().await;
+                        });
+                    }
+                }
+            }
+            if let Some(mut c) = srv_state.core.lock().await.take() {
+                c.stop_gracefully().await;
+            }
+        });
+
+        struct MockInstaller {
+            state: Arc<FakeHelperState>,
+        }
+        impl HelperServiceInstaller for MockInstaller {
+            fn install(&self, _req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
+                self.state
+                    .protocol_override
+                    .store(PROTOCOL_VERSION, Ordering::Release);
+                self.state.installed.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn uninstall(&self, _log: Option<&std::path::Path>) -> Result<(), HelperInstallError> {
+                self.state.installed.store(false, Ordering::Release);
+                // Simulate launchctl bootout stopping core gracefully before removing socket
+                let st = Arc::clone(&self.state);
+                let handle = tokio::runtime::Handle::current();
+                handle.block_on(async move {
+                    if let Some(mut c) = st.core.lock().await.take() {
+                        c.stop_gracefully().await;
+                    }
+                    st.tun_enabled.store(false, Ordering::Release);
+                });
+                let _ = std::fs::remove_file(&self.state.socket_path);
+                Ok(())
+            }
+        }
+
+        let port = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port,
+            ..AppSettings::default()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let mut helper_bridge = HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(helper_sock.clone()),
+            Arc::new(MockInstaller {
+                state: Arc::clone(&state),
+            }),
+            true,
+        );
+        helper_bridge.helper_binary_override = Some(fake_helper_bin);
+
+        let actor = tokio::spawn(run_backend_with_services(
+            dirs.clone(),
+            settings,
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy,
+            helper_bridge,
+        ));
+
+        // 1. Starts in user-mode ManagedCore (under_helper == false)
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut user_started = false;
+        while tokio::time::Instant::now() < wait_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::CoreStatus(CoreStatus::Running {
+                    under_helper: false,
+                    ..
+                }) = ev
+                {
+                    user_started = true;
+                }
+            }
+            if user_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(user_started, "core should initially start in user mode");
+
+        // 2. ToggleTun installs helper, stops user-mode ManagedCore, takes over under helper (under_helper == true) with TUN Running
+        cmd_tx.send(UiCommand::ToggleTun).expect("ToggleTun ON");
+        let mut saw_installing = false;
+        let mut helper_pid: Option<u32> = None;
+        let mut tun_running = false;
+        let tun_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < tun_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::Tun(TunStatus::InstallingHelper) => saw_installing = true,
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: true,
+                        pid,
+                        ..
+                    }) => helper_pid = pid,
+                    BackendEvent::Tun(TunStatus::Running) => tun_running = true,
+                    _ => {}
+                }
+            }
+            if saw_installing && helper_pid.is_some() && tun_running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_installing, "expected InstallingHelper transition");
+        assert!(tun_running, "expected TunStatus::Running after install");
+        let pid_under_helper = helper_pid.expect("expected Running with under_helper == true");
+
+        // 3. ToggleTun OFF hot-reloads without restarting core PID or leaving helper supervision
+        cmd_tx.send(UiCommand::ToggleTun).expect("ToggleTun OFF");
+        let off_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut tun_off = false;
+        while tokio::time::Instant::now() < off_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, BackendEvent::Tun(TunStatus::Off)) {
+                    tun_off = true;
+                }
+            }
+            if tun_off {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(tun_off, "expected TunStatus::Off after hot reload");
+        assert_eq!(
+            state.core.lock().await.as_ref().and_then(ManagedCore::pid),
+            Some(pid_under_helper),
+            "turning TUN off must hot-reload without restarting helper core PID"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port.get()))
+                .await
+                .is_ok(),
+            "mixed port must remain open across TUN toggle"
+        );
+
+        // 3b. Unexpected exit of helper-managed core triggers Backoff -> automatic recovery under helper
+        if let Some(mut c) = state.core.lock().await.take() {
+            c.stop_gracefully().await;
+        }
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut saw_backoff = false;
+        let mut recovered_pid: Option<u32> = None;
+        while tokio::time::Instant::now() < recover_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::CoreStatus(CoreStatus::Backoff { .. }) => saw_backoff = true,
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: true,
+                        pid,
+                        ..
+                    }) if saw_backoff => {
+                        recovered_pid = pid;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_backoff && recovered_pid.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_backoff,
+            "supervise_helper_core should detect unexpected helper core exit and enter Backoff"
+        );
+        let new_helper_pid = recovered_pid.expect("helper core should automatically recover");
+        assert_ne!(
+            new_helper_pid, pid_under_helper,
+            "recovered helper core should have a fresh PID"
+        );
+
+        // 4. UninstallHelper removes helper and smoothly migrates back to user-mode ManagedCore (under_helper == false)
+        cmd_tx
+            .send(UiCommand::UninstallHelper)
+            .expect("UninstallHelper");
+        let uninst_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut back_to_user = false;
+        let mut helper_not_installed = false;
+        while tokio::time::Instant::now() < uninst_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::HelperService(HelperServiceState::NotInstalled) => {
+                        helper_not_installed = true;
+                    }
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: false,
+                        ..
+                    }) => {
+                        back_to_user = true;
+                    }
+                    _ => {}
+                }
+            }
+            if helper_not_installed && back_to_user {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            helper_not_installed,
+            "expected HelperServiceState::NotInstalled"
+        );
+        assert!(
+            back_to_user,
+            "uninstalling helper must smoothly migrate core back to user-mode ManagedCore"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port.get()))
+                .await
+                .is_ok(),
+            "mixed port must remain live after migrating back to user-mode core"
+        );
+
+        // 5. Clean quit teardown
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+        server_cancel.cancel();
+        let _ = server_task.await;
+        assert!(!dirs.pid_file.exists());
+        assert!(!dirs.control_sock.exists());
+    }
+
+    #[tokio::test]
+    async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
+        use meowoo_helper_proto::{
+            HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request,
+            encode_response,
+        };
+        use meowoo_model::HelperServiceState;
+        use meowoo_platform::helper::{
+            HelperEndpointPolicy, HelperInstallError, HelperInstallRequest, HelperServiceInstaller,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().join("iso-app"));
+        let Ok(real_meow) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+            eprintln!("skipping helper mismatch/isolation test: no meow binary installed");
+            return;
+        };
+
+        // Part A: DisabledForIsolation refuses ToggleTun/InstallHelper/UninstallHelper without calling installer.
+        struct CountingInstaller {
+            install_calls: Arc<AtomicU32>,
+            uninstall_calls: Arc<AtomicU32>,
+        }
+        impl HelperServiceInstaller for CountingInstaller {
+            fn install(&self, _req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
+                self.install_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn uninstall(&self, _log: Option<&std::path::Path>) -> Result<(), HelperInstallError> {
+                self.uninstall_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        let install_calls = Arc::new(AtomicU32::new(0));
+        let uninstall_calls = Arc::new(AtomicU32::new(0));
+        let iso_port = pick_free_port();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(128);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let iso_bridge = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "MEOWOO_DEV=1 isolation test",
+            },
+            Arc::new(CountingInstaller {
+                install_calls: Arc::clone(&install_calls),
+                uninstall_calls: Arc::clone(&uninstall_calls),
+            }),
+            false,
+        );
+        let iso_actor = tokio::spawn(run_backend_with_services(
+            dirs.clone(),
+            AppSettings {
+                mixed_port: iso_port,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy,
+            iso_bridge,
+        ));
+
+        let wait_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut iso_running = false;
+        while tokio::time::Instant::now() < wait_dl {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(
+                    ev,
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: false,
+                        ..
+                    })
+                ) {
+                    iso_running = true;
+                }
+            }
+            if iso_running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            iso_running,
+            "isolated instance should still run user-mode core"
+        );
+
+        cmd_tx.send(UiCommand::ToggleTun).expect("toggle tun");
+        cmd_tx
+            .send(UiCommand::InstallHelper)
+            .expect("install helper");
+        cmd_tx
+            .send(UiCommand::UninstallHelper)
+            .expect("uninstall helper");
+        let toast_dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut isolation_toasts = 0usize;
+        while tokio::time::Instant::now() < toast_dl && isolation_toasts < 3 {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Toast(t) = ev
+                    && t.title.contains("隔离")
+                {
+                    isolation_toasts += 1;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            isolation_toasts, 3,
+            "all three helper commands must be blocked in isolation"
+        );
+        assert_eq!(install_calls.load(Ordering::Acquire), 0);
+        assert_eq!(uninstall_calls.load(Ordering::Acquire), 0);
+
+        cmd_tx.send(UiCommand::Quit).expect("quit isolated");
+        tokio::time::timeout(Duration::from_secs(6), iso_actor)
+            .await
+            .expect("iso shutdown timeout")
+            .expect("iso panic");
+
+        // Part B: Protocol version mismatch on startup -> user-mode core runs, InstallHelper repairs & hands off.
+        let dirs2 = AppDirs::from_root(tmp.path().join("mismatch-app"));
+        let helper_dirs = AppDirs::from_root(tmp.path().join("mismatch-helper"));
+        helper_dirs.ensure_layout().expect("helper layout");
+        let helper_sock = tmp.path().join("mismatch-helper.sock");
+        let fake_helper_bin = tmp.path().join("meowoo-helper-bin");
+        std::fs::write(&fake_helper_bin, b"stub").expect("write helper stub");
+
+        struct MismatchState {
+            proto_ver: AtomicU32,
+            core: tokio::sync::Mutex<Option<ManagedCore>>,
+            helper_dirs: AppDirs,
+            meow_bin: PathBuf,
+            repaired: AtomicBool,
+        }
+        let st = Arc::new(MismatchState {
+            proto_ver: AtomicU32::new(PROTOCOL_VERSION.saturating_sub(1)),
+            core: tokio::sync::Mutex::new(None),
+            helper_dirs,
+            meow_bin: real_meow,
+            repaired: AtomicBool::new(false),
+        });
+        let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mismatch sock");
+        let cancel = CancellationToken::new();
+        let srv_cancel = cancel.clone();
+        let srv_st = Arc::clone(&st);
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let st = Arc::clone(&srv_st);
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let ver = st.proto_ver.load(Ordering::Acquire);
+                            let resp = if ver != PROTOCOL_VERSION {
+                                HelperResponse::VersionMismatch {
+                                    installed: ver,
+                                    expected: PROTOCOL_VERSION,
+                                }
+                            } else {
+                                match decode_request(line.as_bytes()) {
+                                    Ok(HelperRequest::Ping | HelperRequest::Status) => {
+                                        let guard = st.core.lock().await;
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: guard.is_some(),
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: guard.as_ref().and_then(ManagedCore::pid),
+                                                tun_enabled: false,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                            },
+                                        }
+                                    }
+                                    Ok(HelperRequest::ApplyCore {
+                                        config_yaml,
+                                        control_socket_path,
+                                        secret_file_path,
+                                        home_dir,
+                                        ..
+                                    }) => {
+                                        let mut guard = st.core.lock().await;
+                                        if guard.is_none() {
+                                            let mut rd = st.helper_dirs.clone();
+                                            rd.home_dir = PathBuf::from(&home_dir);
+                                            rd.control_sock = PathBuf::from(&control_socket_path);
+                                            rd.secret_file = PathBuf::from(&secret_file_path);
+                                            atomic_write_private(&rd.config_yaml, config_yaml.as_bytes())
+                                                .unwrap();
+                                            let child = ManagedCore::spawn(&st.meow_bin, &rd).unwrap();
+                                            let dl = std::time::Instant::now() + Duration::from_secs(5);
+                                            while !rd.control_sock.exists() && std::time::Instant::now() < dl {
+                                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                            }
+                                            *guard = Some(child);
+                                        }
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: true,
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: guard.as_ref().and_then(ManagedCore::pid),
+                                                tun_enabled: false,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                            },
+                                        }
+                                    }
+                                    Ok(HelperRequest::StopCore) => {
+                                        if let Some(mut c) = st.core.lock().await.take() {
+                                            c.stop_gracefully().await;
+                                        }
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: false,
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: None,
+                                                tun_enabled: false,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                            },
+                                        }
+                                    }
+                                    _ => HelperResponse::Error {
+                                        code: "bad_request".into(),
+                                        message: "unsupported".into(),
+                                    },
+                                }
+                            };
+                            let _ = w.write_all(&encode_response(&resp).unwrap()).await;
+                            let _ = w.flush().await;
+                        });
+                    }
+                }
+            }
+            if let Some(mut c) = srv_st.core.lock().await.take() {
+                c.stop_gracefully().await;
+            }
+        });
+
+        struct RepairInstaller {
+            state: Arc<MismatchState>,
+        }
+        impl HelperServiceInstaller for RepairInstaller {
+            fn install(&self, _req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
+                self.state
+                    .proto_ver
+                    .store(PROTOCOL_VERSION, Ordering::Release);
+                self.state.repaired.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn uninstall(&self, _log: Option<&std::path::Path>) -> Result<(), HelperInstallError> {
+                Ok(())
+            }
+        }
+
+        let port2 = pick_free_port();
+        let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(128);
+        let waker2: SharedWaker = Arc::new(Mutex::new(None));
+        let sysproxy2 = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let mut repair_bridge = HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(helper_sock),
+            Arc::new(RepairInstaller {
+                state: Arc::clone(&st),
+            }),
+            true,
+        );
+        repair_bridge.helper_binary_override = Some(fake_helper_bin);
+
+        let actor2 = tokio::spawn(run_backend_with_services(
+            dirs2.clone(),
+            AppSettings {
+                mixed_port: port2,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx2,
+            ev_tx2,
+            waker2,
+            sysproxy2,
+            repair_bridge,
+        ));
+
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_mismatch_service = false;
+        let mut saw_mismatch_tun = false;
+        let mut saw_user_core = false;
+        while tokio::time::Instant::now() < dl1 {
+            while let Ok(ev) = ev_rx2.try_recv() {
+                match ev {
+                    BackendEvent::HelperService(HelperServiceState::VersionMismatch { .. }) => {
+                        saw_mismatch_service = true;
+                    }
+                    BackendEvent::Tun(TunStatus::HelperVersionMismatch { .. }) => {
+                        saw_mismatch_tun = true;
+                    }
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: false,
+                        ..
+                    }) => {
+                        saw_user_core = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_mismatch_service && saw_mismatch_tun && saw_user_core {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_mismatch_service,
+            "expected HelperServiceState::VersionMismatch"
+        );
+        assert!(
+            saw_mismatch_tun,
+            "expected TunStatus::HelperVersionMismatch"
+        );
+        assert!(
+            saw_user_core,
+            "user-mode core should still start despite helper version mismatch"
+        );
+
+        // Trigger repair via InstallHelper -> transitions cleanly to Installed + under_helper: true
+        cmd_tx2
+            .send(UiCommand::InstallHelper)
+            .expect("InstallHelper repair");
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_installed = false;
+        let mut saw_under_helper = false;
+        while tokio::time::Instant::now() < dl2 {
+            while let Ok(ev) = ev_rx2.try_recv() {
+                match ev {
+                    BackendEvent::HelperService(HelperServiceState::Installed) => {
+                        saw_installed = true;
+                    }
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: true, ..
+                    }) => {
+                        saw_under_helper = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_installed && saw_under_helper {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(st.repaired.load(Ordering::Acquire));
+        assert!(
+            saw_installed,
+            "expected HelperServiceState::Installed after repair"
+        );
+        assert!(
+            saw_under_helper,
+            "expected core supervision transferred under helper after repair"
+        );
+
+        cmd_tx2.send(UiCommand::Quit).expect("quit repaired");
+        tokio::time::timeout(Duration::from_secs(6), actor2)
+            .await
+            .expect("repaired shutdown timeout")
+            .expect("repaired panic");
+        cancel.cancel();
+        let _ = srv.await;
     }
 }

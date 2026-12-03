@@ -7,6 +7,7 @@ compile_error!(
 );
 
 mod backend;
+mod helper_bridge;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use meowoo_core_manager::paths::AppDirs;
 use meowoo_model::{AppSettings, AppState, BackendEvent, Port, UiCommand};
+use meowoo_platform::helper::{HelperEndpointPolicy, resolve_helper_endpoint_from_env};
 use meowoo_ui::{LaunchMode, UiBridge, acquire_single_instance, is_headless_invocation, run_app};
 use tracing::{info, warn};
 
@@ -90,8 +92,15 @@ fn main() {
         return;
     }
 
-    let (bridge, shutdown) =
-        build_live_bridge(dirs, initial_state.settings.clone(), !live_headless);
+    let isolated_data_dir = env_data_dir.as_deref().is_some_and(|d| !d.is_empty());
+    let helper_policy =
+        resolve_helper_endpoint_from_env(headless || live_headless, isolated_data_dir);
+    let (bridge, shutdown) = build_live_bridge(
+        dirs,
+        initial_state.settings.clone(),
+        !live_headless,
+        helper_policy,
+    );
     run_app(initial_state, Some(bridge), launch_mode);
     // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits, `--native --frames`, and `--realtime`).
     shutdown.shutdown();
@@ -115,7 +124,7 @@ impl ShutdownHandle {
         if let Ok(mut guard) = self.done_rx.lock()
             && let Some(rx) = guard.take()
         {
-            let _ = rx.recv_timeout(Duration::from_secs(4));
+            let _ = rx.recv_timeout(Duration::from_secs(7));
         }
     }
 }
@@ -124,6 +133,7 @@ fn build_live_bridge(
     dirs: AppDirs,
     actor_settings: AppSettings,
     allow_auto_app_update: bool,
+    helper_policy: HelperEndpointPolicy,
 ) -> (UiBridge, ShutdownHandle) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(128);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
@@ -178,6 +188,7 @@ fn build_live_bridge(
                                 dirs,
                                 actor_settings,
                                 allow_auto_app_update,
+                                helper_policy,
                                 cmd_rx,
                                 ev_tx,
                                 ready_waker,
@@ -343,7 +354,14 @@ mod tests {
             ..AppSettings::default()
         };
 
-        let (mut bridge, shutdown) = build_live_bridge(dirs.clone(), settings, false);
+        let (mut bridge, shutdown) = build_live_bridge(
+            dirs.clone(),
+            settings,
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "unit test",
+            },
+        );
         // Simulate Rune launching backend in `on_ready` on the main thread (no Tokio context).
         bridge.on_ready.take().expect("on_ready")();
 
@@ -379,7 +397,14 @@ mod tests {
     fn on_quit_before_on_ready_returns_immediately() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::from_root(tmp.path().to_path_buf());
-        let (mut bridge, shutdown) = build_live_bridge(dirs, AppSettings::default(), false);
+        let (mut bridge, shutdown) = build_live_bridge(
+            dirs,
+            AppSettings::default(),
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "unit test",
+            },
+        );
 
         let start = std::time::Instant::now();
         bridge.on_quit.take().expect("on_quit")();

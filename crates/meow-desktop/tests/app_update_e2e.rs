@@ -22,11 +22,13 @@ use ed25519_dalek::SigningKey;
 use meow_desktop_model::{AppVersion, ManualUpdateReason};
 use meow_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, BundleCodeSignPolicy, ENV_UPDATE_READY_FILE,
-    ENV_UPDATE_READY_TOKEN, ENV_UPDATE_ROLLED_BACK, InstallEnvEvaluation, LaunchModeArg,
-    PlatformAsset, ProxyRoute, ROLLBACK_NOTICE_FILENAME, UpdateManifest, UrlPolicy, VerifyError,
-    build_codesign_verify_args, build_launch_services_args, consume_rollback_notice,
-    evaluate_install_capability, prepare_same_volume_handoff, sign_canonical_payload,
-    unpack_and_verify_app_bundle, validate_manifest_for_arch, verify_archive_file,
+    ENV_UPDATE_READY_TOKEN, ENV_UPDATE_ROLLED_BACK, HELPER_PID_FILENAME, InstallEnvEvaluation,
+    LaunchModeArg, PlatformAsset, ProxyRoute, ROLLBACK_NOTICE_FILENAME, UpdateManifest, UrlPolicy,
+    VerifyError, acknowledge_update_ready_from_env, build_codesign_verify_args,
+    build_launch_services_args, cleanup_stale_update_artifacts, consume_rollback_notice,
+    evaluate_install_capability, has_valid_embedded_public_key, prepare_same_volume_handoff,
+    sign_canonical_payload, terminate_bundle_processes, unpack_and_verify_app_bundle,
+    validate_manifest_for_arch, verify_archive_file, verify_bundle_codesign,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -37,10 +39,19 @@ const MEOW_DESKTOP_BIN: &str = env!("CARGO_BIN_EXE_meow-desktop");
 enum FakeBundleBehavior {
     /// Writes `$MEOW_UPDATE_READY_TOKEN` to `$MEOW_UPDATE_READY_FILE` (and optional version marker).
     Healthy { marker_file: PathBuf },
-    /// Crashes immediately with exit code 1 without writing ready file.
+    /// Invokes real Rust `acknowledge_update_ready_from_env` + `cleanup_stale_update_artifacts`
+    /// inside the newly launched process (mimicking a Release build startup).
+    HealthyWithStartupCleanup {
+        apps_dir: PathBuf,
+        updates_dir: PathBuf,
+        marker_file: PathBuf,
+    },
+    /// Crashes immediately with exit code 42 without writing ready file.
     CrashImmediately,
     /// Hangs without writing ready file until killed by helper timeout.
     HangWithoutReady,
+    /// Spawns a background `sleep 30` child subprocess, records its PID, and hangs without ready.
+    HangWithSubprocess { child_pid_file: PathBuf },
 }
 
 fn build_fake_app_bundle(
@@ -80,8 +91,28 @@ fn build_fake_app_bundle(
                 "#!/bin/sh\nset -eu\nif [ -n \"${{MEOW_UPDATE_READY_FILE:-}}\" ]; then\n  printf '%s' \"${{MEOW_UPDATE_READY_TOKEN:-ready}}\" > \"${{MEOW_UPDATE_READY_FILE}}\"\nfi\nprintf '%s|%s\\n' \"{version}\" \"${{MEOW_UPDATE_ROLLED_BACK:-}}\" >> \"{marker}\"\n"
             )
         }
+        FakeBundleBehavior::HealthyWithStartupCleanup {
+            apps_dir,
+            updates_dir,
+            marker_file,
+        } => {
+            let test_exe = std::env::current_exe().expect("current test exe");
+            format!(
+                "#!/bin/sh\nset -eu\nexport MEOW_TEST_APPS_DIR=\"{}\"\nexport MEOW_TEST_UPDATES_DIR=\"{}\"\nexport MEOW_TEST_MARKER_FILE=\"{}\"\nexport MEOW_TEST_VERSION=\"{version}\"\nexec \"{}\" --exact helper_child_simulate_new_app_startup --ignored --nocapture\n",
+                apps_dir.display(),
+                updates_dir.display(),
+                marker_file.display(),
+                test_exe.display(),
+            )
+        }
         FakeBundleBehavior::CrashImmediately => "#!/bin/sh\nexit 42\n".to_string(),
         FakeBundleBehavior::HangWithoutReady => "#!/bin/sh\nsleep 30\n".to_string(),
+        FakeBundleBehavior::HangWithSubprocess { child_pid_file } => {
+            let pid_file = child_pid_file.to_string_lossy();
+            format!(
+                "#!/bin/sh\n/bin/sleep 30 &\nchild_pid=$!\nprintf '%s\\n' \"$child_pid\" > \"{pid_file}\"\nwait\n"
+            )
+        }
     };
 
     let exe_path = macos_dir.join("meow-desktop");
@@ -220,6 +251,97 @@ fn list_hidden_update_siblings(parent: &Path) -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|name| name.contains(".stage-") || name.contains(".old-"))
         .collect()
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(out) = Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() || String::from_utf8_lossy(&out.stderr).contains("Operation not permitted")
+}
+
+struct PidCleanupGuard(Vec<u32>);
+
+impl Drop for PidCleanupGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if pid > 1 && is_pid_alive(pid) {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
+/// Child test helper invoked by `e2e_new_app_startup_cleanup_preserves_active_stage_and_ready_token`
+/// to mimic a Release build's startup handshake + immediate `cleanup_stale_update_artifacts`.
+#[test]
+#[ignore = "internal cross-process child helper"]
+fn helper_child_simulate_new_app_startup() {
+    let apps_dir = PathBuf::from(std::env::var("MEOW_TEST_APPS_DIR").expect("MEOW_TEST_APPS_DIR"));
+    let updates_dir =
+        PathBuf::from(std::env::var("MEOW_TEST_UPDATES_DIR").expect("MEOW_TEST_UPDATES_DIR"));
+    let marker_file =
+        PathBuf::from(std::env::var("MEOW_TEST_MARKER_FILE").expect("MEOW_TEST_MARKER_FILE"));
+    let version = std::env::var("MEOW_TEST_VERSION").expect("MEOW_TEST_VERSION");
+
+    let ready_file =
+        PathBuf::from(std::env::var(ENV_UPDATE_READY_FILE).expect("MEOW_UPDATE_READY_FILE"));
+    let stage_dir = ready_file
+        .parent()
+        .expect("ready file parent stage_dir")
+        .to_path_buf();
+
+    // 1. Run startup cleanup BEFORE writing ready.token: helper is definitely still waiting,
+    //    and active stage_dir + helper.pid must NOT be swept even though old_pid is dead.
+    cleanup_stale_update_artifacts(&updates_dir, Some(&apps_dir), Some("Meow.app"));
+    assert!(
+        stage_dir.is_dir(),
+        "cleanup_stale_update_artifacts must preserve active stage_dir"
+    );
+    assert!(
+        stage_dir.join(HELPER_PID_FILENAME).is_file(),
+        "helper must write live helper.pid into stage_dir before launching new app"
+    );
+
+    // 2. Acknowledge readiness and IMMEDIATELY run startup cleanup again (exact Release startup order).
+    let acked = acknowledge_update_ready_from_env().expect("acknowledge readiness");
+    assert!(acked, "expected MEOW_UPDATE_READY_FILE to be acknowledged");
+    cleanup_stale_update_artifacts(&updates_dir, Some(&apps_dir), Some("Meow.app"));
+
+    fs::write(&marker_file, format!("{version}|cleanup-safe\n")).expect("write marker");
+}
+
+/// Child test helper invoked inside a fake Mach-O `Meow.app/Contents/MacOS/meow-desktop`
+/// by `e2e_terminate_bundle_processes_kills_hung_macho_bundle_and_descendants`.
+#[test]
+#[ignore = "internal cross-process child helper"]
+fn helper_child_hang_with_subprocess() {
+    let pids_file =
+        PathBuf::from(std::env::var("MEOW_TEST_PIDS_FILE").expect("MEOW_TEST_PIDS_FILE"));
+    let mut sub = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep subprocess");
+    let content = format!("{}\n{}\n", std::process::id(), sub.id());
+    let tmp_path = pids_file.with_extension("tmp");
+    fs::write(&tmp_path, content).expect("write pids tmp");
+    fs::rename(&tmp_path, &pids_file).expect("rename pids file");
+    let _ = sub.wait();
 }
 
 #[tokio::test]
@@ -542,16 +664,122 @@ fn e2e_non_replaceable_environments_degrade_safely_without_mutating_target() {
 }
 
 #[test]
+fn e2e_new_app_startup_cleanup_preserves_active_stage_and_ready_token() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let apps_dir = tmp.path().join("Applications");
+    let build_v2_dir = tmp.path().join("build-v2");
+    let updates_dir = tmp.path().join("updates");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&build_v2_dir).unwrap();
+    fs::create_dir_all(&updates_dir).unwrap();
+
+    let marker_file = tmp.path().join("startup-cleanup-marker.txt");
+    let target_app = build_fake_app_bundle(
+        &apps_dir,
+        "0.2.0",
+        &FakeBundleBehavior::Healthy {
+            marker_file: marker_file.clone(),
+        },
+    );
+    let v2_app = build_fake_app_bundle(
+        &build_v2_dir,
+        "0.3.0",
+        &FakeBundleBehavior::HealthyWithStartupCleanup {
+            apps_dir: apps_dir.clone(),
+            updates_dir,
+            marker_file: marker_file.clone(),
+        },
+    );
+
+    // Obtain a guaranteed-dead old app PID so `.stage-<dead_old_pid>-*` reproduces the exact
+    // Release startup condition where the old app has already exited before v0.3.0 launches.
+    let mut exited_old_app = Command::new("/usr/bin/true")
+        .spawn()
+        .expect("spawn exited old app");
+    let dead_old_pid = exited_old_app.id();
+    let _ = exited_old_app.wait();
+    assert!(!is_pid_alive(dead_old_pid), "old app PID must be dead");
+
+    let notice_path = tmp.path().join(ROLLBACK_NOTICE_FILENAME);
+    let mut handoff = prepare_same_volume_handoff(
+        &target_app,
+        &v2_app,
+        Path::new(MEOW_DESKTOP_BIN),
+        "0.3.0",
+        Some(notice_path.clone()),
+        LaunchModeArg::DirectExec,
+    )
+    .expect("prepare handoff");
+
+    // Rename stage_dir so its encoded PID is `dead_old_pid` (not the live test runner PID).
+    let dead_stage_dir = apps_dir.join(format!(".Meow.app.stage-{dead_old_pid}-1"));
+    fs::rename(&handoff.stage_dir, &dead_stage_dir).expect("rename stage dir to dead old pid");
+    handoff.stage_dir = dead_stage_dir.clone();
+    handoff.helper_bin = dead_stage_dir.join("meow-updater-helper");
+    handoff.args.stage_dir = dead_stage_dir.clone();
+    handoff.args.staged_app = dead_stage_dir.join("Meow.app");
+    handoff.args.ready_file = dead_stage_dir.join("ready.token");
+    handoff.args.wait_pid = dead_old_pid;
+    handoff.args.wait_timeout_ms = 5_000;
+    handoff.args.ready_timeout_ms = 10_000;
+
+    // Plant an unrelated stale dead-PID stage dir to verify real stale artifacts ARE still swept.
+    let unrelated_stale = apps_dir.join(".Meow.app.stage-999999-stale");
+    fs::create_dir_all(&unrelated_stale).unwrap();
+
+    let helper_status = Command::new(&handoff.helper_bin)
+        .args(handoff.args.to_cli_args())
+        .current_dir(&handoff.stage_dir)
+        .status()
+        .expect("run real meow-desktop helper");
+    assert!(
+        helper_status.success(),
+        "helper must succeed without self-rollback when new app runs startup cleanup: {helper_status}"
+    );
+
+    assert_eq!(read_bundle_short_version(&target_app), "0.3.0");
+    let marker = fs::read_to_string(&marker_file).expect("new app wrote startup marker");
+    assert!(
+        marker.contains("0.3.0|cleanup-safe"),
+        "expected startup cleanup marker, got: {marker}"
+    );
+    assert!(
+        !notice_path.exists(),
+        "healthy upgrade must not write a rollback notice"
+    );
+    assert!(
+        !unrelated_stale.exists(),
+        "unrelated stale .stage-* dir should be swept by new app startup cleanup"
+    );
+    assert!(
+        list_hidden_update_siblings(&apps_dir).is_empty(),
+        "helper must clean up all .stage-* and .old-* siblings after success: {:?}",
+        list_hidden_update_siblings(&apps_dir)
+    );
+}
+
+#[test]
 fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunches_old_app() {
-    for (case_name, bad_behavior, ready_timeout_ms) in [
-        ("early-crash", FakeBundleBehavior::CrashImmediately, 4_000),
-        ("hang-timeout", FakeBundleBehavior::HangWithoutReady, 600),
+    for (case_name, ready_timeout_ms) in [
+        ("early-crash", 4_000u64),
+        ("hang-timeout", 600u64),
+        ("hang-with-subprocess", 800u64),
     ] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let apps_dir = tmp.path().join("Applications");
         let build_bad_dir = tmp.path().join("build-bad");
         fs::create_dir_all(&apps_dir).unwrap();
         fs::create_dir_all(&build_bad_dir).unwrap();
+
+        let child_pid_file = tmp.path().join("hung-child.pid");
+        let bad_behavior = match case_name {
+            "early-crash" => FakeBundleBehavior::CrashImmediately,
+            "hang-timeout" => FakeBundleBehavior::HangWithoutReady,
+            "hang-with-subprocess" => FakeBundleBehavior::HangWithSubprocess {
+                child_pid_file: child_pid_file.clone(),
+            },
+            _ => unreachable!(),
+        };
 
         let relaunch_marker = tmp.path().join("relaunch-marker.txt");
         let target_app = build_fake_app_bundle(
@@ -593,6 +821,19 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
             "{case_name}: helper must exit non-zero when rolling back"
         );
 
+        // 0. For hang-with-subprocess, verify the spawned child subprocess was killed too.
+        if case_name == "hang-with-subprocess" {
+            let raw_pid = fs::read_to_string(&child_pid_file)
+                .expect("hung bundle must have recorded its child subprocess PID");
+            let child_pid: u32 = raw_pid.trim().parse().expect("valid child pid");
+            let _guard = PidCleanupGuard(vec![child_pid]);
+            let child_dead = wait_until(Duration::from_secs(2), || !is_pid_alive(child_pid));
+            assert!(
+                child_dead,
+                "rollback under DirectExec left spawned subprocess pid={child_pid} alive"
+            );
+        }
+
         // 1. Original 0.2.0 app bundle is atomically restored.
         assert_eq!(
             read_bundle_short_version(&target_app),
@@ -627,6 +868,156 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
 }
 
 #[test]
+fn e2e_terminate_bundle_processes_kills_hung_macho_bundle_and_descendants() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_app = tmp.path().join("Meow.app");
+    let macos_dir = fake_app.join("Contents/MacOS");
+    fs::create_dir_all(&macos_dir).unwrap();
+
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>meow-desktop</string>
+  <key>CFBundleIdentifier</key>
+  <string>app.meow.desktop</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.3.0</string>
+</dict>
+</plist>
+"#;
+    fs::write(fake_app.join("Contents/Info.plist"), plist).unwrap();
+
+    // Copy our real compiled Mach-O test binary into `<fake_app>/Contents/MacOS/meow-desktop` so
+    // macOS `libproc::proc_pid::pidpath` resolves the exact bundle executable path just like Launch Services.
+    let fake_exe = macos_dir.join("meow-desktop");
+    fs::copy(
+        std::env::current_exe().expect("current test exe"),
+        &fake_exe,
+    )
+    .expect("copy Mach-O test executable into fake .app");
+    fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pids_file = tmp.path().join("macho-bundle.pids");
+    // Double-fork via `/bin/sh` so launchd (PID 1) adopts and immediately reaps the detached
+    // process on termination (identical to Launch Services), avoiding zombie artifacts in the test runner.
+    let spawn_status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "\"$1\" --exact helper_child_hang_with_subprocess --ignored --nocapture >/dev/null 2>&1 &",
+            "sh",
+        ])
+        .arg(&fake_exe)
+        .env("MEOW_TEST_PIDS_FILE", &pids_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn detached fake Mach-O bundle process");
+    assert!(spawn_status.success());
+
+    let recorded = wait_until(Duration::from_secs(5), || pids_file.is_file());
+    assert!(recorded, "hung Mach-O bundle child did not record PIDs");
+
+    let lines: Vec<u32> = fs::read_to_string(&pids_file)
+        .expect("read pids file")
+        .lines()
+        .map(|l| l.trim().parse::<u32>().expect("parse pid"))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected parent + child pids: {lines:?}");
+    let (parent_pid, child_pid) = (lines[0], lines[1]);
+    let _guard = PidCleanupGuard(vec![child_pid, parent_pid]);
+
+    assert!(is_pid_alive(parent_pid), "bundle parent should be alive");
+    assert!(is_pid_alive(child_pid), "bundle child should be alive");
+
+    // Excluded PID is never touched.
+    assert!(terminate_bundle_processes(&fake_app, &[parent_pid]).is_empty());
+    assert!(is_pid_alive(parent_pid));
+
+    // Zero-unsafe bundle process termination kills BOTH parent Mach-O process and its descendant.
+    let killed = terminate_bundle_processes(&fake_app, &[]);
+    assert!(
+        killed.contains(&parent_pid) && killed.contains(&child_pid),
+        "expected both parent ({parent_pid}) and descendant ({child_pid}) in killed={killed:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !is_pid_alive(parent_pid)),
+        "bundle parent pid={parent_pid} still alive after terminate_bundle_processes"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !is_pid_alive(child_pid)),
+        "bundle descendant pid={child_pid} still alive after terminate_bundle_processes"
+    );
+}
+
+#[test]
+fn e2e_real_codesign_verify_accepts_inline_requirement_and_rejects_mismatch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app_dir = tmp.path().join("Meow.app");
+    let macos_dir = app_dir.join("Contents/MacOS");
+    fs::create_dir_all(&macos_dir).unwrap();
+
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>meow-desktop</string>
+  <key>CFBundleIdentifier</key>
+  <string>app.meow.desktop</string>
+  <key>CFBundleName</key>
+  <string>Meow</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.3.0</string>
+</dict>
+</plist>
+"#;
+    fs::write(app_dir.join("Contents/Info.plist"), plist).unwrap();
+    let exe_path = macos_dir.join("meow-desktop");
+    fs::copy(
+        std::env::current_exe().expect("current test exe"),
+        &exe_path,
+    )
+    .expect("copy Mach-O executable for real codesign");
+    fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sign_out = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "app.meow.desktop"])
+        .arg(&app_dir)
+        .output()
+        .expect("run /usr/bin/codesign");
+    assert!(
+        sign_out.status.success(),
+        "ad-hoc codesign failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
+
+    verify_bundle_codesign(
+        &app_dir,
+        &BundleCodeSignPolicy::Requirement("identifier \"app.meow.desktop\"".into()),
+    )
+    .expect("bare requirement must get inline '=' prefix and succeed");
+
+    verify_bundle_codesign(
+        &app_dir,
+        &BundleCodeSignPolicy::Requirement("=identifier \"app.meow.desktop\"".into()),
+    )
+    .expect("already '='-prefixed requirement must succeed without doubling '=='");
+
+    assert!(matches!(
+        verify_bundle_codesign(
+            &app_dir,
+            &BundleCodeSignPolicy::Requirement("identifier \"com.example.wrong\"".into()),
+        ),
+        Err(VerifyError::CodeSignFailed(_))
+    ));
+}
+
+#[test]
 fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_verifier() {
     // 1. Launch Services args never include -n or --new.
     let ls_args = build_launch_services_args(
@@ -643,8 +1034,9 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
         Some(&OsString::from("/Applications/Meow.app"))
     );
 
-    // 2. codesign --verify -R args include exact requirement flag.
+    // 2. codesign --verify -R args normalize inline '=' prefix without doubling.
     let req = "anchor apple generic and identifier \"app.meow.desktop\"";
+    let expected_inline = format!("={req}");
     let cs_args = build_codesign_verify_args(
         Path::new("/Applications/Meow.app"),
         &BundleCodeSignPolicy::Requirement(req.into()),
@@ -657,37 +1049,59 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             OsString::from("--deep"),
             OsString::from("--strict"),
             OsString::from("-R"),
-            OsString::from(req),
+            OsString::from(&expected_inline),
             OsString::from("/Applications/Meow.app"),
         ]
     );
 
-    // 3. Cross-verify Python `scripts/generate-app-update-manifest.py` output with Rust `verify_archive_file`.
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let priv_pem = tmp.path().join("priv.pem");
-    assert!(
-        Command::new("openssl")
-            .args(["genpkey", "-algorithm", "ED25519", "-out"])
-            .arg(&priv_pem)
-            .status()
-            .expect("openssl genpkey")
-            .success()
-    );
-    let pub_der = Command::new("openssl")
-        .args(["pkey", "-in"])
-        .arg(&priv_pem)
-        .args(["-pubout", "-outform", "DER"])
-        .output()
-        .expect("openssl pkey pubout");
-    assert!(pub_der.status.success());
-    let pub_b64 = BASE64.encode(&pub_der.stdout[12..]);
+    // 3. Generate Ed25519 keypair purely in Rust (zero `openssl` CLI dependency!) and format
+    //    all 3 private key formats + all 3 public key formats.
+    let seed = [0x5Au8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let pk_raw = sk.verifying_key().to_bytes();
 
+    const PKCS8_PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    const SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+
+    let mut pkcs8_der = Vec::with_capacity(48);
+    pkcs8_der.extend_from_slice(&PKCS8_PREFIX);
+    pkcs8_der.extend_from_slice(&seed);
+    let pkcs8_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        BASE64.encode(&pkcs8_der)
+    );
+    let pem_b64_single = BASE64.encode(pkcs8_pem.as_bytes());
+    let pem_b64_wrapped = pem_b64_single
+        .as_bytes()
+        .chunks(40)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw_seed_b64 = BASE64.encode(seed);
+
+    let pub_raw_b64 = BASE64.encode(pk_raw);
+    let mut spki_der = Vec::with_capacity(44);
+    spki_der.extend_from_slice(&SPKI_PREFIX);
+    spki_der.extend_from_slice(&pk_raw);
+    let pub_spki_b64 = BASE64.encode(&spki_der);
+    let pub_pem = format!("-----BEGIN PUBLIC KEY-----\n{pub_spki_b64}\n-----END PUBLIC KEY-----\n");
+
+    assert!(has_valid_embedded_public_key(Some(&pub_raw_b64)));
+    assert!(has_valid_embedded_public_key(Some(&pub_spki_b64)));
+    assert!(has_valid_embedded_public_key(Some(&pub_pem)));
+    assert!(!has_valid_embedded_public_key(Some("not-valid-base64!")));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
     let assets_dir = tmp.path().join("assets");
     fs::create_dir_all(&assets_dir).unwrap();
     let zip_arm64 = assets_dir.join("Meow-0.3.0-macos-arm64.zip");
     fs::write(&zip_arm64, b"release-zip-arm64-bytes").unwrap();
 
-    let manifest_out = tmp.path().join("meow-desktop-update-manifest.json");
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -696,41 +1110,101 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
         .to_path_buf();
     let script = repo_root.join("scripts/generate-app-update-manifest.py");
 
-    let py_status = Command::new("python3")
+    // 4. Test all 3 private key encodings x all 3 public key encodings under minimal system PATH
+    //    (`/usr/bin:/bin`) proving zero OpenSSL 3 / Homebrew dependency.
+    for (case_name, priv_material, pub_material) in [
+        (
+            "raw-seed+raw-pub",
+            raw_seed_b64.as_str(),
+            pub_raw_b64.as_str(),
+        ),
+        (
+            "pkcs8-pem+spki-pub",
+            pkcs8_pem.as_str(),
+            pub_spki_b64.as_str(),
+        ),
+        (
+            "wrapped-b64-pem+pem-pub",
+            pem_b64_wrapped.as_str(),
+            pub_pem.as_str(),
+        ),
+    ] {
+        let manifest_out = tmp.path().join(format!("manifest-{case_name}.json"));
+        let py_out = Command::new("/usr/bin/python3")
+            .arg(&script)
+            .args([
+                "--version",
+                "v0.3.0",
+                "--assets-dir",
+                assets_dir.to_str().unwrap(),
+                "--output",
+                manifest_out.to_str().unwrap(),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .env("MEOW_APP_UPDATE_PRIVATE_KEY", priv_material)
+            .env("MEOW_APP_UPDATE_PUBLIC_KEY", pub_material)
+            .output()
+            .expect("run generate-app-update-manifest.py");
+        assert!(
+            py_out.status.success(),
+            "{case_name}: manifest generator failed: {}",
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+
+        let manifest: UpdateManifest =
+            serde_json::from_slice(&fs::read(&manifest_out).unwrap()).expect("parse manifest json");
+        let validated =
+            validate_manifest_for_arch(&manifest, "arm64", UrlPolicy::ProductionGithubOnly)
+                .expect("Rust manifest validation accepts Python generator output");
+
+        // Verify the generated signature against ALL 3 public key encodings in Rust!
+        let cur = AppVersion::new(0, 2, 0);
+        for (pk_label, pk_str) in [
+            ("raw32", pub_raw_b64.as_str()),
+            ("spki44", pub_spki_b64.as_str()),
+            ("pem", pub_pem.as_str()),
+        ] {
+            let digest = verify_archive_file(
+                &zip_arm64,
+                &ArchiveExpectation {
+                    current_version: &cur,
+                    expected_version: &validated.version_str,
+                    expected_arch: "arm64",
+                    expected_asset_name: &validated.asset.asset_name,
+                    expected_size: validated.asset.size,
+                    expected_sha256: &validated.asset.sha256,
+                    signature_b64: &validated.asset.signature,
+                    public_key_b64: pk_str,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{case_name}/{pk_label}: Rust verifier rejected: {e}"));
+            assert_eq!(digest.version, AppVersion::new(0, 3, 0));
+        }
+    }
+
+    // 5. Invalid prerelease semver (`v0.3.0-rc..1`) MUST be rejected with non-zero exit & no output file.
+    let bad_manifest_out = tmp.path().join("bad-semver-manifest.json");
+    let bad_status = Command::new("/usr/bin/python3")
         .arg(&script)
         .args([
             "--version",
-            "v0.3.0",
+            "v0.3.0-rc..1",
             "--assets-dir",
             assets_dir.to_str().unwrap(),
             "--output",
-            manifest_out.to_str().unwrap(),
-            "--private-key-file",
-            priv_pem.to_str().unwrap(),
+            bad_manifest_out.to_str().unwrap(),
         ])
-        .env("MEOW_APP_UPDATE_PUBLIC_KEY", &pub_b64)
+        .env("PATH", "/usr/bin:/bin")
+        .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+        .env("MEOW_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
         .status()
-        .expect("run generate-app-update-manifest.py");
-    assert!(py_status.success(), "manifest generator script failed");
-
-    let manifest: UpdateManifest =
-        serde_json::from_slice(&fs::read(&manifest_out).unwrap()).expect("parse manifest json");
-    let validated = validate_manifest_for_arch(&manifest, "arm64", UrlPolicy::ProductionGithubOnly)
-        .expect("Rust manifest validation accepts Python generator output");
-    let cur = AppVersion::new(0, 2, 0);
-    let digest = verify_archive_file(
-        &zip_arm64,
-        &ArchiveExpectation {
-            current_version: &cur,
-            expected_version: &validated.version_str,
-            expected_arch: "arm64",
-            expected_asset_name: &validated.asset.asset_name,
-            expected_size: validated.asset.size,
-            expected_sha256: &validated.asset.sha256,
-            signature_b64: &validated.asset.signature,
-            public_key_b64: &pub_b64,
-        },
-    )
-    .expect("Rust Ed25519 verifier must accept Python OpenSSL signature");
-    assert_eq!(digest.version, AppVersion::new(0, 3, 0));
+        .expect("run manifest generator with bad semver");
+    assert!(
+        !bad_status.success(),
+        "manifest generator must reject invalid prerelease semver v0.3.0-rc..1"
+    );
+    assert!(
+        !bad_manifest_out.exists(),
+        "manifest must not be written when semver validation fails"
+    );
 }

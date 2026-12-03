@@ -25,11 +25,11 @@ use meow_desktop_model::{
 };
 use meow_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, DEFAULT_APP_UPDATE_MANIFEST_URL,
-    EMBEDDED_UPDATE_PUBLIC_KEY, InstallEnvEvaluation, LaunchModeArg, ProxyRoute,
-    ROLLBACK_NOTICE_FILENAME, UrlPolicy, ValidatedRelease, cleanup_stale_update_artifacts,
-    consume_rollback_notice, current_macos_arch, default_codesign_policy,
-    detect_current_install_env, prepare_same_volume_handoff, unpack_and_verify_app_bundle,
-    verify_archive_file,
+    EMBEDDED_UPDATE_PUBLIC_KEY, ENV_UPDATE_ROLLED_BACK, InstallEnvEvaluation, LaunchModeArg,
+    ProxyRoute, ROLLBACK_NOTICE_FILENAME, RollbackNotice, UrlPolicy, ValidatedRelease,
+    cleanup_stale_update_artifacts, consume_rollback_notice, current_macos_arch,
+    default_codesign_policy, detect_current_install_env, prepare_same_volume_handoff,
+    unpack_and_verify_app_bundle, verify_archive_file,
 };
 use meow_platform::{
     CredentialStore as _, MacSystemProxy, PlatformKeychain, ProcessMemorySample,
@@ -90,6 +90,23 @@ impl AppUpdateRuntime {
         auto_check_enabled: bool,
         emit: &Emitter,
     ) -> Self {
+        let env_rolled_back = std::env::var(ENV_UPDATE_ROLLED_BACK).ok();
+        Self::new_with_rollback_env(
+            dirs,
+            allow_auto_check,
+            auto_check_enabled,
+            env_rolled_back.as_deref(),
+            emit,
+        )
+    }
+
+    fn new_with_rollback_env(
+        dirs: &AppDirs,
+        allow_auto_check: bool,
+        auto_check_enabled: bool,
+        env_rolled_back_version: Option<&str>,
+        emit: &Emitter,
+    ) -> Self {
         let (tx, rx) = async_mpsc::channel(32);
         let updates_dir = dirs.root.join("updates");
         let rollback_notice_path = dirs.root.join(ROLLBACK_NOTICE_FILENAME);
@@ -105,7 +122,17 @@ impl AppUpdateRuntime {
         cleanup_stale_update_artifacts(&updates_dir, bundle_parent, app_name);
 
         let mut machine = AppUpdateMachine::new();
-        if let Some(notice) = consume_rollback_notice(&rollback_notice_path) {
+        let rollback_notice = consume_rollback_notice(&rollback_notice_path).or_else(|| {
+            env_rolled_back_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|failed_version| RollbackNotice {
+                    failed_version: failed_version.to_string(),
+                    reason: "新版本启动未就绪，已自动回滚至上一版本".into(),
+                    recorded_at_unix: unix_now(),
+                })
+        });
+        if let Some(notice) = rollback_notice {
             let fx = machine.step(AppUpdateEvent::RollbackObserved {
                 failed_version: notice.failed_version,
                 reason: notice.reason,
@@ -3573,6 +3600,39 @@ mod tests {
             })
         )));
         assert!(events.iter().any(|e| matches!(
+            e,
+            BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("0.3.0") && t.title.contains("回滚")
+        )));
+
+        // When `update-rollback.json` is absent, `MEOW_UPDATE_ROLLED_BACK` env fallback still
+        // surfaces the rollback error and suppresses silent re-checks/re-downloads for 0.3.0.
+        let (emit_env, ev_rx_env) = test_emitter();
+        let mut runtime_env =
+            AppUpdateRuntime::new_with_rollback_env(&dirs, false, true, Some("0.3.0"), &emit_env);
+        assert_eq!(runtime_env.machine.suppressed_auto_version(), Some("0.3.0"));
+        assert!(matches!(
+            runtime_env.machine.status,
+            meow_desktop_model::AppUpdateStatus::Failed {
+                stage: AppUpdateFailureStage::Install,
+                ..
+            }
+        ));
+        assert!(
+            runtime_env
+                .machine
+                .step(AppUpdateEvent::CheckRequested { manual: false })
+                .is_empty(),
+            "silent auto-check must not wipe visible rollback error"
+        );
+        assert!(matches!(
+            runtime_env.machine.status,
+            meow_desktop_model::AppUpdateStatus::Failed {
+                stage: AppUpdateFailureStage::Install,
+                ..
+            }
+        ));
+        let env_events = drain_events(&ev_rx_env);
+        assert!(env_events.iter().any(|e| matches!(
             e,
             BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("0.3.0") && t.title.contains("回滚")
         )));

@@ -83,6 +83,16 @@ impl fmt::Display for AppVersion {
     }
 }
 
+fn parse_semver_num(part: &str, err: &'static str) -> Result<u64, &'static str> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return Err(err);
+    }
+    part.parse::<u64>().map_err(|_| err)
+}
+
 impl FromStr for AppVersion {
     type Err = &'static str;
 
@@ -103,21 +113,9 @@ impl FromStr for AppVersion {
             None => (s, None),
         };
         let mut parts = core.split('.');
-        let major = parts
-            .next()
-            .ok_or("missing major")?
-            .parse::<u64>()
-            .map_err(|_| "invalid major")?;
-        let minor = parts
-            .next()
-            .ok_or("missing minor")?
-            .parse::<u64>()
-            .map_err(|_| "invalid minor")?;
-        let patch = parts
-            .next()
-            .ok_or("missing patch")?
-            .parse::<u64>()
-            .map_err(|_| "invalid patch")?;
+        let major = parse_semver_num(parts.next().ok_or("missing major")?, "invalid major")?;
+        let minor = parse_semver_num(parts.next().ok_or("missing minor")?, "invalid minor")?;
+        let patch = parse_semver_num(parts.next().ok_or("missing patch")?, "invalid patch")?;
         if parts.next().is_some() {
             return Err("unexpected extra version component");
         }
@@ -340,7 +338,8 @@ impl StagedReady {
     }
 }
 
-/// Pure application self-update state machine with monotonic operation fencing and staged-ready protection.
+/// Pure application self-update state machine with monotonic operation fencing, staged-ready
+/// protection, and post-rollback auto-download suppression.
 #[derive(Clone, Debug)]
 pub struct AppUpdateMachine {
     pub status: AppUpdateStatus,
@@ -348,6 +347,7 @@ pub struct AppUpdateMachine {
     active_op_id: Option<u64>,
     active_manual: bool,
     staged_ready: Option<StagedReady>,
+    suppressed_auto_version: Option<String>,
 }
 
 impl Default for AppUpdateMachine {
@@ -365,6 +365,7 @@ impl AppUpdateMachine {
             active_op_id: None,
             active_manual: false,
             staged_ready: None,
+            suppressed_auto_version: None,
         }
     }
 
@@ -388,6 +389,11 @@ impl AppUpdateMachine {
         self.staged_ready.as_ref().map(|s| s.version.as_str())
     }
 
+    #[must_use]
+    pub fn suppressed_auto_version(&self) -> Option<&str> {
+        self.suppressed_auto_version.as_deref()
+    }
+
     fn alloc_op_id(&mut self) -> u64 {
         let id = self.next_op_id;
         self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
@@ -401,9 +407,33 @@ impl AppUpdateMachine {
             .map_or(AppUpdateStatus::Idle, StagedReady::into_status);
     }
 
+    fn is_version_suppressed_for_silent_check(&self, offer_version: &str) -> bool {
+        if self.active_manual {
+            return false;
+        }
+        let Some(suppressed) = self.suppressed_auto_version.as_deref() else {
+            return false;
+        };
+        if offer_version == suppressed {
+            return true;
+        }
+        match (
+            AppVersion::parse_str(offer_version),
+            AppVersion::parse_str(suppressed),
+        ) {
+            (Some(offer_ver), Some(suppressed_ver)) => offer_ver <= suppressed_ver,
+            _ => false,
+        }
+    }
+
     pub fn step(&mut self, event: AppUpdateEvent) -> Vec<AppUpdateEffect> {
         match event {
             AppUpdateEvent::CheckRequested { manual } => match &self.status {
+                // Never let background silent checks wipe a visible install/rollback failure.
+                AppUpdateStatus::Failed {
+                    stage: AppUpdateFailureStage::Install,
+                    ..
+                } if !manual => Vec::new(),
                 AppUpdateStatus::Idle
                 | AppUpdateStatus::UpToDate { .. }
                 | AppUpdateStatus::Failed { .. }
@@ -464,6 +494,9 @@ impl AppUpdateMachine {
                 }
                 match capability {
                     UpdateCapability::ManualOnly(reason) => {
+                        if self.active_manual {
+                            self.suppressed_auto_version = None;
+                        }
                         self.active_op_id = None;
                         self.staged_ready = None;
                         self.status = AppUpdateStatus::ManualDownloadRequired {
@@ -475,6 +508,14 @@ impl AppUpdateMachine {
                         Vec::new()
                     }
                     UpdateCapability::Replaceable => {
+                        if self.is_version_suppressed_for_silent_check(&offer.version) {
+                            self.active_op_id = None;
+                            self.restore_quiet_state();
+                            return Vec::new();
+                        }
+                        if self.active_manual {
+                            self.suppressed_auto_version = None;
+                        }
                         if let Some(staged) = self.staged_ready.clone()
                             && staged.version == offer.version
                         {
@@ -670,6 +711,7 @@ impl AppUpdateMachine {
                 }
                 self.active_op_id = None;
                 self.staged_ready = None;
+                self.suppressed_auto_version = Some(failed_version.clone());
                 self.status = AppUpdateStatus::Failed {
                     stage: AppUpdateFailureStage::Install,
                     reason: reason.clone(),
@@ -725,6 +767,9 @@ mod tests {
         assert!("0.2".parse::<AppVersion>().is_err());
         assert!("0.2.0-".parse::<AppVersion>().is_err());
         assert!("0.2.0-bad..pre".parse::<AppVersion>().is_err());
+        assert!("0.3.0-rc..1".parse::<AppVersion>().is_err());
+        assert!("01.2.3".parse::<AppVersion>().is_err());
+        assert!("+1.2.3".parse::<AppVersion>().is_err());
     }
 
     #[test]
@@ -811,5 +856,108 @@ mod tests {
         );
         assert_eq!(m.status, before);
         assert_eq!(m.active_op_id(), Some(active));
+    }
+
+    #[test]
+    fn rollback_suppresses_silent_recheck_and_redownload_until_newer_version_or_manual_retry() {
+        let mut m = AppUpdateMachine::new();
+        let fx = m.step(AppUpdateEvent::RollbackObserved {
+            failed_version: "0.3.0".into(),
+            reason: "新版本启动超时".into(),
+        });
+        assert_eq!(fx.len(), 1);
+        assert_eq!(m.suppressed_auto_version(), Some("0.3.0"));
+        assert!(matches!(
+            m.status,
+            AppUpdateStatus::Failed {
+                stage: AppUpdateFailureStage::Install,
+                ..
+            }
+        ));
+
+        // 1. Silent auto-check while rollback error is visible MUST be a no-op.
+        let before = m.status.clone();
+        assert!(
+            m.step(AppUpdateEvent::CheckRequested { manual: false })
+                .is_empty()
+        );
+        assert_eq!(m.status, before);
+        assert_eq!(m.active_op_id(), None);
+
+        // 2. After dismissing the error, silent check discovering the same (or older) version does NOT download.
+        assert!(m.step(AppUpdateEvent::DismissError).is_empty());
+        assert_eq!(m.status, AppUpdateStatus::Idle);
+        assert_eq!(m.suppressed_auto_version(), Some("0.3.0"));
+
+        let fx = m.step(AppUpdateEvent::CheckRequested { manual: false });
+        let op1 = match fx.as_slice() {
+            [
+                AppUpdateEffect::StartCheck {
+                    op_id,
+                    manual: false,
+                },
+            ] => *op_id,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+        let suppressed_fx = m.step(AppUpdateEvent::CheckFoundNewer {
+            op_id: op1,
+            offer: sample_offer("0.3.0"),
+            capability: UpdateCapability::Replaceable,
+        });
+        assert!(suppressed_fx.is_empty());
+        assert_eq!(m.status, AppUpdateStatus::Idle);
+        assert_eq!(m.suppressed_auto_version(), Some("0.3.0"));
+
+        // 3. Silent check discovering a strictly newer version (0.3.1 > 0.3.0) DOES proceed.
+        let fx = m.step(AppUpdateEvent::CheckRequested { manual: false });
+        let op2 = match fx.as_slice() {
+            [
+                AppUpdateEffect::StartCheck {
+                    op_id,
+                    manual: false,
+                },
+            ] => *op_id,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+        let newer_fx = m.step(AppUpdateEvent::CheckFoundNewer {
+            op_id: op2,
+            offer: sample_offer("0.3.1"),
+            capability: UpdateCapability::Replaceable,
+        });
+        assert!(matches!(
+            newer_fx.as_slice(),
+            [AppUpdateEffect::StartDownloadAndVerify { offer, .. }] if offer.version == "0.3.1"
+        ));
+        assert!(matches!(
+            m.status,
+            AppUpdateStatus::Downloading { ref version, .. } if version == "0.3.1"
+        ));
+
+        // 4. Explicit manual retry from RollbackObserved DOES clear suppression and download 0.3.0.
+        let mut m2 = AppUpdateMachine::new();
+        let _ = m2.step(AppUpdateEvent::RollbackObserved {
+            failed_version: "0.3.0".into(),
+            reason: "early exit".into(),
+        });
+        let fx = m2.step(AppUpdateEvent::CheckRequested { manual: true });
+        let op3 = match fx.as_slice() {
+            [
+                AppUpdateEffect::StartCheck {
+                    op_id,
+                    manual: true,
+                },
+            ] => *op_id,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+        let retry_fx = m2.step(AppUpdateEvent::CheckFoundNewer {
+            op_id: op3,
+            offer: sample_offer("0.3.0"),
+            capability: UpdateCapability::Replaceable,
+        });
+        assert!(matches!(
+            retry_fx.as_slice(),
+            [AppUpdateEffect::StartDownloadAndVerify { offer, .. }] if offer.version == "0.3.0"
+        ));
+        assert_eq!(m2.suppressed_auto_version(), None);
     }
 }

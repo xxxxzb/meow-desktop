@@ -20,6 +20,12 @@ use super::{EXPECTED_BUNDLE_EXECUTABLE, EXPECTED_BUNDLE_IDENTIFIER};
 
 static UNPACK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+const PEM_PUBLIC_KEY_BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
+const PEM_PUBLIC_KEY_END: &str = "-----END PUBLIC KEY-----";
+
 #[derive(Debug, Error)]
 pub enum VerifyError {
     #[error("文件读写失败: {0}")]
@@ -96,15 +102,64 @@ pub fn canonical_signing_payload(
     )
 }
 
-/// Decodes a standard base64 32-byte Ed25519 public verifying key.
+/// Decodes an Ed25519 public verifying key from 32-byte raw base64, 44-byte Ed25519 SPKI DER
+/// base64 (ignoring ASCII whitespace), or standard `-----BEGIN PUBLIC KEY-----` PEM.
 ///
 /// # Errors
-/// Returns [`VerifyError::InvalidPublicKey`] if decoding fails or the key is not 32 valid bytes.
-pub fn parse_verifying_key_base64(b64: &str) -> Result<VerifyingKey, VerifyError> {
-    let raw = BASE64
-        .decode(b64.trim())
-        .map_err(|_| VerifyError::InvalidPublicKey)?;
-    let key_bytes: [u8; 32] = raw.try_into().map_err(|_| VerifyError::InvalidPublicKey)?;
+/// Returns [`VerifyError::InvalidPublicKey`] if decoding fails or the key is not a valid Ed25519 key.
+pub fn parse_verifying_key_base64(input: &str) -> Result<VerifyingKey, VerifyError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(VerifyError::InvalidPublicKey);
+    }
+
+    let key_bytes: [u8; 32] = if trimmed.contains("-----BEGIN") {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() < 3
+            || lines.first() != Some(&PEM_PUBLIC_KEY_BEGIN)
+            || lines.last() != Some(&PEM_PUBLIC_KEY_END)
+        {
+            return Err(VerifyError::InvalidPublicKey);
+        }
+        let body: String = lines[1..lines.len() - 1]
+            .iter()
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = BASE64
+            .decode(body)
+            .map_err(|_| VerifyError::InvalidPublicKey)?;
+        if der.len() != 44 || !der.starts_with(&ED25519_SPKI_PREFIX) {
+            return Err(VerifyError::InvalidPublicKey);
+        }
+        der[12..44]
+            .try_into()
+            .map_err(|_| VerifyError::InvalidPublicKey)?
+    } else {
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = BASE64
+            .decode(compact)
+            .map_err(|_| VerifyError::InvalidPublicKey)?;
+        if decoded.len() == 32 {
+            decoded
+                .try_into()
+                .map_err(|_| VerifyError::InvalidPublicKey)?
+        } else if decoded.len() == 44 && decoded.starts_with(&ED25519_SPKI_PREFIX) {
+            decoded[12..44]
+                .try_into()
+                .map_err(|_| VerifyError::InvalidPublicKey)?
+        } else {
+            return Err(VerifyError::InvalidPublicKey);
+        }
+    };
+
     VerifyingKey::from_bytes(&key_bytes).map_err(|_| VerifyError::InvalidPublicKey)
 }
 
@@ -246,14 +301,22 @@ pub fn build_codesign_verify_args(
             OsString::from("--strict"),
             app_bundle.as_os_str().to_os_string(),
         ]),
-        BundleCodeSignPolicy::Requirement(req) => Some(vec![
-            OsString::from("--verify"),
-            OsString::from("--deep"),
-            OsString::from("--strict"),
-            OsString::from("-R"),
-            OsString::from(req),
-            app_bundle.as_os_str().to_os_string(),
-        ]),
+        BundleCodeSignPolicy::Requirement(req) => {
+            let trimmed = req.trim();
+            let inline_req = if trimmed.starts_with('=') {
+                trimmed.to_string()
+            } else {
+                format!("={trimmed}")
+            };
+            Some(vec![
+                OsString::from("--verify"),
+                OsString::from("--deep"),
+                OsString::from("--strict"),
+                OsString::from("-R"),
+                OsString::from(inline_req),
+                app_bundle.as_os_str().to_os_string(),
+            ])
+        }
     }
 }
 
@@ -553,6 +616,58 @@ mod tests {
     }
 
     #[test]
+    fn public_key_parser_accepts_raw_spki_and_pem_and_rejects_malformed() {
+        let (seed, raw_b64) = test_keypair();
+        let expected_vk = SigningKey::from_bytes(&seed).verifying_key();
+
+        let mut spki_der = Vec::with_capacity(44);
+        spki_der.extend_from_slice(&ED25519_SPKI_PREFIX);
+        spki_der.extend_from_slice(expected_vk.as_bytes());
+        let spki_b64 = BASE64.encode(&spki_der);
+        let spki_wrapped = format!("  {}\n  {}\n", &spki_b64[..20], &spki_b64[20..]);
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n{}\n-----END PUBLIC KEY-----\n",
+            &spki_b64[..32],
+            &spki_b64[32..]
+        );
+
+        assert_eq!(parse_verifying_key_base64(&raw_b64).unwrap(), expected_vk);
+        assert_eq!(
+            parse_verifying_key_base64(&format!(" {raw_b64}\n ")).unwrap(),
+            expected_vk
+        );
+        assert_eq!(parse_verifying_key_base64(&spki_b64).unwrap(), expected_vk);
+        assert_eq!(
+            parse_verifying_key_base64(&spki_wrapped).unwrap(),
+            expected_vk
+        );
+        assert_eq!(parse_verifying_key_base64(&pem).unwrap(), expected_vk);
+
+        assert!(matches!(
+            parse_verifying_key_base64(""),
+            Err(VerifyError::InvalidPublicKey)
+        ));
+        assert!(matches!(
+            parse_verifying_key_base64("not-a-valid-key!!!"),
+            Err(VerifyError::InvalidPublicKey)
+        ));
+        // Wrong PEM header rejected.
+        let bad_pem =
+            format!("-----BEGIN PRIVATE KEY-----\n{spki_b64}\n-----END PRIVATE KEY-----\n");
+        assert!(matches!(
+            parse_verifying_key_base64(&bad_pem),
+            Err(VerifyError::InvalidPublicKey)
+        ));
+        // Wrong SPKI OID prefix rejected.
+        let mut bad_spki = spki_der;
+        bad_spki[8] ^= 0xff;
+        assert!(matches!(
+            parse_verifying_key_base64(&BASE64.encode(&bad_spki)),
+            Err(VerifyError::InvalidPublicKey)
+        ));
+    }
+
+    #[test]
     fn codesign_verify_args_cover_skip_strict_and_requirement() {
         let bundle = Path::new("/Applications/Meow.app");
         assert!(build_codesign_verify_args(bundle, &BundleCodeSignPolicy::Skip).is_none());
@@ -566,6 +681,7 @@ mod tests {
             ])
         );
         let req = "anchor apple generic and identifier \"app.meow.desktop\"";
+        let expected_inline = format!("={req}");
         assert_eq!(
             build_codesign_verify_args(bundle, &BundleCodeSignPolicy::Requirement(req.into())),
             Some(vec![
@@ -573,7 +689,22 @@ mod tests {
                 OsString::from("--deep"),
                 OsString::from("--strict"),
                 OsString::from("-R"),
-                OsString::from(req),
+                OsString::from(&expected_inline),
+                OsString::from("/Applications/Meow.app"),
+            ])
+        );
+        // Existing leading `=` is preserved without doubling `==`.
+        assert_eq!(
+            build_codesign_verify_args(
+                bundle,
+                &BundleCodeSignPolicy::Requirement(format!("  {expected_inline}  "))
+            ),
+            Some(vec![
+                OsString::from("--verify"),
+                OsString::from("--deep"),
+                OsString::from("--strict"),
+                OsString::from("-R"),
+                OsString::from(&expected_inline),
                 OsString::from("/Applications/Meow.app"),
             ])
         );

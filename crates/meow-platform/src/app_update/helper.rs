@@ -1,6 +1,7 @@
 //! Same-volume `0700` staging, detached `--apply-app-update` helper, startup ready handshake,
 //! automatic rollback, and stale-artifact cleanup with zero `unsafe` code.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -19,6 +20,7 @@ pub const ENV_UPDATE_READY_FILE: &str = "MEOW_UPDATE_READY_FILE";
 pub const ENV_UPDATE_READY_TOKEN: &str = "MEOW_UPDATE_READY_TOKEN";
 pub const ENV_UPDATE_ROLLED_BACK: &str = "MEOW_UPDATE_ROLLED_BACK";
 pub const ROLLBACK_NOTICE_FILENAME: &str = "update-rollback.json";
+pub const HELPER_PID_FILENAME: &str = "helper.pid";
 
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_READY_TIMEOUT_MS: u64 = 20_000;
@@ -417,6 +419,13 @@ fn parse_apply_args(args: &[OsString]) -> Result<ApplyUpdateArgs, HelperError> {
 pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
     let parent = validate_apply_paths(args)?;
 
+    // Record the live helper PID inside `stage_dir` before waiting, swapping, or launching
+    // so the newly launched app's startup cleanup never sweeps the active handoff directory.
+    atomic_write_no_symlink(
+        &args.stage_dir.join(HELPER_PID_FILENAME),
+        std::process::id().to_string().as_bytes(),
+    )?;
+
     // 1. Wait for parent app process to exit cleanly before modifying the `.app` bundle.
     wait_for_pid_exit(
         args.wait_pid,
@@ -490,8 +499,7 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
                 Ok(()) => None,
                 Err(reason) => {
                     if let Some(child) = maybe_child.as_mut() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_direct_child_group(child);
                     }
                     Some(reason)
                 }
@@ -500,6 +508,12 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
     };
 
     if let Some(reason) = failure_reason {
+        // Under Launch Services, kill any hung bundle executable + descendants and wait for
+        // Launch Services registration to clear BEFORE swapping back and relaunching without `-n`.
+        if args.launch_mode == LaunchModeArg::LaunchServices {
+            let _ = terminate_bundle_processes(&args.target_app, &[args.wait_pid]);
+        }
+
         // 5b. Rollback: quarantine failed new app, atomically restore backup, record notice, relaunch old app.
         let failed_slot = args.stage_dir.join("failed-new.app");
         if fs::rename(&args.target_app, &failed_slot).is_err() {
@@ -629,6 +643,9 @@ fn wait_for_pid_exit(
 }
 
 fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let Ok(out) = Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .stdin(Stdio::null())
@@ -641,6 +658,263 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     stderr.contains("Operation not permitted")
+}
+
+fn is_pgid_alive(pgid: u32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let Ok(out) = Command::new("/bin/kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if out.status.success() {
+        return true;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr.contains("Operation not permitted")
+}
+
+fn send_signal_to_pid(sig: &str, pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let _ = Command::new("/bin/kill")
+        .args([&format!("-{sig}"), &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn send_signal_to_pgid(sig: &str, pgid: u32) {
+    if pgid <= 1 {
+        return;
+    }
+    let _ = Command::new("/bin/kill")
+        .args([&format!("-{sig}"), "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn terminate_direct_child_group(child: &mut Child) {
+    let pgid = child.id();
+    if pgid > 1 {
+        send_signal_to_pgid("TERM", pgid);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            let child_exited = matches!(child.try_wait(), Ok(Some(_)));
+            if child_exited && !is_pgid_alive(pgid) {
+                return;
+            }
+            std::thread::sleep(POLL_STEP);
+        }
+        send_signal_to_pgid("KILL", pgid);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if pgid > 1 {
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < kill_deadline && is_pgid_alive(pgid) {
+            std::thread::sleep(POLL_STEP);
+        }
+    }
+}
+
+/// Discovers and terminates all running processes whose executable matches
+/// `<target_app>/Contents/MacOS/<CFBundleExecutable>`, plus their direct and transitive
+/// descendant processes, and waits for Launch Services registration to clear.
+///
+/// Never signals PID `0`/`1`, the current process, its ancestors, or `exclude_pids`.
+/// Returns the PIDs that were targeted for termination.
+#[must_use]
+pub fn terminate_bundle_processes(target_app: &Path, exclude_pids: &[u32]) -> Vec<u32> {
+    let Ok(exe) = resolve_bundle_executable(target_app) else {
+        return Vec::new();
+    };
+    let target_exe = fs::canonicalize(&exe).unwrap_or(exe);
+
+    let my_pid = std::process::id();
+    let initial_table = read_ps_table();
+    let mut excluded: BTreeSet<u32> = BTreeSet::from([0, 1, my_pid]);
+    excluded.extend(exclude_pids.iter().copied());
+    excluded.extend(collect_ancestors(my_pid, &initial_table));
+
+    let matched_roots = discover_bundle_pids(&target_exe, &excluded);
+    if matched_roots.is_empty() {
+        return Vec::new();
+    }
+
+    let table = read_ps_table();
+    excluded.extend(collect_ancestors(my_pid, &table));
+    let mut targets = collect_descendants_bottom_up(&matched_roots, &table, &excluded);
+    for &root in &matched_roots {
+        if !excluded.contains(&root) {
+            targets.push(root);
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    for &pid in &targets {
+        send_signal_to_pid("TERM", pid);
+    }
+
+    let term_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < term_deadline && targets.iter().any(|&pid| is_pid_alive(pid)) {
+        std::thread::sleep(POLL_STEP);
+    }
+
+    // Re-scan descendants once in case a hung process forked during the SIGTERM window.
+    let latest_table = read_ps_table();
+    let mut all_targets = targets.clone();
+    for desc in collect_descendants_bottom_up(&matched_roots, &latest_table, &excluded) {
+        if !all_targets.contains(&desc) {
+            all_targets.push(desc);
+        }
+    }
+
+    let survivors: Vec<u32> = all_targets
+        .iter()
+        .copied()
+        .filter(|&pid| !excluded.contains(&pid) && is_pid_alive(pid))
+        .collect();
+    if !survivors.is_empty() {
+        for &pid in &survivors {
+            send_signal_to_pid("KILL", pid);
+        }
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < kill_deadline && survivors.iter().any(|&pid| is_pid_alive(pid)) {
+            std::thread::sleep(POLL_STEP);
+        }
+    }
+
+    let ls_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ls_deadline
+        && matched_roots
+            .iter()
+            .any(|&pid| is_lsappinfo_registered(pid))
+    {
+        std::thread::sleep(POLL_STEP);
+    }
+
+    all_targets
+}
+
+#[cfg(target_os = "macos")]
+fn discover_bundle_pids(target_exe: &Path, excluded: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut matched = BTreeSet::new();
+    let Ok(pids) = libproc::processes::pids_by_type(libproc::processes::ProcFilter::All) else {
+        return matched;
+    };
+    for pid in pids {
+        if excluded.contains(&pid) {
+            continue;
+        }
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            continue;
+        };
+        let Ok(path_str) = libproc::proc_pid::pidpath(pid_i32) else {
+            continue;
+        };
+        let proc_path = Path::new(&path_str);
+        let is_match = proc_path == target_exe
+            || fs::canonicalize(proc_path)
+                .ok()
+                .is_some_and(|canon| canon == target_exe);
+        if is_match {
+            matched.insert(pid);
+        }
+    }
+    matched
+}
+
+#[cfg(not(target_os = "macos"))]
+fn discover_bundle_pids(_target_exe: &Path, _excluded: &BTreeSet<u32>) -> BTreeSet<u32> {
+    BTreeSet::new()
+}
+
+fn read_ps_table() -> Vec<(u32, u32, u32)> {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_ps_table(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_ps_table(raw: &str) -> Vec<(u32, u32, u32)> {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(p), Some(pp), Some(pg)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(pgid)) =
+            (p.parse::<u32>(), pp.parse::<u32>(), pg.parse::<u32>())
+        {
+            rows.push((pid, ppid, pgid));
+        }
+    }
+    rows
+}
+
+fn collect_ancestors(start_pid: u32, table: &[(u32, u32, u32)]) -> BTreeSet<u32> {
+    let ppid_by_pid: BTreeMap<u32, u32> = table.iter().map(|&(p, pp, _)| (p, pp)).collect();
+    let mut ancestors = BTreeSet::new();
+    let mut cur = start_pid;
+    for _ in 0..=table.len() {
+        let Some(&ppid) = ppid_by_pid.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || ppid == cur || !ancestors.insert(ppid) {
+            break;
+        }
+        cur = ppid;
+    }
+    ancestors
+}
+
+fn collect_descendants_bottom_up(
+    roots: &BTreeSet<u32>,
+    table: &[(u32, u32, u32)],
+    excluded: &BTreeSet<u32>,
+) -> Vec<u32> {
+    let mut children_by_ppid: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(pid, ppid, _) in table {
+        if pid > 1 {
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut seen: BTreeSet<u32> = roots.clone();
+    let mut queue: VecDeque<u32> = roots.iter().copied().collect();
+    let mut bfs_descendants = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&parent) {
+            for &child in children {
+                if seen.insert(child) {
+                    if !excluded.contains(&child) {
+                        bfs_descendants.push(child);
+                    }
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    bfs_descendants.reverse();
+    bfs_descendants
 }
 
 fn is_lsappinfo_registered(pid: u32) -> bool {
@@ -686,6 +960,11 @@ fn launch_bundle(
                 .stderr(Stdio::null());
             for (k, v) in env_pairs {
                 cmd.env(k, v);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                cmd.process_group(0);
             }
             let child = cmd
                 .spawn()
@@ -882,10 +1161,30 @@ pub fn consume_rollback_notice(path: &Path) -> Option<RollbackNotice> {
 }
 
 /// Sweeps dead-PID `.stage-*` / `.old-*` siblings and stale update cache directories safely.
+///
+/// Any `.stage-*` directory is preserved if its encoded PID is alive, its `helper.pid` contains a
+/// live PID, or the current process's `MEOW_UPDATE_READY_FILE` resolves inside that directory.
 pub fn cleanup_stale_update_artifacts(
     updates_dir: &Path,
     bundle_parent: Option<&Path>,
     app_name: Option<&str>,
+) {
+    let env_ready_file = std::env::var_os(ENV_UPDATE_READY_FILE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    cleanup_stale_update_artifacts_with_ready_file(
+        updates_dir,
+        bundle_parent,
+        app_name,
+        env_ready_file.as_deref(),
+    );
+}
+
+fn cleanup_stale_update_artifacts_with_ready_file(
+    updates_dir: &Path,
+    bundle_parent: Option<&Path>,
+    app_name: Option<&str>,
+    active_ready_file: Option<&Path>,
 ) {
     if let (Some(parent), Some(name)) = (bundle_parent, app_name) {
         let stage_prefix = format!(".{name}.stage-");
@@ -896,16 +1195,19 @@ pub fn cleanup_stale_update_artifacts(
                 let Some(s) = file_name.to_str() else {
                     continue;
                 };
-                let rest = s
-                    .strip_prefix(&stage_prefix)
-                    .or_else(|| s.strip_prefix(&old_prefix));
-                let Some(rest) = rest else {
-                    continue;
-                };
-                if let Some(pid) = parse_leading_pid(rest)
+                let entry_path = entry.path();
+                if let Some(rest) = s.strip_prefix(&stage_prefix) {
+                    if is_stage_dir_active(&entry_path, rest, active_ready_file) {
+                        continue;
+                    }
+                    if parse_leading_pid(rest).is_some() {
+                        let _ = remove_entry_no_follow(&entry_path);
+                    }
+                } else if let Some(rest) = s.strip_prefix(&old_prefix)
+                    && let Some(pid) = parse_leading_pid(rest)
                     && !is_pid_alive(pid)
                 {
-                    let _ = remove_entry_no_follow(&entry.path());
+                    let _ = remove_entry_no_follow(&entry_path);
                 }
             }
         }
@@ -930,6 +1232,64 @@ pub fn cleanup_stale_update_artifacts(
             }
         }
     }
+}
+
+fn is_stage_dir_active(stage_dir: &Path, rest: &str, active_ready_file: Option<&Path>) -> bool {
+    if parse_leading_pid(rest).is_some_and(is_pid_alive) {
+        return true;
+    }
+    if is_stage_helper_alive(stage_dir) {
+        return true;
+    }
+    if let Some(ready_file) = active_ready_file
+        && is_ready_file_inside_stage_dir(stage_dir, ready_file)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_stage_helper_alive(stage_dir: &Path) -> bool {
+    let Ok(stage_meta) = fs::symlink_metadata(stage_dir) else {
+        return false;
+    };
+    if stage_meta.file_type().is_symlink() || !stage_meta.is_dir() {
+        return false;
+    }
+    let helper_pid_path = stage_dir.join(HELPER_PID_FILENAME);
+    let Ok(meta) = fs::symlink_metadata(&helper_pid_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    fs::read_to_string(&helper_pid_path)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .is_some_and(is_pid_alive)
+}
+
+fn is_ready_file_inside_stage_dir(stage_dir: &Path, ready_file: &Path) -> bool {
+    if ready_file.starts_with(stage_dir) {
+        return true;
+    }
+    let Ok(stage_meta) = fs::symlink_metadata(stage_dir) else {
+        return false;
+    };
+    if stage_meta.file_type().is_symlink() || !stage_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_stage) = fs::canonicalize(stage_dir) else {
+        return false;
+    };
+    if let Some(ready_parent) = ready_file.parent()
+        && let Ok(parent_meta) = fs::symlink_metadata(ready_parent)
+        && !parent_meta.file_type().is_symlink()
+        && let Ok(canon_parent) = fs::canonicalize(ready_parent)
+    {
+        return canon_parent == canon_stage || canon_parent.starts_with(&canon_stage);
+    }
+    false
 }
 
 fn parse_leading_pid(rest: &str) -> Option<u32> {
@@ -1059,13 +1419,19 @@ mod tests {
         let dead_pid = 999_999u32;
 
         let live_stage = apps.join(format!(".Meow.app.stage-{live_pid}-1"));
+        let helper_protected_stage = apps.join(format!(".Meow.app.stage-{dead_pid}-helper"));
+        let ready_protected_stage = apps.join(format!(".Meow.app.stage-{dead_pid}-ready"));
         let dead_stage = apps.join(format!(".Meow.app.stage-{dead_pid}-2"));
+        let live_old = apps.join(format!(".Meow.app.old-{live_pid}-live"));
         let dead_old = apps.join(format!(".Meow.app.old-{dead_pid}-3"));
         let dead_unpacked = updates.join(format!("unpacked-{dead_pid}-4"));
         let live_unpacked = updates.join(format!("unpacked-{live_pid}-5"));
         for d in [
             &live_stage,
+            &helper_protected_stage,
+            &ready_protected_stage,
             &dead_stage,
+            &live_old,
             &dead_old,
             &dead_unpacked,
             &live_unpacked,
@@ -1073,12 +1439,62 @@ mod tests {
             fs::create_dir_all(d).unwrap();
         }
 
-        cleanup_stale_update_artifacts(&updates, Some(&apps), Some("Meow.app"));
+        fs::write(
+            helper_protected_stage.join(HELPER_PID_FILENAME),
+            live_pid.to_string(),
+        )
+        .unwrap();
+        fs::write(dead_stage.join(HELPER_PID_FILENAME), dead_pid.to_string()).unwrap();
+        let active_ready_file = ready_protected_stage.join("ready.token");
+        fs::write(&active_ready_file, "token").unwrap();
+
+        cleanup_stale_update_artifacts_with_ready_file(
+            &updates,
+            Some(&apps),
+            Some("Meow.app"),
+            Some(&active_ready_file),
+        );
 
         assert!(live_stage.exists());
+        assert!(
+            helper_protected_stage.exists(),
+            "stage dir with live helper.pid must be preserved"
+        );
+        assert!(
+            ready_protected_stage.exists() && active_ready_file.exists(),
+            "stage dir containing MEOW_UPDATE_READY_FILE must be preserved"
+        );
+        assert!(
+            live_old.exists(),
+            "live .old-<helper_pid> must be preserved"
+        );
         assert!(live_unpacked.exists());
-        assert!(!dead_stage.exists());
+        assert!(
+            !dead_stage.exists(),
+            "stage dir with dead old & helper PID must be removed"
+        );
         assert!(!dead_old.exists());
         assert!(!dead_unpacked.exists());
+    }
+
+    #[test]
+    fn ps_table_collects_transitive_descendants_bottom_up_and_protects_ancestors() {
+        let raw = "\
+    1     0     1
+   50     1    50
+  100    50   100
+  200   100   200
+  201   200   200
+  202   201   200
+  300     1   300
+";
+        let table = parse_ps_table(raw);
+        let ancestors = collect_ancestors(100, &table);
+        assert_eq!(ancestors, BTreeSet::from([1, 50]));
+
+        let roots = BTreeSet::from([200]);
+        let excluded = BTreeSet::from([0, 1, 50, 100]);
+        let descendants = collect_descendants_bottom_up(&roots, &table, &excluded);
+        assert_eq!(descendants, vec![202, 201]);
     }
 }

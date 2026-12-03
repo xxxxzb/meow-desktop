@@ -14,13 +14,15 @@ pub const EXPECTED_BUNDLE_EXECUTABLE: &str = "meow-desktop";
 
 pub use helper::{
     APPLY_UPDATE_FLAG, ApplyUpdateArgs, ENV_UPDATE_READY_FILE, ENV_UPDATE_READY_TOKEN,
-    ENV_UPDATE_ROLLED_BACK, HelperError, LaunchModeArg, PreparedHandoff, ROLLBACK_NOTICE_FILENAME,
-    RollbackNotice, acknowledge_update_ready_from_env, build_launch_services_args,
-    cleanup_stale_update_artifacts, consume_rollback_notice, execute_apply_update,
-    prepare_same_volume_handoff, run_apply_helper_if_requested,
+    ENV_UPDATE_ROLLED_BACK, HELPER_PID_FILENAME, HelperError, LaunchModeArg, PreparedHandoff,
+    ROLLBACK_NOTICE_FILENAME, RollbackNotice, acknowledge_update_ready_from_env,
+    build_launch_services_args, cleanup_stale_update_artifacts, consume_rollback_notice,
+    execute_apply_update, prepare_same_volume_handoff, run_apply_helper_if_requested,
+    terminate_bundle_processes,
 };
 pub use install_env::{
     InstallEnvEvaluation, detect_current_install_env, evaluate_install_capability,
+    has_valid_embedded_public_key,
 };
 pub use manifest::{
     AppUpdateClient, DownloadedArchive, MANIFEST_SCHEMA_VERSION, ManifestError, PlatformAsset,

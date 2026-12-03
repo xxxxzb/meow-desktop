@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use meow_desktop_model::{ManualUpdateReason, UpdateCapability};
 
 use super::EMBEDDED_UPDATE_PUBLIC_KEY;
+use super::verify::parse_verifying_key_base64;
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -41,6 +42,12 @@ impl InstallEnvEvaluation {
     }
 }
 
+/// Validates that an optional compile-time embedded public key parses cleanly as an Ed25519 key.
+#[must_use]
+pub fn has_valid_embedded_public_key(raw: Option<&str>) -> bool {
+    raw.is_some_and(|k| parse_verifying_key_base64(k).is_ok())
+}
+
 /// Evaluates install capability for the running process using current executable path,
 /// build profile, `MEOW_DESKTOP_DEV`, and compile-time embedded public key.
 #[must_use]
@@ -49,7 +56,7 @@ pub fn detect_current_install_env() -> InstallEnvEvaluation {
         return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::DevelopmentBuild);
     };
     let is_dev_env = std::env::var_os("MEOW_DESKTOP_DEV").is_some();
-    let has_public_key = EMBEDDED_UPDATE_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty());
+    let has_public_key = has_valid_embedded_public_key(EMBEDDED_UPDATE_PUBLIC_KEY);
     evaluate_install_capability(&exe, cfg!(debug_assertions), is_dev_env, has_public_key)
 }
 
@@ -241,6 +248,43 @@ mod tests {
         assert_eq!(
             ro_eval,
             InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory)
+        );
+    }
+
+    #[test]
+    fn embedded_public_key_validation_accepts_all_three_formats_and_degrades_malformed() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use ed25519_dalek::SigningKey;
+
+        let vk_bytes = SigningKey::from_bytes(&[3u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let raw_b64 = BASE64.encode(vk_bytes);
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&vk_bytes);
+        let spki_b64 = BASE64.encode(&spki);
+        let pem = format!("-----BEGIN PUBLIC KEY-----\n{spki_b64}\n-----END PUBLIC KEY-----\n");
+
+        assert!(has_valid_embedded_public_key(Some(&raw_b64)));
+        assert!(has_valid_embedded_public_key(Some(&spki_b64)));
+        assert!(has_valid_embedded_public_key(Some(&pem)));
+        assert!(!has_valid_embedded_public_key(None));
+        assert!(!has_valid_embedded_public_key(Some("")));
+        assert!(!has_valid_embedded_public_key(Some("malformed-not-a-key")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = create_fake_bundle_exe(tmp.path());
+        assert_eq!(
+            evaluate_install_capability(
+                &exe,
+                false,
+                false,
+                has_valid_embedded_public_key(Some("malformed-not-a-key"))
+            ),
+            InstallEnvEvaluation::ManualOnly(ManualUpdateReason::MissingPublicKey)
         );
     }
 }

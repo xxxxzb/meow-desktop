@@ -3,7 +3,7 @@
 //!
 //! Uses a sound bisimulation projection that factors out raw monotonic `op_id` values while
 //! firing BOTH matching (`active_op_id`) and stale (`active_op_id + 99`) operation IDs from
-//! every reachable state, verifying safety and liveness invariants A1-A9.
+//! every reachable state, verifying safety and liveness invariants A1-A10.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use meow_desktop_model::app_update_machine::{
     AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine, AppUpdateOffer,
-    AppUpdateStatus, ManualUpdateReason, UpdateCapability,
+    AppUpdateStatus, AppVersion, ManualUpdateReason, UpdateCapability,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,6 +20,7 @@ struct StateKey {
     has_active_op: bool,
     active_manual: bool,
     staged_version: Option<String>,
+    suppressed_auto_version: Option<String>,
 }
 
 fn state_key(m: &AppUpdateMachine) -> StateKey {
@@ -28,6 +29,7 @@ fn state_key(m: &AppUpdateMachine) -> StateKey {
         has_active_op: m.active_op_id().is_some(),
         active_manual: m.active_manual(),
         staged_version: m.staged_ready_version().map(str::to_string),
+        suppressed_auto_version: m.suppressed_auto_version().map(str::to_string),
     }
 }
 
@@ -518,6 +520,85 @@ fn check_transition_invariants(
             );
         }
     }
+
+    // A10 (Rollback loop suppression):
+    // 1. Silent checks never overwrite a visible Failed(Install) rollback/install error.
+    if matches!(
+        before.status,
+        AppUpdateStatus::Failed {
+            stage: AppUpdateFailureStage::Install,
+            ..
+        }
+    ) && matches!(event, AppUpdateEvent::CheckRequested { manual: false })
+    {
+        assert_eq!(
+            state_key(before),
+            state_key(after),
+            "A10 violated: silent check overwrote Failed(Install) -> {:?}\nTrace: {}",
+            after.status,
+            format_trace(trace)
+        );
+        assert!(
+            effects.is_empty(),
+            "A10 violated: silent check in Failed(Install) emitted {effects:?}\nTrace: {}",
+            format_trace(trace)
+        );
+    }
+
+    // 2. When a rolled-back version is suppressed, a silent Replaceable check discovering the
+    //    same or older version never starts downloading it and returns quietly.
+    if let AppUpdateEvent::CheckFoundNewer {
+        offer,
+        capability: UpdateCapability::Replaceable,
+        ..
+    } = event
+        && !is_stale_op
+        && matches!(before.status, AppUpdateStatus::Checking { .. })
+        && !before.active_manual()
+        && let Some(suppressed) = before.suppressed_auto_version()
+    {
+        let not_newer = offer.version == suppressed
+            || matches!(
+                (
+                    AppVersion::parse_str(&offer.version),
+                    AppVersion::parse_str(suppressed),
+                ),
+                (Some(o), Some(s)) if o <= s
+            );
+        if not_newer {
+            assert!(
+                effects.is_empty(),
+                "A10 violated: silent check re-downloaded suppressed v{suppressed} (offer v{}): {effects:?}\nTrace: {}",
+                offer.version,
+                format_trace(trace)
+            );
+            assert!(
+                !matches!(after.status, AppUpdateStatus::Downloading { .. }),
+                "A10 violated: silent check entered Downloading for suppressed v{suppressed} -> {:?}\nTrace: {}",
+                after.status,
+                format_trace(trace)
+            );
+            if let Some(staged_ver) = before.staged_ready_version() {
+                assert!(
+                    matches!(
+                        &after.status,
+                        AppUpdateStatus::ReadyToRestart { version, .. } if version == staged_ver
+                    ),
+                    "A10 violated: suppressed silent check clobbered staged ReadyToRestart({staged_ver}) -> {:?}\nTrace: {}",
+                    after.status,
+                    format_trace(trace)
+                );
+            } else {
+                assert_eq!(
+                    after.status,
+                    AppUpdateStatus::Idle,
+                    "A10 violated: suppressed silent check without staged update went to {:?}\nTrace: {}",
+                    after.status,
+                    format_trace(trace)
+                );
+            }
+        }
+    }
 }
 
 fn reverse_reachable(
@@ -550,7 +631,7 @@ fn reverse_reachable(
 }
 
 #[test]
-fn exhaustive_bfs_verifies_app_update_machine_invariants_a1_through_a9() {
+fn exhaustive_bfs_verifies_app_update_machine_invariants_a1_through_a10() {
     let init = AppUpdateMachine::new();
     let init_key = state_key(&init);
 
@@ -670,7 +751,7 @@ fn exhaustive_bfs_verifies_app_update_machine_invariants_a1_through_a9() {
     }
 
     eprintln!(
-        "[formal_app_update_machine] Exhaustively verified {} reachable states and {} transitions across invariants A1-A9 (all 9 status variants covered).",
+        "[formal_app_update_machine] Exhaustively verified {} reachable states and {} transitions across invariants A1-A10 (all 9 status variants covered).",
         visited.len(),
         transitions_checked
     );

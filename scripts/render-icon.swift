@@ -1,4 +1,4 @@
-// Renders the 1024x1024 macOS app icon for Meow (champagne-gold squircle + M mark).
+// Renders the 1024x1024 macOS app icon for Meowoo (Catppuccin Mauve squircle + M mark).
 //
 // Usage:
 //   swift scripts/render-icon.swift <out.png>
@@ -68,27 +68,27 @@ let rect = CGRect(
 )
 let tilePath = squircle(in: rect)
 
-// Soft drop shadow matching macOS icon elevation.
+// Soft drop shadow matching macOS icon elevation (Catppuccin Mocha Crust).
 ctx.saveGState()
 ctx.setShadow(
     offset: CGSize(width: 0, height: -10),
     blur: 24,
-    color: srgbColor(24, 18, 8, 0.30)
+    color: srgbColor(0x11, 0x11, 0x1b, 0.34)
 )
 ctx.addPath(tilePath)
-ctx.setFillColor(srgbColor(0xd7, 0xa8, 0x65))
+ctx.setFillColor(srgbColor(0xcb, 0xa6, 0xf7))
 ctx.fillPath()
 ctx.restoreGState()
 
-// Champagne-gold 160deg gradient clipped to the squircle.
+// Catppuccin Lavender -> Mauve 160deg gradient clipped to the squircle.
 ctx.saveGState()
 ctx.addPath(tilePath)
 ctx.clip()
 
 let gradientColors = [
-    srgbColor(0xf3, 0xd6, 0xa6),
-    srgbColor(0xd7, 0xa8, 0x65),
-    srgbColor(0xb5, 0x85, 0x3f),
+    srgbColor(0xb4, 0xbe, 0xfe),
+    srgbColor(0xcb, 0xa6, 0xf7),
+    srgbColor(0x9e, 0x72, 0xe8),
 ] as CFArray
 let locations: [CGFloat] = [0.0, 0.55, 1.0]
 let gradient = CGGradient(colorsSpace: colorSpace, colors: gradientColors, locations: locations)!
@@ -97,9 +97,9 @@ let startPt = CGPoint(x: rect.minX + rect.width * 0.25, y: rect.maxY)
 let endPt = CGPoint(x: rect.minX + rect.width * 0.75, y: rect.minY)
 ctx.drawLinearGradient(gradient, start: startPt, end: endPt, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
 
-// Subtle top highlight sheen for instrument-grade bevel.
+// Subtle top highlight sheen for soft macOS icon depth.
 let sheenColors = [
-    srgbColor(255, 255, 255, 0.22),
+    srgbColor(255, 255, 255, 0.24),
     srgbColor(255, 255, 255, 0.0),
 ] as CFArray
 let sheen = CGGradient(colorsSpace: colorSpace, colors: sheenColors, locations: [0.0, 1.0])!
@@ -112,7 +112,7 @@ ctx.drawLinearGradient(
 
 // Subtle inner rim highlight.
 ctx.addPath(tilePath)
-ctx.setStrokeColor(srgbColor(255, 255, 255, 0.28))
+ctx.setStrokeColor(srgbColor(255, 255, 255, 0.30))
 ctx.setLineWidth(6.0)
 ctx.strokePath()
 ctx.restoreGState()
@@ -143,10 +143,10 @@ ctx.setLineWidth(markSize * (2.35 / 24.0))
 ctx.setShadow(
     offset: CGSize(width: 0, height: -4),
     blur: 10,
-    color: srgbColor(255, 245, 224, 0.35)
+    color: srgbColor(0xcd, 0xd6, 0xf4, 0.32)
 )
 ctx.addPath(mPath)
-ctx.setStrokeColor(srgbColor(0x2a, 0x1d, 0x0a))
+ctx.setStrokeColor(srgbColor(0x11, 0x11, 0x1b))
 ctx.strokePath()
 ctx.restoreGState()
 

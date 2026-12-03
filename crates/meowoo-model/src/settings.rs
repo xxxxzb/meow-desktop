@@ -1,0 +1,265 @@
+//! User settings, subscription metadata (credentials stay in Keychain), and system takeover states.
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionKind {
+    Remote,
+    LocalFile,
+}
+
+/// Non-secret metadata for a subscription or local profile.
+///
+/// The actual subscription URL is treated as a credential and stored in the OS keychain
+/// under `subscription:<id>`. Only the redacted host or filename is stored here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionMeta {
+    pub id: String,
+    pub name: String,
+    pub kind: SubscriptionKind,
+    pub source_label: String,
+    pub node_count: usize,
+    pub used_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub expire_date: Option<String>,
+    pub updated_label: Option<String>,
+}
+
+impl Default for SubscriptionMeta {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: SubscriptionKind::Remote,
+            source_label: String::new(),
+            node_count: 0,
+            used_bytes: None,
+            total_bytes: None,
+            expire_date: None,
+            updated_label: None,
+        }
+    }
+}
+
+fn default_auto_check_app_update() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub theme: ThemePreference,
+    pub mixed_port: Port,
+    pub allow_lan: bool,
+    pub dns_mode: DnsMode,
+    pub dns_upstream: String,
+    pub log_level: LogLevel,
+    pub launch_at_login: bool,
+    #[serde(default = "default_auto_check_app_update")]
+    pub auto_check_app_update: bool,
+    pub update_channel: UpdateChannel,
+    pub active_subscription_id: Option<String>,
+    pub subscriptions: Vec<SubscriptionMeta>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::Dark,
+            mixed_port: Port::DEFAULT_MIXED,
+            allow_lan: false,
+            dns_mode: DnsMode::FakeIp,
+            dns_upstream: "https://1.1.1.1/dns-query".into(),
+            log_level: LogLevel::Info,
+            launch_at_login: false,
+            auto_check_app_update: default_auto_check_app_update(),
+            update_channel: UpdateChannel::Stable,
+            active_subscription_id: None,
+            subscriptions: Vec::new(),
+        }
+    }
+}
+
+/// Canonical endpoint identifier reported when macOS Auto Proxy Configuration (PAC) is enabled.
+pub const PAC_AUTO_CONFIG_ENDPOINT: &str = "PAC Auto-Config";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemProxyState {
+    #[default]
+    Off,
+    Ours {
+        port: u16,
+    },
+    OtherApp {
+        endpoint: String,
+    },
+}
+
+impl SystemProxyState {
+    #[must_use]
+    pub fn is_ours(&self) -> bool {
+        matches!(self, Self::Ours { .. })
+    }
+
+    #[must_use]
+    pub fn other_app_endpoint(&self) -> Option<&str> {
+        match self {
+            Self::OtherApp { endpoint } => Some(endpoint.as_str()),
+            Self::Off | Self::Ours { .. } => None,
+        }
+    }
+
+    /// Formats an external system proxy endpoint for Chinese UI copy without exposing raw English labels.
+    #[must_use]
+    pub fn display_endpoint(endpoint: &str) -> String {
+        if endpoint == PAC_AUTO_CONFIG_ENDPOINT {
+            "自动代理配置 (PAC)".into()
+        } else {
+            endpoint.to_string()
+        }
+    }
+
+    #[must_use]
+    pub fn other_app_display(&self) -> Option<String> {
+        self.other_app_endpoint().map(Self::display_endpoint)
+    }
+}
+
+/// Reason a conflicting macOS system proxy requires explicit user confirmation before takeover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemProxyConflictKind {
+    /// A local loopback endpoint is actively accepting TCP connections.
+    ActiveLocalProxy,
+    /// macOS points to a non-loopback / remote proxy endpoint.
+    RemoteProxy,
+    /// macOS Auto Proxy Configuration (PAC) is enabled.
+    PacAutoConfig,
+}
+
+/// Pending confirmation prompt shown when enabling Meowoo's system proxy encounters an active/remote/PAC conflict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemProxyTakeoverPrompt {
+    pub endpoint: String,
+    pub our_port: u16,
+    pub kind: SystemProxyConflictKind,
+}
+
+impl SystemProxyTakeoverPrompt {
+    #[must_use]
+    pub fn display_endpoint(&self) -> String {
+        SystemProxyState::display_endpoint(&self.endpoint)
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        "系统代理正由其他应用控制"
+    }
+
+    /// Returns a clear Chinese explanation distinguishing macOS's current system proxy target
+    /// from Meowoo's own listening mixed port.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let target = self.display_endpoint();
+        match self.kind {
+            SystemProxyConflictKind::ActiveLocalProxy => format!(
+                "macOS 系统代理当前指向 {target}（该端口有活跃程序监听），Meowoo 当前监听端口为 {}。确认后将把系统代理切换至 Meowoo。",
+                self.our_port
+            ),
+            SystemProxyConflictKind::RemoteProxy => format!(
+                "macOS 系统代理当前指向远程地址 {target}，Meowoo 当前监听端口为 {}。确认后将把系统代理切换至 Meowoo。",
+                self.our_port
+            ),
+            SystemProxyConflictKind::PacAutoConfig => format!(
+                "macOS 当前启用了{target}，Meowoo 当前监听端口为 {}。确认后将关闭 PAC 并把系统代理切换至 Meowoo。",
+                self.our_port
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunStatus {
+    #[default]
+    Off,
+    InstallingHelper,
+    Running,
+    BlockedByOther {
+        reason: String,
+    },
+    HelperVersionMismatch {
+        installed: u32,
+        expected: u32,
+    },
+}
+
+impl TunStatus {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysproxy_display_and_takeover_copy_distinguish_ports_and_localize_pac() {
+        let pac_state = SystemProxyState::OtherApp {
+            endpoint: PAC_AUTO_CONFIG_ENDPOINT.into(),
+        };
+        assert_eq!(
+            pac_state.other_app_display().as_deref(),
+            Some("自动代理配置 (PAC)")
+        );
+
+        let local_state = SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        };
+        assert_eq!(
+            local_state.other_app_display().as_deref(),
+            Some("127.0.0.1:7890")
+        );
+
+        let active_prompt = SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        };
+        let active_msg = active_prompt.summary();
+        assert!(active_msg.contains("127.0.0.1:7890"));
+        assert!(active_msg.contains("17890"));
+        assert!(active_msg.contains("macOS 系统代理"));
+        assert!(active_msg.contains("Meowoo 当前监听端口"));
+        assert!(!active_msg.contains("system proxy is already controlled"));
+
+        let remote_prompt = SystemProxyTakeoverPrompt {
+            endpoint: "10.0.0.5:8080".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::RemoteProxy,
+        };
+        let remote_msg = remote_prompt.summary();
+        assert!(remote_msg.contains("10.0.0.5:8080"));
+        assert!(remote_msg.contains("17890"));
+
+        let pac_prompt = SystemProxyTakeoverPrompt {
+            endpoint: PAC_AUTO_CONFIG_ENDPOINT.into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::PacAutoConfig,
+        };
+        let pac_msg = pac_prompt.summary();
+        assert!(pac_msg.contains("自动代理配置 (PAC)"));
+        assert!(pac_msg.contains("17890"));
+        assert!(!pac_msg.contains("Auto-Config"));
+    }
+
+    #[test]
+    fn settings_auto_check_app_update_defaults_to_true() {
+        assert!(AppSettings::default().auto_check_app_update);
+        assert!(default_auto_check_app_update());
+    }
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local & Self-hosted Runner CI for meow-desktop.
+# Local & Self-hosted Runner CI for meowoo.
 # Usage:
 #   scripts/ci.sh                  # Run all checks (fmt, check, clippy, test, Rune 7-page chrome-audit, live-e2e smoke)
 #   scripts/ci.sh --report         # Run checks and report commit status `local-ci` to GitHub (requires clean tree & pushed HEAD)
@@ -46,7 +46,7 @@ done
 SHA="$(git rev-parse HEAD)"
 SHORT_SHA="$(git rev-parse --short HEAD)"
 CI_RUN_ID="ci-${SHORT_SHA}-$$"
-VERIFY_SCRIPT="${ROOT_DIR}/.agents/skills/verify-meow-desktop/scripts/verify-meow.sh"
+VERIFY_SCRIPT="${ROOT_DIR}/.agents/skills/verify-meowoo/scripts/verify-meowoo.sh"
 REPO=""
 REMOTE_HAS_SHA=false
 
@@ -115,7 +115,7 @@ run_step() {
 
 run_rune_smoke() {
   if [[ ! -x "$VERIFY_SCRIPT" ]]; then
-    echo "[ci] verify-meow.sh not found at ${VERIFY_SCRIPT}" >&2
+    echo "[ci] verify-meowoo.sh not found at ${VERIFY_SCRIPT}" >&2
     return 1
   fi
   "$VERIFY_SCRIPT" doctor
@@ -135,7 +135,7 @@ run_step "cargo fmt --check" cargo fmt --check \
   && run_step "cargo check --workspace --all-targets" cargo check --workspace --all-targets \
   && run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings \
   && run_step "cargo test --workspace" cargo test --workspace \
-  && run_step "cargo build -p meow-desktop" cargo build -p meow-desktop \
+  && run_step "cargo build -p meowoo" cargo build -p meowoo \
   && run_step "Rune 7-page chrome-audit (960x640) + live-e2e smoke" run_rune_smoke
 CI_EXIT=$?
 set -e

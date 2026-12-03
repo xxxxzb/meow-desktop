@@ -58,9 +58,9 @@ Never use production `~/Library/Application Support/Meowoo` or kill unrelated pr
 
 1. **Launch isolated foreground instance:**
    ```bash
-   MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-live MEOWOO_MIXED_PORT=17990 target/debug/meowoo &
+   MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-live MEOWOO_MIXED_PORT=17990 target/debug/meowoo &
    ```
-   (Use `MEOWOO_DEMO=1` to inspect the active `M` + 2-line speed state without altering real OS system proxy settings.)
+   (`MEOWOO_NO_SYSPROXY=1` prevents host `scutil`/`networksetup` side effects during manual menubar checks; use `MEOWOO_DEMO=1` to inspect the active `M` + 2-line speed state without starting a core.)
 2. **Probe live `NSStatusItem` via `Quartz` (`uv run`)**: query `CGWindowListCopyWindowInfo` for `kCGWindowOwnerPID == <pid>` and confirm a status-bar-level (`kCGWindowLayer == 25`) window exists at the top of the screen, plus `meow.pid` / `controller.sock` inside `/tmp/meowoo-menubar-live`.
 3. **Drive real menu bar interactions & capture top-right screenshots (`screencapture -R`)**:
    - Left-click the status item: confirm the `340pt` floating popover (`menubar-popover`) appears directly below the status item with rounded corners and native shadow, and capture a top-right screenshot.
@@ -70,7 +70,7 @@ Never use production `~/Library/Application Support/Meowoo` or kill unrelated pr
    - Reopen via popover (`打开 Meowoo` / `Cmd+O`) or right-click menu: confirm Dock icon returns and main window focuses.
 4. **Verify `--background` silent launch:**
    ```bash
-   MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-bg MEOWOO_MIXED_PORT=17991 target/debug/meowoo --background &
+   MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-bg MEOWOO_MIXED_PORT=17991 target/debug/meowoo --background &
    ```
    Confirm zero main window, accessory activation policy (no Dock icon), active `NSStatusItem` in the menu bar, and live `meow` core running inside `/tmp/meowoo-menubar-bg`.
 5. **Verify clean quit teardown:** trigger Quit (`Cmd+Q` / popover `退出` / right-click `退出 Meowoo`) and confirm the `meowoo` process, its `meow` child, `meow.pid`, `controller.sock`, and `NSStatusItem` window are all gone. Remove the temporary data directories afterwards.

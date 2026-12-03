@@ -18,6 +18,7 @@ use std::time::Duration;
 use meowoo_core_manager::paths::AppDirs;
 use meowoo_model::{AppSettings, AppState, BackendEvent, Port, UiCommand};
 use meowoo_platform::helper::{HelperEndpointPolicy, resolve_helper_endpoint_from_env};
+use meowoo_platform::{SystemProxyPolicy, resolve_system_proxy_policy_from_env};
 use meowoo_ui::{LaunchMode, UiBridge, acquire_single_instance, is_headless_invocation, run_app};
 use tracing::{info, warn};
 
@@ -95,11 +96,13 @@ fn main() {
     let isolated_data_dir = env_data_dir.as_deref().is_some_and(|d| !d.is_empty());
     let helper_policy =
         resolve_helper_endpoint_from_env(headless || live_headless, isolated_data_dir);
+    let sysproxy_policy = resolve_system_proxy_policy_from_env(headless || live_headless);
     let (bridge, shutdown) = build_live_bridge(
         dirs,
         initial_state.settings.clone(),
         !live_headless,
         helper_policy,
+        sysproxy_policy,
     );
     run_app(initial_state, Some(bridge), launch_mode);
     // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits, `--native --frames`, and `--realtime`).
@@ -134,6 +137,7 @@ fn build_live_bridge(
     actor_settings: AppSettings,
     allow_auto_app_update: bool,
     helper_policy: HelperEndpointPolicy,
+    sysproxy_policy: SystemProxyPolicy,
 ) -> (UiBridge, ShutdownHandle) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(128);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
@@ -189,6 +193,7 @@ fn build_live_bridge(
                                 actor_settings,
                                 allow_auto_app_update,
                                 helper_policy,
+                                sysproxy_policy,
                                 cmd_rx,
                                 ev_tx,
                                 ready_waker,
@@ -326,6 +331,24 @@ mod tests {
     }
 
     #[test]
+    fn sysproxy_policy_isolates_live_headless_and_explicit_no_sysproxy_opt_out() {
+        use meowoo_platform::resolve_system_proxy_policy;
+
+        assert!(matches!(
+            resolve_system_proxy_policy(true, None),
+            SystemProxyPolicy::DisabledForIsolation { .. }
+        ));
+        assert!(matches!(
+            resolve_system_proxy_policy(false, Some(OsStr::new("1"))),
+            SystemProxyPolicy::DisabledForIsolation { .. }
+        ));
+        assert_eq!(
+            resolve_system_proxy_policy(false, None),
+            SystemProxyPolicy::Production
+        );
+    }
+
+    #[test]
     fn env_overrides_data_dir_and_mixed_port_safely() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = resolve_app_dirs(Some(tmp.path().as_os_str()));
@@ -359,6 +382,9 @@ mod tests {
             settings,
             false,
             HelperEndpointPolicy::DisabledForIsolation {
+                reason: "unit test",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
                 reason: "unit test",
             },
         );
@@ -402,6 +428,9 @@ mod tests {
             AppSettings::default(),
             false,
             HelperEndpointPolicy::DisabledForIsolation {
+                reason: "unit test",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
                 reason: "unit test",
             },
         );

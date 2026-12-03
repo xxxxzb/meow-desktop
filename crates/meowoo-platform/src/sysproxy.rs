@@ -5,9 +5,11 @@
 //! - Only modifies or clears proxies that still point at Meowoo's own loopback port.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use meowoo_model::{PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind, SystemProxyState};
@@ -837,12 +839,193 @@ impl SystemProxyBackend for MacSystemProxy {
     }
 }
 
+/// Explicit opt-out environment variable disabling host OS system proxy reads/writes.
+///
+/// Useful for `MEOWOO_DEV=1` or custom `MEOWOO_DATA_DIR` sessions that want zero host side effects.
+pub const ENV_NO_SYSPROXY: &str = "MEOWOO_NO_SYSPROXY";
+
+/// Resolution policy for host OS system proxy integration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemProxyPolicy {
+    /// Uses the real macOS system proxy (`scutil` / `networksetup` / `plutil`).
+    Production,
+    /// Uses an isolated in-memory backend; never reads or mutates host OS system proxy settings.
+    DisabledForIsolation { reason: &'static str },
+}
+
+impl SystemProxyPolicy {
+    #[must_use]
+    pub fn uses_host_os(&self) -> bool {
+        matches!(self, Self::Production)
+    }
+}
+
+fn env_flag_enabled(raw: Option<&OsStr>) -> bool {
+    raw.and_then(OsStr::to_str).is_some_and(|s| {
+        let trimmed = s.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Resolves whether a Meowoo instance may read or modify the host macOS system proxy.
+///
+/// Headless verification runs (including `MEOWOO_LIVE_HEADLESS=1`) ALWAYS disable host OS
+/// system proxy integration so automated runs can never inspect or turn off the host's proxy.
+/// Interactive sessions (such as `MEOWOO_DEV=1` or custom `MEOWOO_DATA_DIR`) can also opt into
+/// isolation explicitly by setting `MEOWOO_NO_SYSPROXY=1`.
+#[must_use]
+pub fn resolve_system_proxy_policy(
+    headless_or_live_headless: bool,
+    env_no_sysproxy: Option<&OsStr>,
+) -> SystemProxyPolicy {
+    if headless_or_live_headless {
+        return SystemProxyPolicy::DisabledForIsolation {
+            reason: "无头验证模式默认隔离宿主机系统代理",
+        };
+    }
+    if env_flag_enabled(env_no_sysproxy) {
+        return SystemProxyPolicy::DisabledForIsolation {
+            reason: "已通过 MEOWOO_NO_SYSPROXY 禁用宿主机系统代理",
+        };
+    }
+    SystemProxyPolicy::Production
+}
+
+/// Resolves the system proxy policy from the current process environment.
+#[must_use]
+pub fn resolve_system_proxy_policy_from_env(headless: bool) -> SystemProxyPolicy {
+    let live_headless = env_flag_enabled(std::env::var_os("MEOWOO_LIVE_HEADLESS").as_deref());
+    let env_no_sysproxy = std::env::var_os(ENV_NO_SYSPROXY);
+    resolve_system_proxy_policy(headless || live_headless, env_no_sysproxy.as_deref())
+}
+
+/// Side-effect-free in-memory [`SystemProxyBackend`] for isolated verification and tests.
+///
+/// Tracks proxy state in process memory so startup inspection, periodic polling, UI toggles,
+/// port changes, and shutdown cleanup stay internally consistent without invoking macOS
+/// `scutil`, `networksetup`, or `plutil` or probing host loopback sockets.
+#[derive(Default, Debug)]
+pub struct InMemorySystemProxy {
+    snapshot: Mutex<OsProxySnapshot>,
+}
+
+impl InMemorySystemProxy {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_snapshot(snapshot: OsProxySnapshot) -> Self {
+        Self {
+            snapshot: Mutex::new(snapshot),
+        }
+    }
+}
+
+impl SystemProxyBackend for InMemorySystemProxy {
+    fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
+        Ok(self
+            .snapshot
+            .lock()
+            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))?
+            .clone())
+    }
+
+    fn set(&self, host: &str, port: u16, _bypass: &[&str]) -> Result<(), SystemProxyError> {
+        let ep = ProxyEndpoint {
+            enabled: true,
+            host: host.to_string(),
+            port,
+        };
+        *self
+            .snapshot
+            .lock()
+            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))? =
+            OsProxySnapshot {
+                http: ep.clone(),
+                https: ep.clone(),
+                socks: ep,
+                auto_config: false,
+            };
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), SystemProxyError> {
+        *self
+            .snapshot
+            .lock()
+            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))? =
+            OsProxySnapshot::default();
+        Ok(())
+    }
+
+    fn is_loopback_endpoint_alive(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
+}
+
+/// Runtime [`SystemProxyBackend`] resolved from a [`SystemProxyPolicy`].
+#[derive(Debug)]
+pub enum PolicySystemProxy {
+    /// Real macOS system proxy (`scutil` / `networksetup` / `plutil`).
+    Mac(MacSystemProxy),
+    /// Isolated in-memory system proxy with zero host OS side effects.
+    Isolated(InMemorySystemProxy),
+}
+
+impl PolicySystemProxy {
+    #[must_use]
+    pub fn from_policy(policy: &SystemProxyPolicy) -> Self {
+        match policy {
+            SystemProxyPolicy::Production => Self::Mac(MacSystemProxy),
+            SystemProxyPolicy::DisabledForIsolation { .. } => {
+                Self::Isolated(InMemorySystemProxy::new())
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn uses_host_os(&self) -> bool {
+        matches!(self, Self::Mac(_))
+    }
+}
+
+impl SystemProxyBackend for PolicySystemProxy {
+    fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
+        match self {
+            Self::Mac(mac) => mac.current(),
+            Self::Isolated(mem) => mem.current(),
+        }
+    }
+
+    fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
+        match self {
+            Self::Mac(mac) => mac.set(host, port, bypass),
+            Self::Isolated(mem) => mem.set(host, port, bypass),
+        }
+    }
+
+    fn clear(&self) -> Result<(), SystemProxyError> {
+        match self {
+            Self::Mac(mac) => mac.clear(),
+            Self::Isolated(mem) => mem.clear(),
+        }
+    }
+
+    fn is_loopback_endpoint_alive(&self, host: &str, port: u16) -> bool {
+        match self {
+            Self::Mac(mac) => mac.is_loopback_endpoint_alive(host, port),
+            Self::Isolated(mem) => mem.is_loopback_endpoint_alive(host, port),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     use super::*;
 
@@ -1562,5 +1745,110 @@ mod tests {
         })
         .expect("transient contention during parallel pass must recover in serial fallback");
         assert_eq!(usb_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn system_proxy_policy_isolates_headless_and_explicit_env_opt_out() {
+        let headless_default = resolve_system_proxy_policy(true, None);
+        assert!(matches!(
+            headless_default,
+            SystemProxyPolicy::DisabledForIsolation { .. }
+        ));
+        assert!(!headless_default.uses_host_os());
+        assert!(!PolicySystemProxy::from_policy(&headless_default).uses_host_os());
+
+        // Headless isolation cannot be accidentally disabled via MEOWOO_NO_SYSPROXY=0.
+        assert!(matches!(
+            resolve_system_proxy_policy(true, Some(OsStr::new("0"))),
+            SystemProxyPolicy::DisabledForIsolation { .. }
+        ));
+
+        for enabled_val in ["1", "true", "TRUE", " 1 ", " True "] {
+            let opt_out = resolve_system_proxy_policy(false, Some(OsStr::new(enabled_val)));
+            assert!(
+                matches!(opt_out, SystemProxyPolicy::DisabledForIsolation { .. }),
+                "expected MEOWOO_NO_SYSPROXY={enabled_val:?} to isolate system proxy"
+            );
+            assert!(!opt_out.uses_host_os());
+        }
+
+        for disabled_val in [None, Some(""), Some("   "), Some("0"), Some("false")] {
+            let prod = resolve_system_proxy_policy(false, disabled_val.map(OsStr::new));
+            assert_eq!(
+                prod,
+                SystemProxyPolicy::Production,
+                "expected MEOWOO_NO_SYSPROXY={disabled_val:?} to keep production backend"
+            );
+            assert!(prod.uses_host_os());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let invalid_utf8 = OsStr::from_bytes(&[0xff]);
+            assert_eq!(
+                resolve_system_proxy_policy(false, Some(invalid_utf8)),
+                SystemProxyPolicy::Production
+            );
+        }
+        assert!(PolicySystemProxy::from_policy(&SystemProxyPolicy::Production).uses_host_os());
+    }
+
+    #[test]
+    fn in_memory_and_isolated_policy_backend_track_state_without_loopback_probe() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral loopback");
+        let alive_port = listener.local_addr().expect("local addr").port();
+
+        let mem = InMemorySystemProxy::new();
+        assert!(
+            !mem.is_loopback_endpoint_alive("127.0.0.1", alive_port),
+            "InMemorySystemProxy must never probe real host loopback sockets"
+        );
+
+        // Even when seeded with an external loopback endpoint whose port is actively listening on
+        // the host, InMemorySystemProxy never probes host sockets and treats it as non-blocking.
+        let seeded_svc =
+            SystemProxyService::new(InMemorySystemProxy::with_snapshot(OsProxySnapshot {
+                http: ProxyEndpoint {
+                    enabled: true,
+                    host: "127.0.0.1".into(),
+                    port: alive_port,
+                },
+                ..OsProxySnapshot::default()
+            }));
+        assert_eq!(
+            seeded_svc.enable(17890).unwrap(),
+            EnableSystemProxyOutcome::ReplacedStale {
+                state: SystemProxyState::Ours { port: 17890 },
+                stale_endpoint: format!("127.0.0.1:{alive_port}"),
+            }
+        );
+
+        let policy = SystemProxyPolicy::DisabledForIsolation {
+            reason: "unit test",
+        };
+        let driver = PolicySystemProxy::from_policy(&policy);
+        assert!(!driver.uses_host_os());
+        assert!(
+            !driver.is_loopback_endpoint_alive("127.0.0.1", alive_port),
+            "PolicySystemProxy::Isolated must forward is_loopback_endpoint_alive without probing"
+        );
+
+        let svc = SystemProxyService::new(driver);
+        assert_eq!(svc.inspect(17890).unwrap(), SystemProxyState::Off);
+        assert_eq!(
+            svc.enable(17890).unwrap(),
+            EnableSystemProxyOutcome::Enabled(SystemProxyState::Ours { port: 17890 })
+        );
+        assert_eq!(
+            svc.inspect(17890).unwrap(),
+            SystemProxyState::Ours { port: 17890 }
+        );
+        assert_eq!(
+            svc.follow_port(17890, 17891).unwrap(),
+            SystemProxyState::Ours { port: 17891 }
+        );
+        assert_eq!(svc.disable_if_ours(17891).unwrap(), SystemProxyState::Off);
+        assert_eq!(svc.inspect(17891).unwrap(), SystemProxyState::Off);
+        drop(listener);
     }
 }

@@ -1525,6 +1525,9 @@ fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_s
 #[test]
 fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Settings);
+    // Scroll Network section into the viewport below the Appearance color-theme cards.
+    rt.wheel(640.0, 400.0, -320.0);
+    rt.frame(0.01);
     let (track, _) = rt.presented("set-lan").expect("set-lan switch rendered");
     let (initial_knob, _) =
         find_rect_by_suffix(&rt, "/set-lan/knob").expect("set-lan knob rendered");
@@ -2127,7 +2130,8 @@ fn toolbar_theme_popover_opens_dismisses_and_syncs_with_settings_and_mode() {
     assert!(rt.find("theme-popover").is_none());
     assert!(cmd_rx.try_recv().is_err());
 
-    // 3. Re-open and dismiss with Escape key.
+    // 3. Re-open and dismiss with Escape key; also verify Cmd+2 and Cmd+F close popover,
+    // and Escape closes theme_popover_open before dismissing a lower takeover prompt.
     click_key(&mut rt, "tb-theme-preset", 0.15);
     assert!(rt.find("theme-popover").is_some());
     rt.key(KeyEvent {
@@ -2137,6 +2141,52 @@ fn toolbar_theme_popover_opens_dismisses_and_syncs_with_settings_and_mode() {
     rt.frame(0.20);
     assert!(!rt.state.theme_popover_open);
     assert!(rt.find("theme-popover").is_none());
+
+    click_key(&mut rt, "tb-theme-preset", 0.21);
+    assert!(rt.state.theme_popover_open);
+    rt.key(KeyEvent {
+        key: Key::Command('2'),
+        mods: Mods::default(),
+    });
+    rt.frame(0.22);
+    assert_eq!(rt.state.app.page, Page::Proxies);
+    assert!(!rt.state.theme_popover_open);
+
+    click_key(&mut rt, "tb-theme-preset", 0.225);
+    assert!(rt.state.theme_popover_open);
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods::default(),
+    });
+    rt.frame(0.23);
+    assert!(!rt.state.theme_popover_open);
+
+    rt.update(|s, _| {
+        s.go(Page::Overview);
+        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        });
+        s.theme_popover_open = true;
+    });
+    rt.frame(0.235);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.24);
+    assert!(!rt.state.theme_popover_open);
+    assert!(
+        rt.state.app.sysproxy_takeover.is_some(),
+        "first Escape must close only theme popover before dismissing lower takeover prompt"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.245);
+    assert!(rt.state.app.sysproxy_takeover.is_none());
 
     // 4. Select all 4 presets from the popover and confirm SaveSettings is dispatched each time.
     let mut t = 0.25;

@@ -826,6 +826,7 @@ fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_main_close(s: &mut UiState, _tx: &mut Tx) {
+    s.theme_popover_open = false;
     if !rune::quitting() {
         s.hide_dock_icon_for_close();
     }
@@ -918,6 +919,7 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 Page::Overview | Page::Settings => None,
             };
             if let Some(key) = target {
+                s.theme_popover_open = false;
                 tx.focus(key, true);
                 return true;
             }

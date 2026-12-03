@@ -534,8 +534,8 @@ impl Palette {
             accent_ink: rgb(0xff, 0xff, 0xff),
             accent_soft: tint_light(lilac, 0.13),
             accent_line: overlay(sky, 0.48),
-            accent_grad_start: rgb(0x6e, 0x86, 0xf2),
-            accent_grad_end: rgb(0x95, 0x72, 0xf0),
+            accent_grad_start: rgb(0x5e, 0x7b, 0xee),
+            accent_grad_end: rgb(0x88, 0x65, 0xec),
 
             up: rgb(0x28, 0x97, 0x8a),
             up_ink: rgb(0x46, 0x4b, 0x6b),
@@ -553,14 +553,18 @@ impl Palette {
             info_ink: rgb(0x24, 0x49, 0xad),
             info_soft: tint_light(sky, 0.15),
 
-            chart_stops: [rgb_tuple(sky), rgb_tuple(lilac), rgb_tuple(pink)],
+            chart_stops: [
+                rgb(0x59, 0x7c, 0xeb),
+                rgb(0x8b, 0x6b, 0xf0),
+                rgb(0xcf, 0x5b, 0x9e),
+            ],
             aura_stops: [rgb_tuple(sky), rgb_tuple(lilac), rgb_tuple(pink)],
             rule_bar_colors: [
-                rgb(0x88, 0x79, 0xf4),
-                rgb(0x5b, 0x93, 0xe8),
-                rgb(0xd8, 0x71, 0xb0),
-                rgb(0x9b, 0x84, 0xea),
-                rgb(0xe0, 0x8b, 0x84),
+                rgb(0x7b, 0x68, 0xee),
+                rgb(0x46, 0x80, 0xdc),
+                rgb(0xcc, 0x58, 0x9b),
+                rgb(0x8e, 0x6c, 0xe6),
+                rgb(0xd4, 0x65, 0x60),
             ],
             preview_dots: [
                 rgb_tuple(sky),
@@ -734,8 +738,8 @@ impl Palette {
             accent_ink: rgb(0xff, 0xff, 0xff),
             accent_soft: tint_light(glacier, 0.13),
             accent_line: overlay(glacier, 0.46),
-            accent_grad_start: rgb_tuple(glacier),
-            accent_grad_end: rgb_tuple(iris),
+            accent_grad_start: rgb(0x2b, 0x8b, 0xd1),
+            accent_grad_end: rgb(0x62, 0x77, 0xec),
 
             up: rgb(0x20, 0x96, 0x76),
             up_ink: rgb(0x3e, 0x50, 0x68),
@@ -753,14 +757,18 @@ impl Palette {
             info_ink: rgb(0x18, 0x4e, 0x8c),
             info_soft: tint_light(glacier, 0.16),
 
-            chart_stops: [rgb_tuple(glacier), rgb_tuple(iris), rgb_tuple(lilac)],
+            chart_stops: [
+                rgb(0x29, 0x8a, 0xd1),
+                rgb(0x61, 0x76, 0xeb),
+                rgb(0x8e, 0x6e, 0xeb),
+            ],
             aura_stops: [rgb_tuple(glacier), rgb_tuple(mint), rgb_tuple(lilac)],
             rule_bar_colors: [
-                rgb_tuple(iris),
-                rgb_tuple(glacier),
-                rgb(0x40, 0xba, 0x9b),
-                rgb_tuple(lilac),
-                rgb(0x7c, 0x94, 0xb8),
+                rgb(0x61, 0x76, 0xeb),
+                rgb(0x29, 0x8a, 0xd1),
+                rgb(0x20, 0x96, 0x76),
+                rgb(0x8e, 0x6e, 0xeb),
+                rgb(0xcf, 0x5b, 0x7b),
             ],
             preview_dots: [
                 rgb_tuple(glacier),
@@ -864,7 +872,7 @@ impl Palette {
                 rgb_tuple(cyan),
                 rgb_tuple(mint),
                 rgb_tuple(lilac),
-                rgb(0x88, 0xa2, 0xc8),
+                rgb(0xf2, 0x99, 0xb0),
             ],
             preview_dots: [
                 rgb_tuple(cyan),
@@ -934,8 +942,8 @@ impl Palette {
             accent_ink: rgb(0xff, 0xff, 0xff),
             accent_soft: tint_light(lilac, 0.13),
             accent_line: overlay(lilac, 0.45),
-            accent_grad_start: rgb(0x99, 0x7e, 0xdf),
-            accent_grad_end: rgb(0xd4, 0x84, 0xad),
+            accent_grad_start: rgb(0x84, 0x69, 0xd6),
+            accent_grad_end: rgb(0xc4, 0x65, 0x95),
 
             up: rgb(0x36, 0x8f, 0x74),
             up_ink: rgb(0x52, 0x47, 0x59),
@@ -953,14 +961,18 @@ impl Palette {
             info_ink: rgb(0x2d, 0x48, 0x9c),
             info_soft: tint_light(lilac, 0.15),
 
-            chart_stops: [rgb_tuple(lilac), rgb_tuple(rose), rgb_tuple(peach)],
+            chart_stops: [
+                rgb(0x85, 0x6a, 0xd7),
+                rgb(0xc7, 0x68, 0x98),
+                rgb(0xd1, 0x74, 0x52),
+            ],
             aura_stops: [rgb_tuple(lilac), rgb_tuple(rose), rgb_tuple(peach)],
             rule_bar_colors: [
-                rgb(0x96, 0x7d, 0xde),
-                rgb(0x68, 0xb0, 0x96),
-                rgb(0xd4, 0x83, 0xab),
-                rgb(0xe3, 0x99, 0x7d),
-                rgb(0xc6, 0x7e, 0x8e),
+                rgb(0x85, 0x6a, 0xd7),
+                rgb(0x36, 0x8f, 0x74),
+                rgb(0xc7, 0x68, 0x98),
+                rgb(0xd1, 0x74, 0x52),
+                rgb(0xc4, 0x59, 0x72),
             ],
             preview_dots: [
                 rgb_tuple(lilac),
@@ -1326,6 +1338,7 @@ mod tests {
         let tag_on_pop = composite_over(p.tag_bg, p.pop);
         let chip_on_win = composite_over(p.chip_bg, p.win);
         let selected_node_top = composite_over(p.accent_soft, p.win);
+        let selected_on_card_top = composite_over(p.accent_soft, p.card_top);
         let selected_on_pop = composite_over(p.accent_soft, p.pop);
         let tag_on_selected_node = composite_over(p.tag_bg, selected_node_top);
 
@@ -1349,6 +1362,7 @@ mod tests {
             ("tag_bg@selected_node", tag_on_selected_node),
             ("chip_bg@win", chip_on_win),
             ("selected_node@win", selected_node_top),
+            ("accent_soft@card_top", selected_on_card_top),
             ("accent_soft@pop", selected_on_pop),
         ];
 
@@ -1621,13 +1635,15 @@ mod tests {
             4.5,
         );
 
-        // Graphical UI components and indicator dots / curves (>= 3.0:1 on cards).
+        // Graphical UI components, gradient controls, traffic curves, and rule bars (>= 3.0:1).
         for (gfx_label, fg) in [
             ("good", p.good),
             ("bad", p.bad),
             ("info", p.info),
             ("up", p.up),
             ("accent_fill", p.accent_fill),
+            ("accent_grad_start", p.accent_grad_start),
+            ("accent_grad_end", p.accent_grad_end),
         ] {
             assert_contrast(
                 &format!("{theme_name} {gfx_label} graphical on card_top"),
@@ -1635,6 +1651,41 @@ mod tests {
                 p.card_top,
                 3.0,
             );
+        }
+        for (grad_label, bg) in [
+            ("accent_grad_start", p.accent_grad_start),
+            ("accent_grad_end", p.accent_grad_end),
+        ] {
+            assert_contrast(
+                &format!("{theme_name} accent_ink on {grad_label}"),
+                p.accent_ink,
+                bg,
+                3.0,
+            );
+            assert_contrast(
+                &format!("{theme_name} knob_on on {grad_label}"),
+                p.knob_on,
+                bg,
+                3.0,
+            );
+        }
+        for (idx, &stop) in p.chart_stops.iter().enumerate() {
+            assert_contrast(
+                &format!("{theme_name} chart_stops[{idx}] on card_top"),
+                stop,
+                p.card_top,
+                3.0,
+            );
+        }
+        if p.multi_pastel {
+            for (idx, &bar) in p.rule_bar_colors.iter().enumerate() {
+                assert_contrast(
+                    &format!("{theme_name} rule_bar_colors[{idx}] on card_top"),
+                    bar,
+                    p.card_top,
+                    3.0,
+                );
+            }
         }
         assert_contrast(
             &format!("{theme_name} brand_stroke on brand_top"),

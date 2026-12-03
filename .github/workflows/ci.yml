@@ -126,7 +126,7 @@ jobs:
         run: |
           bash -n scripts/ci.sh
           bash -n scripts/package-macos.sh
-          bash -n .agents/skills/verify-meow-desktop/scripts/verify-meow.sh
+          bash -n .agents/skills/verify-meowoo/scripts/verify-meowoo.sh
 
       - name: Format check
         run: cargo fmt --check
@@ -140,8 +140,8 @@ jobs:
       - name: Workspace tests (unit, formal core machine, UI regression, live core)
         run: cargo test --workspace
 
-      - name: Build desktop binary
-        run: cargo build -p meow-desktop
+      - name: Build Meowoo binary
+        run: cargo build -p meowoo
 
   ci-gate:
     name: CI Gate

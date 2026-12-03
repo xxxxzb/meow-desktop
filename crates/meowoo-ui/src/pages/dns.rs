@@ -1,0 +1,446 @@
+//! DNS page: domain query card + capability-aware cache/Fake-IP card + live DNS results table.
+
+use meowoo_model::UiCommand;
+use meowoo_model::format::{format_count, is_fake_ip};
+use rune::{Cursor, El, col, el, icon, row, text, text_input};
+
+use crate::icons;
+use crate::state::UiState;
+use crate::theme::{Palette, mono, sans};
+use crate::widgets::{button_tonal, card, pill, progress_bar, progress_bar_fluid, search_box};
+
+pub fn view(s: &UiState, p: Palette) -> El {
+    let query_card = build_query_card(s, p);
+    let cache_card = build_cache_card(s, p);
+
+    let top = row()
+        .w_full()
+        .gap(16.0)
+        .items_stretch()
+        .child(query_card)
+        .child(cache_card);
+
+    let q = s.app.dns_search.trim().to_ascii_lowercase();
+    let filtered: Vec<_> = s
+        .app
+        .dns_results
+        .iter()
+        .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+        .collect();
+
+    let records_bar = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(text("解析记录").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(
+                    text(format!("· 最近 {} 条", filtered.len()))
+                        .font(sans(12.0, 400.0))
+                        .color(p.ink3),
+                ),
+        )
+        .child(search_box(
+            "dns-search",
+            &s.dns_search_edit,
+            "筛选域名",
+            220.0,
+            p,
+            |st| &mut st.dns_search_edit,
+            |st, _| st.app.dns_search = st.dns_search_edit.text.clone(),
+        ));
+
+    let header = row()
+        .w_full()
+        .h(36.0)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .fill(p.card_top)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(
+            text("域名")
+                .font(sans(11.0, 400.0))
+                .color(p.ink3)
+                .grow(1.5)
+                .min_w(0.0),
+        )
+        .child(
+            text("地址")
+                .font(sans(11.0, 400.0))
+                .color(p.ink3)
+                .grow(1.6)
+                .min_w(0.0),
+        )
+        .child(
+            text("来源")
+                .font(sans(11.0, 400.0))
+                .color(p.ink3)
+                .grow(1.3)
+                .min_w(0.0),
+        )
+        .child(
+            text("剩余 TTL")
+                .font(sans(11.0, 400.0))
+                .color(p.ink3)
+                .w(140.0),
+        );
+
+    let rows: Vec<El> = if filtered.is_empty() {
+        vec![
+            el().w_full().py(32.0).center().child(
+                text("暂无 DNS 解析记录")
+                    .font(sans(13.0, 400.0))
+                    .color(p.ink3),
+            ),
+        ]
+    } else {
+        filtered
+            .into_iter()
+            .take(120)
+            .map(|entry| {
+                let first_fake = entry.ips.first().is_some_and(|ip| is_fake_ip(ip));
+                let ip_line = if first_fake {
+                    format!("{}  fake-ip", entry.ips.join(" "))
+                } else {
+                    entry.ips.join(" ")
+                };
+                let src = entry.from_server.as_deref().unwrap_or("系统缓存");
+                let ttl_ratio = (entry.ttl as f32 / 1800.0).clamp(0.05, 1.0);
+                row()
+                    .w_full()
+                    .h(46.0)
+                    .px(16.0)
+                    .gap(12.0)
+                    .items_center()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+                    .hover(p.row_hover)
+                    .child(
+                        text(&entry.name)
+                            .font(sans(13.0, 500.0))
+                            .color(p.ink)
+                            .truncate()
+                            .grow(1.5)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(ip_line)
+                            .font(mono(12.0, 400.0))
+                            .color(p.ink2)
+                            .truncate()
+                            .grow(1.6)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(src)
+                            .font(mono(11.0, 400.0))
+                            .color(p.ink3)
+                            .truncate()
+                            .grow(1.3)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        row()
+                            .w(140.0)
+                            .items_center()
+                            .gap(10.0)
+                            .child(progress_bar(ttl_ratio, 86.0, true, p))
+                            .child(
+                                row().w(42.0).justify_end().child(
+                                    text(format!("{}s", entry.ttl))
+                                        .font(mono(11.0, 400.0))
+                                        .color(p.ink2),
+                                ),
+                            ),
+                    )
+            })
+            .collect()
+    };
+
+    col().w_full().gap(18.0).child(top).child(
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(records_bar)
+            .child(card(p).w_full().child(header).children(rows)),
+    )
+}
+
+fn build_query_card(s: &UiState, p: Palette) -> El {
+    let input_row = row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .h(40.0)
+                .px(14.0)
+                .radius(10.0)
+                .clip_rounded(10.0)
+                .fill(p.field_bg)
+                .border(1.0, p.line2)
+                .items_center()
+                .gap(10.0)
+                .child(icon(&icons::SEARCH, 15.0).color(p.ink3))
+                .child(
+                    text_input(&s.dns_query_edit, mono(15.0, 400.0))
+                        .key("dns-query-input")
+                        .single_line()
+                        .grow(1.0)
+                        .shrink()
+                        .color(p.ink)
+                        .placeholder("输入域名，例如 chatgpt.com", p.ink3)
+                        .on_edit(|st: &mut UiState| &mut st.dns_query_edit)
+                        .on_submit(|st: &mut UiState, _| submit_dns_query(st)),
+                ),
+        )
+        .child(
+            el().key("dns-query-btn")
+                .h(40.0)
+                .px(18.0)
+                .radius(10.0)
+                .fill(p.accent_fill)
+                .hover(p.accent_2)
+                .cursor(Cursor::Pointer)
+                .center()
+                .on_press(|st: &mut UiState| submit_dns_query(st))
+                .child(text("解析").font(sans(13.0, 500.0)).color(p.accent_ink)),
+        );
+
+    let answer_block = if let Some(ans) = &s.app.dns_answer {
+        let mut ip_row = row().items_center().gap(12.0).child(
+            text(ans.answer.as_deref().unwrap_or("无解析结果"))
+                .font(mono(28.0, 500.0))
+                .color(p.ink),
+        );
+        if ans.is_fake_ip {
+            ip_row = ip_row.child(pill("Fake-IP", p.accent_text, p.accent_soft, false));
+        }
+
+        let ttl_str = ans.ttl.map_or_else(|| "—".into(), |t| format!("{t}s"));
+
+        row()
+            .w_full()
+            .flex_wrap()
+            .pt(18.0)
+            .gap(16.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+            .items_end()
+            .justify_between()
+            .child(
+                col()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text(format!("{} 解析为", ans.name))
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3)
+                            .truncate()
+                            .min_w(0.0),
+                    )
+                    .child(ip_row),
+            )
+            .child(
+                row()
+                    .gap(20.0)
+                    .child(
+                        col()
+                            .items_end()
+                            .gap(4.0)
+                            .child(text("来源").font(sans(11.0, 400.0)).color(p.ink3))
+                            .child(text(&ans.source).font(sans(13.0, 400.0)).color(p.ink)),
+                    )
+                    .child(
+                        col()
+                            .items_end()
+                            .gap(4.0)
+                            .child(text("耗时").font(sans(11.0, 400.0)).color(p.ink3))
+                            .child(
+                                text(format!("{:.1} ms", ans.elapsed_ms))
+                                    .font(mono(13.0, 400.0))
+                                    .color(p.ink),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .items_end()
+                            .gap(4.0)
+                            .child(text("TTL").font(sans(11.0, 400.0)).color(p.ink3))
+                            .child(text(ttl_str).font(mono(13.0, 400.0)).color(p.ink)),
+                    ),
+            )
+    } else {
+        el().w_full()
+            .pt(18.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+            .child(
+                text("输入域名后按回车或点击「解析」查看内核解析结果。")
+                    .font(sans(12.0, 400.0))
+                    .color(p.ink3),
+            )
+    };
+
+    card(p)
+        .grow(1.5)
+        .min_w(0.0)
+        .padding(20.0)
+        .gap(16.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(text("解析一个域名").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(
+                    text("经 meow 内核的 DNS，与应用看到的一致")
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3),
+                ),
+        )
+        .child(input_row)
+        .child(answer_block)
+}
+
+fn build_cache_card(s: &UiState, p: Palette) -> El {
+    let stats = s
+        .app
+        .capabilities
+        .dns_cache_stats
+        .then_some(s.app.dns_stats.as_ref())
+        .flatten();
+
+    let (entries_str, hit_str, pool_str, pool_ratio, cidr) = if let Some(st) = stats {
+        let ratio = if st.fakeip_capacity > 0 {
+            st.fakeip_used as f32 / st.fakeip_capacity as f32
+        } else {
+            0.0
+        };
+        (
+            format_count(st.entries),
+            format!("{:.1}%", st.hit_rate_pct),
+            format!(
+                "{} / {}",
+                format_count(st.fakeip_used),
+                format_count(st.fakeip_capacity)
+            ),
+            ratio,
+            st.fakeip_cidr.as_str(),
+        )
+    } else {
+        ("—".into(), "—".into(), "—".into(), 0.0, "198.18.0.0/16")
+    };
+
+    let val_color = if stats.is_some() { p.ink } else { p.ink3 };
+
+    let mut content = card(p)
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(20.0)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(text("缓存").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(pill(
+                    s.app.settings.dns_mode.label(),
+                    p.good_ink,
+                    p.good_soft,
+                    false,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(4.0)
+                        .child(text("缓存记录").font(sans(11.0, 400.0)).color(p.ink3))
+                        .child(text(entries_str).font(mono(20.0, 500.0)).color(val_color)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(4.0)
+                        .child(text("命中率").font(sans(11.0, 400.0)).color(p.ink3))
+                        .child(text(hit_str).font(mono(20.0, 500.0)).color(val_color)),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            text(format!("Fake-IP 地址池 {cidr}"))
+                                .font(sans(11.0, 400.0))
+                                .color(p.ink3),
+                        )
+                        .child(text(pool_str).font(mono(11.0, 400.0)).color(p.ink3)),
+                )
+                .child(progress_bar_fluid(pool_ratio, stats.is_none(), p)),
+        );
+
+    if stats.is_none() {
+        let ver = s.app.core_version_display();
+        content = content.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(p.nav_hover)
+                .border(1.0, p.line)
+                .gap(8.0)
+                .items_start()
+                .child(icon(&icons::INFO, 14.0).color(p.ink3).pt(1.0))
+                .child(
+                    text(format!(
+                        "当前内核 (meow-rs {ver}) 暂未提供这几项数据的接口。升级到提供该接口的内核后，这里会自动显示。"
+                    ))
+                    .font(sans(11.0, 400.0))
+                    .color(p.ink2)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
+        );
+    }
+
+    content.child(el().grow(1.0)).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                button_tonal("dns-flush-cache", None, "清空 DNS 缓存", p, |st| {
+                    st.dispatch(UiCommand::FlushDnsCache);
+                })
+                .grow(1.0),
+            )
+            .child(
+                button_tonal("dns-flush-fakeip", None, "清空 Fake-IP", p, |st| {
+                    st.dispatch(UiCommand::FlushFakeIp);
+                })
+                .grow(1.0),
+            ),
+    )
+}
+
+fn submit_dns_query(st: &mut UiState) {
+    let name = st.dns_query_edit.text.trim().to_string();
+    if !name.is_empty() {
+        st.app.dns_query_draft = name.clone();
+        st.dispatch(UiCommand::QueryDns(name));
+    }
+}

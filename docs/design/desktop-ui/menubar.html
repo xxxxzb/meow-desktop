@@ -1,8 +1,8 @@
 <!doctype html>
 <!--
-  Meow menu bar flyout: high-fidelity prototype. Shares the tokens of index.html.
+  Meowoo menu bar flyout: high-fidelity prototype. Shares the Catppuccin tokens of index.html.
 
-  Ranking: primary = is my traffic going through Meow, and where it leaves (status + exit);
+  Ranking: primary = is my traffic going through Meowoo, and where it leaves (status + exit);
   secondary = the two takeover switches and the mode; tertiary = quick node switch, open window, quit.
   One glance answers "am I proxied and how fast"; one click changes the common things.
 
@@ -11,49 +11,49 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<title>Meow · 菜单栏小窗口</title>
+<title>Meowoo · 菜单栏小窗口</title>
 <style>
 :root,[data-theme="dark"]{
   --w:255,255,255;
-  --wall:radial-gradient(900px 600px at 20% 10%,#3a2c1c 0%,transparent 60%),radial-gradient(900px 700px at 90% 90%,#16243a 0%,transparent 60%),linear-gradient(160deg,#121318,#0a0b0d);
-  --bar:rgba(20,20,22,.55);
-  --bar-ink:#f2f0ec;
-  --pop:rgba(28,29,33,.86);
-  --pop-line:rgba(255,255,255,.10);
-  --pop-shadow:0 0 0 .5px rgba(0,0,0,.6),0 24px 60px -12px rgba(0,0,0,.65),0 8px 20px -8px rgba(0,0,0,.5);
-  --tile:rgba(255,255,255,.055);
-  --tile-hover:rgba(255,255,255,.085);
-  --line:rgba(255,255,255,.07);
-  --line-2:rgba(255,255,255,.11);
-  --ink:#eeebe5; --ink-2:#a3a09a; --ink-3:#74716c;
-  --accent:#e3bb7d; --accent-fill:#e3bb7d; --accent-ink:#1d1509;
-  --accent-soft:rgba(227,187,125,.13); --accent-line:rgba(227,187,125,.38);
-  --up:#93a9c9;
-  --good:#86d1a4; --good-soft:rgba(134,209,164,.12);
-  --warn:#e5c36d; --bad:#ec8576;
-  --seg-on:#3a3b41; --seg-on-shadow:0 1px 0 rgba(255,255,255,.08) inset,0 1px 2px rgba(0,0,0,.4);
-  --knob:#d8d5cf;
+  --wall:radial-gradient(900px 600px at 20% 10%,#2b2042 0%,transparent 60%),radial-gradient(900px 700px at 90% 90%,#1a2238 0%,transparent 60%),linear-gradient(160deg,#181825,#11111b);
+  --bar:rgba(24,24,37,.62);
+  --bar-ink:#cdd6f4;
+  --pop:rgba(30,30,46,.88);
+  --pop-line:rgba(205,214,244,.12);
+  --pop-shadow:0 0 0 .5px rgba(17,17,27,.65),0 24px 60px -12px rgba(17,17,27,.7),0 8px 20px -8px rgba(17,17,27,.5);
+  --tile:#313244;
+  --tile-hover:#45475a;
+  --line:rgba(205,214,244,.08);
+  --line-2:rgba(205,214,244,.13);
+  --ink:#cdd6f4; --ink-2:#bac2de; --ink-3:#a6adc8;
+  --accent:#cba6f7; --accent-fill:#cba6f7; --accent-ink:#11111b;
+  --accent-soft:rgba(203,166,247,.16); --accent-line:rgba(203,166,247,.42);
+  --up:#74c7ec;
+  --good:#a6e3a1; --good-soft:rgba(166,227,161,.14);
+  --warn:#f9e2af; --bad:#f38ba8;
+  --seg-on:#313244; --seg-on-shadow:0 1px 0 rgba(255,255,255,.08) inset,0 1px 2px rgba(17,17,27,.4);
+  --knob:#bac2de; --knob-on:#11111b;
 }
 [data-theme="light"]{
-  --w:0,0,0;
-  --wall:radial-gradient(900px 600px at 20% 10%,#f6e3c6 0%,transparent 60%),radial-gradient(900px 700px at 90% 90%,#c9d8ea 0%,transparent 60%),linear-gradient(160deg,#ece6dc,#d9dde3);
-  --bar:rgba(246,244,240,.6);
-  --bar-ink:#1c1b19;
-  --pop:rgba(250,249,246,.88);
-  --pop-line:rgba(0,0,0,.10);
-  --pop-shadow:0 0 0 .5px rgba(0,0,0,.12),0 24px 60px -14px rgba(40,30,10,.35),0 8px 20px -10px rgba(40,30,10,.2);
-  --tile:rgba(255,255,255,.75);
-  --tile-hover:#ffffff;
-  --line:rgba(0,0,0,.07);
-  --line-2:rgba(0,0,0,.11);
-  --ink:#1c1b19; --ink-2:#5d5a55; --ink-3:#8c8882;
-  --accent:#94651f; --accent-fill:#cf9f55; --accent-ink:#221707;
-  --accent-soft:rgba(207,159,85,.15); --accent-line:rgba(170,118,44,.38);
-  --up:#5f7ea8;
-  --good:#2b8a55; --good-soft:rgba(43,138,85,.11);
-  --warn:#a87a12; --bad:#c84a36;
-  --seg-on:#ffffff; --seg-on-shadow:0 1px 2px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.06);
-  --knob:#ffffff;
+  --w:76,79,105;
+  --wall:radial-gradient(900px 600px at 20% 10%,#e4d5fc 0%,transparent 60%),radial-gradient(900px 700px at 90% 90%,#cfe0f5 0%,transparent 60%),linear-gradient(160deg,#eff1f5,#dce0e8);
+  --bar:rgba(239,241,245,.68);
+  --bar-ink:#4c4f69;
+  --pop:rgba(239,241,245,.90);
+  --pop-line:rgba(76,79,105,.12);
+  --pop-shadow:0 0 0 .5px rgba(76,79,105,.14),0 24px 60px -14px rgba(76,79,105,.28),0 8px 20px -10px rgba(76,79,105,.18);
+  --tile:#ffffff;
+  --tile-hover:#f8f9fc;
+  --line:rgba(76,79,105,.08);
+  --line-2:rgba(76,79,105,.13);
+  --ink:#4c4f69; --ink-2:#5c5f77; --ink-3:#5c5f77;
+  --accent:#8839ef; --accent-fill:#8839ef; --accent-ink:#ffffff;
+  --accent-soft:rgba(136,57,239,.12); --accent-line:rgba(136,57,239,.38);
+  --up:#209fb5;
+  --good:#40a02b; --good-soft:rgba(64,160,43,.11);
+  --warn:#df8e1d; --bad:#d20f39;
+  --seg-on:#ffffff; --seg-on-shadow:0 1px 2px rgba(76,79,105,.12),0 0 0 .5px rgba(76,79,105,.08);
+  --knob:#ffffff; --knob-on:#eff1f5;
 }
 :root{
   --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;
@@ -93,8 +93,8 @@ body.still *{transition:none!important;animation:none!important}
 @keyframes pop{from{opacity:0;transform:translateY(-4px) scale(.985)}to{opacity:1;transform:none}}
 
 .hd{display:flex;align-items:center;gap:10px;padding:2px 2px 0}
-.mark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;background:linear-gradient(160deg,#f3d6a6 0%,#d7a865 55%,#b5853f 100%);box-shadow:0 1px 0 rgba(255,255,255,.35) inset}
-.mark svg{width:16px;height:16px;stroke:#2a1d0a;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.mark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;background:linear-gradient(160deg,#b4befe 0%,#cba6f7 55%,#9e72e8 100%);box-shadow:0 1px 0 rgba(255,255,255,.35) inset}
+.mark svg{width:16px;height:16px;stroke:#11111b;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .hd .t b{display:block;font-weight:600;font-size:13px}
 .hd .t span{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-2);margin-top:1px}
 .dot{width:6px;height:6px;border-radius:50%;background:var(--good);box-shadow:0 0 0 3px var(--good-soft)}
@@ -139,7 +139,7 @@ body.still *{transition:none!important;animation:none!important}
 .sw{margin-left:auto;width:28px;height:16px;border-radius:8px;background:rgba(var(--w),.14);position:relative;transition:background .2s}
 .sw::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--knob);transition:transform .2s cubic-bezier(.3,.7,.4,1);box-shadow:0 1px 2px rgba(0,0,0,.3)}
 .tile.on .sw{background:var(--accent-fill)}
-.tile.on .sw::after{transform:translateX(12px);background:#fffaf1}
+.tile.on .sw::after{transform:translateX(12px);background:var(--knob-on)}
 .tile b{display:block;font-weight:500;font-size:13px}
 .tile span.s{display:block;font-size:11px;color:var(--ink-3);margin-top:2px}
 
@@ -200,7 +200,7 @@ body.still *{transition:none!important;animation:none!important}
   <div class="flyout" id="fly">
     <div class="hd">
       <div class="mark"><svg viewBox="0 0 24 24"><path d="M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11"/></svg></div>
-      <div class="t"><b>Meow</b><span><i class="dot"></i><span id="status">正在接管流量 · 规则模式</span></span></div>
+      <div class="t"><b>Meowoo</b><span><i class="dot"></i><span id="status">正在接管流量 · 规则模式</span></span></div>
       <div class="acts">
         <button class="ib" title="打开主窗口"><svg class="i" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M3.5 9h17"/></svg></button>
         <button class="ib" title="设置"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
@@ -218,7 +218,7 @@ body.still *{transition:none!important;animation:none!important}
         <div class="rate"><div class="k"><svg class="i" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>上传</div><div class="v"><b id="rU">826</b><span id="rUU">KB/s</span></div></div>
       </div>
       <div class="spark"><svg id="spark" preserveAspectRatio="none"></svg></div>
-      <div class="hint">流量现在不经过 Meow。打开下面的系统代理或 TUN，应用就会从这个出口上网。</div>
+      <div class="hint">流量现在不经过 Meowoo。打开下面的系统代理或 TUN，应用就会从这个出口上网。</div>
     </div>
 
     <div class="tiles">
@@ -242,7 +242,7 @@ body.still *{transition:none!important;animation:none!important}
     <div class="sep"></div>
     <div class="ft">
       <button class="mi">订阅 Nebula Cloud<span class="usage"><i></i><span class="sub num">68.2 / 200 GB</span></span></button>
-      <button class="mi">打开 Meow<kbd>⌘O</kbd></button>
+      <button class="mi">打开 Meowoo<kbd>⌘O</kbd></button>
       <button class="mi">退出<kbd>⌘Q</kbd></button>
     </div>
   </div>

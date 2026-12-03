@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate and verify signed schema-v1 macOS update manifests for Meow Desktop.
+"""Generate and verify signed schema-v1 macOS update manifests for Meowoo.
 
 Uses only the Python 3 standard library with a self-contained RFC 8032 Ed25519
 implementation (zero OpenSSL/LibreSSL or third-party dependencies).
@@ -174,7 +174,7 @@ def canonical_signing_payload(
     version: str, arch: str, asset_name: str, size: int, sha256_hex: str
 ) -> bytes:
     text = (
-        "meow-desktop-app-update-v1\n"
+        "meowoo-app-update-v1\n"
         f"version={version}\n"
         f"arch={arch}\n"
         f"asset={asset_name}\n"
@@ -238,7 +238,7 @@ def decode_expected_public_key_raw(raw_pub: str) -> bytes:
             pub_raw = decoded[12:]
         else:
             raise ValueError(
-                "MEOW_APP_UPDATE_PUBLIC_KEY must be 32-byte raw base64, 44-byte Ed25519 SPKI base64, or Ed25519 PEM"
+                "MEOWOO_APP_UPDATE_PUBLIC_KEY must be 32-byte raw base64, 44-byte Ed25519 SPKI base64, or Ed25519 PEM"
             )
     _point_decompress(pub_raw)
     return pub_raw
@@ -275,19 +275,19 @@ def sign_and_verify(seed: bytes, pub_raw: bytes, payload: bytes) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate signed Meow Desktop macOS update manifest")
+    parser = argparse.ArgumentParser(description="Generate signed Meowoo macOS update manifest")
     parser.add_argument(
         "--validate-public-key",
         action="store_true",
-        help="Validate MEOW_APP_UPDATE_PUBLIC_KEY (or --public-key-file) and exit",
+        help="Validate MEOWOO_APP_UPDATE_PUBLIC_KEY (or --public-key-file) and exit",
     )
     parser.add_argument("--version", default="", help="Release semver (with or without leading v)")
-    parser.add_argument("--assets-dir", default="", help="Directory holding Meow-<ver>-macos-<arch>.zip")
+    parser.add_argument("--assets-dir", default="", help="Directory holding Meowoo-<ver>-macos-<arch>.zip")
     parser.add_argument("--output", default="", help="Output JSON manifest path")
-    parser.add_argument("--repo", default="xxxxzb/meow-desktop", help="GitHub owner/repo")
-    parser.add_argument("--private-key-env", default="MEOW_APP_UPDATE_PRIVATE_KEY")
+    parser.add_argument("--repo", default="xxxxzb/meowoo", help="GitHub owner/repo")
+    parser.add_argument("--private-key-env", default="MEOWOO_APP_UPDATE_PRIVATE_KEY")
     parser.add_argument("--private-key-file", default="")
-    parser.add_argument("--public-key-env", default="MEOW_APP_UPDATE_PUBLIC_KEY")
+    parser.add_argument("--public-key-env", default="MEOWOO_APP_UPDATE_PUBLIC_KEY")
     parser.add_argument("--public-key-file", default="")
     parser.add_argument("--published-at", default="")
     parser.add_argument("--notes", default="")
@@ -368,7 +368,7 @@ def main() -> int:
             expected_pub_raw = decode_expected_public_key_raw(raw_pub)
             if expected_pub_raw != derived_pub_raw:
                 print(
-                    "error: MEOW_APP_UPDATE_PRIVATE_KEY does not match MEOW_APP_UPDATE_PUBLIC_KEY",
+                    "error: MEOWOO_APP_UPDATE_PRIVATE_KEY does not match MEOWOO_APP_UPDATE_PUBLIC_KEY",
                     file=sys.stderr,
                 )
                 return 1
@@ -386,7 +386,7 @@ def main() -> int:
 
     platforms: dict[str, dict[str, object]] = {}
     for arch in target_arches:
-        asset_name = f"Meow-{version}-macos-{arch}.zip"
+        asset_name = f"Meowoo-{version}-macos-{arch}.zip"
         zip_path = assets_dir / asset_name
         if not zip_path.is_file():
             if args.require_all_arches:
@@ -411,7 +411,7 @@ def main() -> int:
 
     if not platforms:
         print(
-            f"error: no Meow-{version}-macos-<arch>.zip archives found in {assets_dir} "
+            f"error: no Meowoo-{version}-macos-<arch>.zip archives found in {assets_dir} "
             f"for arches: {', '.join(target_arches)}",
             file=sys.stderr,
         )

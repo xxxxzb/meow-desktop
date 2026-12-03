@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/meow-desktop-model",
-    "crates/meow-helper-proto",
-    "crates/meow-core-client",
-    "crates/meow-core-manager",
-    "crates/meow-platform",
-    "crates/meow-helper",
-    "crates/meow-desktop-ui",
-    "crates/meow-desktop",
+    "crates/meowoo-model",
+    "crates/meowoo-helper-proto",
+    "crates/meowoo-core-client",
+    "crates/meowoo-core-manager",
+    "crates/meowoo-platform",
+    "crates/meowoo-helper",
+    "crates/meowoo-ui",
+    "crates/meowoo",
 ]
 
 [workspace.package]
@@ -16,11 +16,11 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Native GPU-rendered macOS proxy desktop client supervising the meow-rs core"
-repository = "https://github.com/xxxxzb/meow-desktop"
-homepage = "https://github.com/xxxxzb/meow-desktop"
+description = "Native GPU-rendered macOS proxy client supervising the meow-rs core"
+repository = "https://github.com/xxxxzb/meowoo"
+homepage = "https://github.com/xxxxzb/meowoo"
 readme = "README.md"
-keywords = ["proxy", "macos", "desktop", "meow", "rune"]
+keywords = ["proxy", "macos", "meowoo", "meow", "rune"]
 categories = ["network-programming", "gui"]
 
 [workspace.lints.rust]
@@ -41,14 +41,14 @@ uninlined_format_args = "warn"
 
 [workspace.dependencies]
 # Workspace crates
-meow-desktop-model = { path = "crates/meow-desktop-model" }
-meow-helper-proto = { path = "crates/meow-helper-proto" }
-meow-core-client = { path = "crates/meow-core-client" }
-meow-core-manager = { path = "crates/meow-core-manager" }
-meow-platform = { path = "crates/meow-platform" }
-meow-desktop-ui = { path = "crates/meow-desktop-ui" }
+meowoo-model = { path = "crates/meowoo-model" }
+meowoo-helper-proto = { path = "crates/meowoo-helper-proto" }
+meowoo-core-client = { path = "crates/meowoo-core-client" }
+meowoo-core-manager = { path = "crates/meowoo-core-manager" }
+meowoo-platform = { path = "crates/meowoo-platform" }
+meowoo-ui = { path = "crates/meowoo-ui" }
 
-# Rune UI (ONLY meow-desktop-ui may depend on this; pinned to anomalyco/rune dev@3993b5c)
+# Rune UI (ONLY meowoo-ui may depend on this; pinned to anomalyco/rune dev@3993b5c)
 rune = { git = "https://github.com/anomalyco/rune", rev = "3993b5cf54a9f8143adf3f196263b8218d8d4919", features = ["native-file-dialog"] }
 tray-icon = { version = "0.27", default-features = false }
 

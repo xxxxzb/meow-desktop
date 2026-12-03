@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and package Meow desktop as a native macOS .app bundle (`dist/Meow.app`),
-# and by default install it into `/Applications/Meow.app` (or `~/Applications/Meow.app`).
+# Build and package Meowoo as a native macOS .app bundle (`dist/Meowoo.app`),
+# and by default install it into `/Applications/Meowoo.app` (or `~/Applications/Meowoo.app`).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="Meow"
-BIN_NAME="meow-desktop"
-BUNDLE_ID="app.meow.desktop"
+APP_NAME="Meowoo"
+BIN_NAME="meowoo"
+BUNDLE_ID="app.meowoo"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 
@@ -20,20 +20,29 @@ DO_ZIP=0
 VERSION_OVERRIDE=""
 ARCH_LABEL="arm64"
 BUNDLE_CORE=1
-CORE_OVERRIDE="${MEOW_CORE_BINARY:-}"
-SIGN_ID="${MEOW_CODESIGN_IDENTITY:--}"
+trim_ws() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+MEOWOO_CORE_BINARY_TRIMMED="$(trim_ws "${MEOWOO_CORE_BINARY:-}")"
+MEOW_CORE_BINARY_TRIMMED="$(trim_ws "${MEOW_CORE_BINARY:-}")"
+CORE_OVERRIDE="${MEOWOO_CORE_BINARY_TRIMMED:-${MEOW_CORE_BINARY_TRIMMED}}"
+SIGN_ID="${MEOWOO_CODESIGN_IDENTITY:--}"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/package-macos.sh [options]
 
-Build Meow.app for Apple Silicon macOS (arm64), bundle the meow core binary and
-app icon, ad-hoc sign it, and install to /Applications/Meow.app by default.
+Build Meowoo.app for Apple Silicon macOS (arm64), bundle the meow core binary and
+app icon, ad-hoc sign it, and install to /Applications/Meowoo.app by default.
 
 Options:
   --debug              Build debug binary instead of release (faster local iteration)
-  --no-install         Only produce dist/Meow.app; do not install into Applications
-  --install-dir <dir>  Install Meow.app into a custom directory
+  --no-install         Only produce dist/Meowoo.app; do not install into Applications
+  --install-dir <dir>  Install Meowoo.app into a custom directory
   --dmg                Also build a drag-to-Applications .dmg + .sha256 under dist/
   --zip                Also build a signed .zip archive + .sha256 under dist/
   --version <ver>      Override version label used in bundle & archive filenames
@@ -41,7 +50,7 @@ Options:
   --core <path>        Explicit path to the meow core binary to bundle
   --no-core            Skip bundling the meow core binary into Resources/core/meow
   --sign <identity>    codesign identity (default: "-", ad-hoc)
-  --open               Launch Meow.app after packaging/installing
+  --open               Launch Meowoo.app after packaging/installing
   -h, --help           Show this help message
 EOF
 }
@@ -116,12 +125,12 @@ fi
 
 HOST_ARCH="$(uname -m)"
 if [[ "$HOST_ARCH" != "arm64" ]]; then
-  echo "error: Meow Desktop only supports Apple Silicon macOS (arm64); Intel Mac (${HOST_ARCH}) is not supported" >&2
+  echo "error: Meowoo only supports Apple Silicon macOS (arm64); Intel Mac (${HOST_ARCH}) is not supported" >&2
   exit 1
 fi
 
 if [[ "$ARCH_LABEL" != "arm64" ]]; then
-  echo "error: unsupported --arch '${ARCH_LABEL}'; Meow Desktop only supports Apple Silicon (arm64)" >&2
+  echo "error: unsupported --arch '${ARCH_LABEL}'; Meowoo only supports Apple Silicon (arm64)" >&2
   exit 2
 fi
 
@@ -190,7 +199,7 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/meow-package.XXXXXX")"
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/meowoo-package.XXXXXX")"
 cleanup() {
   rm -rf "$WORK_TMP"
 }
@@ -328,7 +337,7 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
   mkdir -p "$INSTALL_DIR"
   TARGET_APP="$INSTALL_DIR/${APP_NAME}.app"
 
-  # Ask an already-running Meow.app to quit cleanly so system proxy and core tear down properly.
+  # Ask an already-running Meowoo.app to quit cleanly so system proxy and core tear down properly.
   if pgrep -f "/${APP_NAME}.app/Contents/MacOS/${BIN_NAME}$" >/dev/null 2>&1; then
     echo "==> Quitting running ${APP_NAME}.app before replacing..."
     osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true

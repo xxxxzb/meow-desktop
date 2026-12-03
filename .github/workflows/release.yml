@@ -15,7 +15,7 @@ on:
         required: false
         default: 'v0.30.0'
       allow_skip_update_signing:
-        description: 'Allow building/publishing without MEOW_APP_UPDATE_PUBLIC_KEY / MEOW_APP_UPDATE_PRIVATE_KEY (debug/manual override only)'
+        description: 'Allow building/publishing without MEOWOO_APP_UPDATE_PUBLIC_KEY / MEOWOO_APP_UPDATE_PRIVATE_KEY (debug/manual override only)'
         required: false
         type: boolean
         default: false
@@ -69,16 +69,16 @@ jobs:
 
       - name: Validate app update public key
         env:
-          MEOW_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
+          MEOWOO_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
           ALLOW_SKIP_UPDATE_SIGNING: ${{ inputs.allow_skip_update_signing || 'false' }}
         run: |
           set -euo pipefail
-          if [[ -n "${MEOW_APP_UPDATE_PUBLIC_KEY}" ]]; then
+          if [[ -n "${MEOWOO_APP_UPDATE_PUBLIC_KEY}" ]]; then
             python3 scripts/generate-app-update-manifest.py --validate-public-key
           elif [[ "${ALLOW_SKIP_UPDATE_SIGNING}" == "true" ]]; then
-            echo "::warning::MEOW_APP_UPDATE_PUBLIC_KEY is unset and allow_skip_update_signing=true; packaged app will degrade to manual-download-only updates."
+            echo "::warning::MEOWOO_APP_UPDATE_PUBLIC_KEY is unset and allow_skip_update_signing=true; packaged app will degrade to manual-download-only updates."
           else
-            echo "::error::MEOW_APP_UPDATE_PUBLIC_KEY secret is required for release builds so the packaged app can verify future in-app updates. Configure the secret or dispatch with allow_skip_update_signing=true."
+            echo "::error::MEOWOO_APP_UPDATE_PUBLIC_KEY secret is required for release builds so the packaged app can verify future in-app updates. Configure the secret or dispatch with allow_skip_update_signing=true."
             exit 1
           fi
 
@@ -120,8 +120,8 @@ jobs:
 
       - name: Build and package DMG + ZIP
         env:
-          MEOW_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
-          MEOW_CODESIGN_REQUIREMENT: ${{ vars.MEOW_CODESIGN_REQUIREMENT }}
+          MEOWOO_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
+          MEOWOO_CODESIGN_REQUIREMENT: ${{ vars.MEOWOO_CODESIGN_REQUIREMENT || vars.MEOW_CODESIGN_REQUIREMENT }}
         run: |
           ./scripts/package-macos.sh \
             --no-install \
@@ -134,12 +134,12 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: meow-macos-arm64
+          name: meowoo-macos-arm64
           path: |
-            dist/Meow-*.dmg
-            dist/Meow-*.dmg.sha256
-            dist/Meow-*.zip
-            dist/Meow-*.zip.sha256
+            dist/Meowoo-*.dmg
+            dist/Meowoo-*.dmg.sha256
+            dist/Meowoo-*.zip
+            dist/Meowoo-*.zip.sha256
           retention-days: 1
           if-no-files-found: error
 
@@ -160,7 +160,7 @@ jobs:
       - name: Download built artifacts
         uses: actions/download-artifact@v8
         with:
-          name: meow-macos-arm64
+          name: meowoo-macos-arm64
           path: release-assets
 
       - name: Generate combined SHA256SUMS.txt
@@ -171,15 +171,15 @@ jobs:
 
       - name: Generate and verify signed update manifest
         env:
-          MEOW_APP_UPDATE_PRIVATE_KEY: ${{ secrets.MEOW_APP_UPDATE_PRIVATE_KEY }}
-          MEOW_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
+          MEOWOO_APP_UPDATE_PRIVATE_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PRIVATE_KEY || secrets.MEOW_APP_UPDATE_PRIVATE_KEY }}
+          MEOWOO_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
           ALLOW_SKIP_UPDATE_SIGNING: ${{ inputs.allow_skip_update_signing || 'false' }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          if [[ -n "${MEOW_APP_UPDATE_PRIVATE_KEY}" ]]; then
-            if [[ -z "${MEOW_APP_UPDATE_PUBLIC_KEY//[[:space:]]/}" ]]; then
-              echo "::error::MEOW_APP_UPDATE_PUBLIC_KEY secret is required whenever MEOW_APP_UPDATE_PRIVATE_KEY is set so generate-app-update-manifest.py can verify the signing private key matches the embedded public key."
+          if [[ -n "${MEOWOO_APP_UPDATE_PRIVATE_KEY}" ]]; then
+            if [[ -z "${MEOWOO_APP_UPDATE_PUBLIC_KEY//[[:space:]]/}" ]]; then
+              echo "::error::MEOWOO_APP_UPDATE_PUBLIC_KEY secret is required whenever MEOWOO_APP_UPDATE_PRIVATE_KEY is set so generate-app-update-manifest.py can verify the signing private key matches the embedded public key."
               exit 1
             fi
             python3 scripts/generate-app-update-manifest.py \
@@ -188,11 +188,11 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --arches arm64 \
               --require-all-arches \
-              --output release-assets/meow-desktop-update-manifest.json
+              --output release-assets/meowoo-update-manifest.json
           elif [[ "${ALLOW_SKIP_UPDATE_SIGNING}" == "true" ]]; then
-            echo "::warning::MEOW_APP_UPDATE_PRIVATE_KEY is unset and allow_skip_update_signing=true; publishing release without meow-desktop-update-manifest.json"
+            echo "::warning::MEOWOO_APP_UPDATE_PRIVATE_KEY is unset and allow_skip_update_signing=true; publishing release without meowoo-update-manifest.json"
           else
-            echo "::error::MEOW_APP_UPDATE_PRIVATE_KEY secret is required to sign meow-desktop-update-manifest.json. Configure the Ed25519 signing secret or dispatch with allow_skip_update_signing=true."
+            echo "::error::MEOWOO_APP_UPDATE_PRIVATE_KEY secret is required to sign meowoo-update-manifest.json. Configure the Ed25519 signing secret or dispatch with allow_skip_update_signing=true."
             exit 1
           fi
 
@@ -202,15 +202,15 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           ASSETS=(
-            release-assets/Meow-*.dmg
-            release-assets/Meow-*.zip
+            release-assets/Meowoo-*.dmg
+            release-assets/Meowoo-*.zip
             release-assets/SHA256SUMS.txt
           )
-          if [[ -f release-assets/meow-desktop-update-manifest.json ]]; then
-            ASSETS+=(release-assets/meow-desktop-update-manifest.json)
+          if [[ -f release-assets/meowoo-update-manifest.json ]]; then
+            ASSETS+=(release-assets/meowoo-update-manifest.json)
           fi
           gh release create "$TAG" \
             "${ASSETS[@]}" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Meow Desktop ${TAG}" \
+            --title "Meowoo ${TAG}" \
             --generate-notes

@@ -130,7 +130,7 @@ cmd_drive() {
   [[ "$chrome" == true ]] && args+=(--chrome)
   [[ "$first_pixels" == true ]] && args+=(--first-pixels)
   if [[ "$trace" == true ]]; then
-    args+=(--trace "${out_dir}/${base_name}.trace.jsonl")
+    args+=(--trace-all --trace "${out_dir}/${base_name}.trace.jsonl")
   fi
 
   "$BIN" "${args[@]}" >"$log_out" 2>&1
@@ -199,7 +199,7 @@ cmd_motion_audit() {
   local trace_out="${out_dir}/${scene}.trace.jsonl"
   local log_out="${out_dir}/${scene}.motion.log"
 
-  "$BIN" --scene "$scene" --script "$script_file" --frames "$frames" --fps 60 --trace "$trace_out" >"$log_out" 2>&1
+  "$BIN" --scene "$scene" --script "$script_file" --frames "$frames" --fps 60 --trace-all --trace "$trace_out" >"$log_out" 2>&1
   echo "[motion-audit] Trace recorded -> ${trace_out}"
   if [[ -f "$RUNE_MOTION_ANALYZE" ]]; then
     uv run python "$RUNE_MOTION_ANALYZE" "$trace_out" >>"$log_out" 2>&1 || {

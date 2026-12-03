@@ -91,7 +91,7 @@ Verify zero overlap with macOS window traffic lights at default or minimum windo
 
 ### 4. Motion-lint & idle zero-redraw audit (`motion-audit`)
 
-Capture `--trace` JSONL over an interaction script and run Rune's `motion-audit/analyze.py` (when available) to catch jank, unexpected retargets, or idle redraws (`at-rest frames 0`):
+Capture `--trace-all --trace` JSONL over an interaction script and run Rune's `motion-audit/analyze.py` (when available) to catch pops, jumps, invisible work, jank, unexpected retargets, or idle redraws (`at-rest frames` drawing none):
 
 ```bash
 .agents/skills/verify-meowoo/scripts/verify-meowoo.sh motion-audit \

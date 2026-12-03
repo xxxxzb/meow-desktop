@@ -113,7 +113,7 @@ Meowoo stays tucked into your macOS menu bar as a native `NSStatusItem`. Click t
 
 ## Why Meowoo
 
-- **Pure-Rust GPU rendering with no Electron or WebView.** Both the main window and the menu bar popover render directly with [Rune UI](https://github.com/anomalyco/rune) over Metal (`wgpu`). Idle frames cost zero redraws, and `--background` lets Meowoo stay quietly in your menu bar without a Dock icon.
+- **Pure-Rust GPU rendering with no Electron or WebView.** Both the main window and the menu bar popover render directly with [Rune UI](https://github.com/anomalyco/rune) over Metal (`wgpu`). Idle frames cost zero redraws. Closing the main window or dismissing the popover releases the GPU swapchain and Metal context, and hiding both windows hibernates background WebSocket telemetry streams and periodic UI polling.
 - **Calm, supervised `meow` core lifecycle.** Meowoo supervises [meow-rs](https://github.com/meow-rs/meow-rs) (`>= 0.30`) over a local Unix domain socket (`controller.sock`) authenticated with a `0600` Bearer secret. Before starting or upgrading, Meowoo checks the binary and generated config with `meow -v` and `meow -t`. Bounded crash backoff and upgrade rollback are backed by an exhaustive BFS formal state-machine test.
 - **Offline subscription and URI parsing.** Meowoo loads Clash and mihomo YAML profiles as well as plaintext and Base64 share links (`ss://`, `trojan://`, `vless://`, `vmess://`, `hysteria2://`, `hy2://`, `anytls://`) locally on your Mac. Your node credentials never go to an external converter.
 - **Clear security boundaries.**
@@ -126,32 +126,37 @@ Meowoo stays tucked into your macOS menu bar as a native `NSStatusItem`. Click t
 
 ## Measured memory
 
-Electron and WebView proxy clients often use 200 to 400 MB or more of RAM before traffic flows. Because both Meowoo and `meow` compile to native Rust binaries, the daily menu bar background pair uses about **42 MiB** of physical footprint, and keeping the full Retina GPU window open stays around **117 MiB** combined.
+Electron and WebView proxy clients often use 200 to 400 MB or more of RAM before traffic flows. Because both Meowoo and `meow` compile to native Rust binaries, the `--background` menu bar pair uses about **25.6 MiB** of physical footprint. Keeping the full `1280x820` Retina GPU window open stays around **109.8 MiB** combined. Closing the main window back to the menu bar releases the GPU swapchain and Metal context and hibernates telemetry streams, dropping the client footprint by **69.6%** to **38.8 MiB** combined.
 
-Measurements from 5 interleaved isolated cold launches per mode using the `0.2.0` release build (median and min to max range):
+Measurements from 5 interleaved isolated rounds using the `0.4.0` release build (median and min to max range):
 
 | Mode | Meowoo client `phys_footprint` | `meow` core `phys_footprint` | Combined `phys_footprint` | Combined `ps -o rss=` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Menu bar background** (`--background`, no main window) | **35.6 MiB** (32.2 to 36.4 MiB) | **7.6 MiB** (6.9 to 8.2 MiB) | **42.4 MiB** (39.1 to 43.9 MiB) | **97.2 MiB** (93.7 to 98.7 MiB) |
-| **Main window open** (`1280x820` Retina GPU window) | **109.3 MiB** (109.1 to 113.1 MiB) | **7.7 MiB** (7.4 to 7.9 MiB) | **117.0 MiB** (116.5 to 120.8 MiB) | **110.8 MiB** (110.2 to 114.9 MiB) |
+| **Menu bar background** (`--background`, no main window) | **19.4 MiB** (18.9 to 23.2 MiB) | **6.0 MiB** (5.3 to 6.3 MiB) | **25.6 MiB** (24.3 to 29.1 MiB) | **84.5 MiB** (82.4 to 88.0 MiB) |
+| **Main window closed** (menu bar only, GPU released) | **31.3 MiB** (27.8 to 31.4 MiB) | **7.9 MiB** (7.4 to 8.2 MiB) | **38.8 MiB** (35.4 to 39.7 MiB) | **110.2 MiB** (106.7 to 111.1 MiB) |
+| **Main window open** (`1280x820` Retina GPU window) | **102.6 MiB** (99.1 to 103.5 MiB) | **7.6 MiB** (7.1 to 7.8 MiB) | **109.8 MiB** (106.4 to 111.2 MiB) | **110.7 MiB** (107.6 to 112.3 MiB) |
 
 Environment, commands, and breakdown:
 
 - **Machine.** Apple M1 Pro (10-core CPU, 16 GB unified memory), macOS 15.6.1 (24G90).
-- **Binaries.** `cargo build --release -p meowoo` (`0.2.0`) supervising `/opt/homebrew/bin/meow` (`Meow Meta 0.30.0`).
-- **Reproducible commands** (each run uses a fresh short `MEOWOO_DATA_DIR` and an unused `MEOWOO_MIXED_PORT`):
+- **Binaries.** `cargo build --release -p meowoo` (`0.4.0`) supervising `/opt/homebrew/bin/meow` (`Meow Meta 0.30.0`).
+- **Reproducible commands** (each run uses a fresh short `MEOWOO_DATA_DIR`, an unused `MEOWOO_MIXED_PORT`, and `MEOWOO_NO_SYSPROXY=1` so host system proxy settings remain untouched):
   ```bash
   # 1. Menu bar background mode
-  MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/mw-bg MEOWOO_MIXED_PORT=17901 \
+  MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/mw-bg MEOWOO_MIXED_PORT=17901 \
     MEOWOO_CORE_BINARY=/opt/homebrew/bin/meow target/release/meowoo --background
 
-  # 2. Foreground main window mode
-  MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/mw-fg MEOWOO_MIXED_PORT=17902 \
+  # 2. Foreground main window mode (sample open state, then press Cmd+W and settle 3s for closed state)
+  MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/mw-fg MEOWOO_MIXED_PORT=17902 \
     MEOWOO_CORE_BINARY=/opt/homebrew/bin/meow target/release/meowoo
   ```
-- **Procedure.** Each run alternated background and foreground launches, waited for `controller.sock` to answer `GET /version` with HTTP `200 OK` (median ready time: `220.8 ms` background, `327.7 ms` foreground), waited 3 seconds in steady state, re-checked `GET /version`, and sampled both PIDs with macOS `proc_pid_rusage` (`RUsageInfoV4::ri_phys_footprint`, the same metric shown in Activity Monitor and on Meowoo's Overview page) and `ps -o rss=`. Every run stopped both processes and verified zero leftover processes or temp files.
-- **Why the open window adds ~74.5 MiB.** A separate `vmmap -summary` profile shows that about **61 MiB** of the increase comes from GPU surfaces for the `2560x1640` Retina window (`IOSurface` grows from `5.0 MiB` to `53.0 MiB`, and `IOAccelerator (graphics)` grows from `6.3 MiB` to `18.9 MiB`), while Rust `MALLOC_*` heap grows by only `5.5 MiB`. In `--background` mode, `ps -o rss=` exceeds `phys_footprint` because macOS RSS counts shared read-only system frameworks (AppKit and Metal), whereas `phys_footprint` tracks private dirty pages and GPU surfaces.
-- **Scope note.** These figures measure the idle default bootstrap profile. Large rule sets, heavy DNS caches, and high concurrency increase `meow` core memory during active browsing.
+- **Procedure.** Each round alternated `--background` and foreground launches, waited for `controller.sock` to answer `GET /version` with HTTP `200 OK` (median ready time `217.9 ms` background and `275.6 ms` foreground), settled 3 seconds, re-checked `GET /version`, and sampled both PIDs with macOS `proc_pid_rusage` (`RUsageInfoV4::ri_phys_footprint`, matching Activity Monitor and Meowoo's Overview page), `ps -o rss=`, and `vmmap -summary` / `footprint -p`. Closing the main window and opening/dismissing the menu bar popover each settled 3 seconds before sampling. Every run exited cleanly with zero leftover processes or temp files.
+- **GPU release and memory breakdown.**
+  - Opening the `2560x1640` Retina window adds GPU surfaces and Metal allocations (`IOSurface` dirty median `48.0 MiB`, `IOAccelerator` dirty median `14.0 MiB`, and ~`10.2 MiB` of `owned unmapped memory`).
+  - Closing the main window drops `IOSurface` dirty pages to `0 B` in all 5 rounds and reduces `IOAccelerator` to `0.44 to 0.69 MiB` (`-69.6%` client `phys_footprint`). The ~`12 MiB` difference compared with cold `--background` (`IOSurface 0 B`, `IOAccelerator <= 0.34 MiB`, `MALLOC_* 12.1 MiB`) comes from keeping the main `Runtime` alive (`MALLOC_* ~22.0 MiB` for font tables, layout state, page selection, and input drafts) so reopening preserves state immediately.
+  - Opening the menu bar popover and dismissing it with `Esc` returns client `phys_footprint` to a median of `32.3 MiB` (`41.3 MiB` combined) with `IOSurface` at `0 B` and `IOAccelerator <= 0.44 MiB`. Across 5 consecutive main-window open/close cycles, closed client footprint stayed flat at `31.9 to 35.3 MiB` with `IOSurface` at `0 B` on every cycle.
+- **Silent idle CPU and wakeups.** When both windows are hidden, Meowoo closes all 4 WebSocket telemetry streams and stops the 250 ms UI poll timer while keeping external system-proxy conflict checks active. An 8-second idle sample after closing the main window used `12.4 ms` of CPU (`0.16%`) and `0.12` `pkg_idle_wkups/s` (`0.49%` CPU and `0.00` `pkg_idle_wkups/s` in `--background`).
+- **Scope note.** These figures measure the idle default bootstrap profile. Large rule sets, heavy DNS caches, and high concurrency increase `meow` core memory during active browsing. In background and closed-window modes, `ps -o rss=` exceeds `phys_footprint` because macOS RSS counts shared read-only system frameworks (AppKit and Metal), whereas `phys_footprint` tracks private dirty pages and GPU surfaces.
 
 ---
 

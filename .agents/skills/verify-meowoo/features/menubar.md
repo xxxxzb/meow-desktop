@@ -13,8 +13,9 @@ The legacy in-window preview button (`tb-menubar-toggle`) has been removed from 
 - `menubar-nodes` selects quick nodes (`mb-node-自动选择`, `mb-node-东京 03`, etc.) or jumps to all nodes (`mb-all-nodes`).
 - `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings` / `mb-sub-item`), triggers app update restart/download (`mb-app-update` in `menubar-update-ready` and `menubar-update-manual`), or quits (`mb-quit`).
 - `menubar-context-menu` opens on right-click with checkable `系统代理` / `TUN 模式`, separator, dynamic application update item (`检查应用更新…` / `重启更新 Meowoo vX.Y.Z` / `下载新版本 vX.Y.Z…`), `打开 Meowoo`, and `退出 Meowoo`.
-- `menubar-dock-lifecycle` hides the Dock icon when closing the main window (`Cmd+W` / red close button) while keeping the status item and `meow` core alive, and restores the Dock icon on reopen.
-- `menubar-background-launch` starts silently with `--background` (accessory mode, no Dock icon, no main window) while still starting `meow` core and registering the status item.
+- `menubar-dock-lifecycle` hides the Dock icon and releases the main window's `NSWindow`, `CAMetalLayer` swapchain, and `Arc<Gpu>` (`release_gpu_when_closed()`) when closing the main window (`Cmd+W` / red close button), clearing and `shrink_to_fit()`-ing transient buffers (connections, logs, DNS records) while preserving page selection, scroll position, and input drafts across reopen; restores the Dock icon on reopen.
+- `menubar-popover-gpu-release` runs the popover as a non-activating panel (`nonactivating_panel(true).corner_radius(14.0).shadow(true).level(25)` + `.fit_content_height().windowless().keep_running().release_gpu_when_closed()`) instead of `launcher_panel()`, sends a trimmed `popover_snapshot()` (excluding connections, logs, rules, and DNS tables), pre-measures first-open natural height (`measure_popover_height`) to prevent first-open clipping, and clears the popover snapshot + releases GPU resources on dismiss (`hide_and_clear_popover`).
+- `menubar-background-launch` starts silently with `--background` (accessory mode, no Dock icon, no main window), installs the native tray, starts `meow` core, reports initial `SetUiVisibility { main_visible: false, popover_visible: false }` on first resume, and stops the 250 ms `on_poll` timer while both windows are hidden and no auto-dismissing toast is active.
 
 ## How to get to it (user POV)
 
@@ -63,17 +64,23 @@ Never use production `~/Library/Application Support/Meowoo` or kill unrelated pr
    (`MEOWOO_NO_SYSPROXY=1` prevents host `scutil`/`networksetup` side effects during manual menubar checks; use `MEOWOO_DEMO=1` to inspect the active `M` + 2-line speed state without starting a core.)
 2. **Probe live `NSStatusItem` via `Quartz` (`uv run`)**: query `CGWindowListCopyWindowInfo` for `kCGWindowOwnerPID == <pid>` and confirm a status-bar-level (`kCGWindowLayer == 25`) window exists at the top of the screen, plus `meow.pid` / `controller.sock` inside `/tmp/meowoo-menubar-live`.
 3. **Drive real menu bar interactions & capture top-right screenshots (`screencapture -R`)**:
-   - Left-click the status item: confirm the `340pt` floating popover (`menubar-popover`) appears directly below the status item with rounded corners and native shadow, and capture a top-right screenshot.
+   - Left-click the status item (note: send real CoreGraphics `CGEvent` mouse-down/up at the `NSStatusItem` center; `osascript AXPress` does not trigger `tray-icon` click handlers): confirm the `340pt` floating popover (`menubar-popover`) appears directly below the status item on the very first frame with zero `(0,0)` jump, full unclipped height, `14.0` corner radius, and native shadow, and capture a top-right screenshot.
    - Re-click the status item / press `Escape` / click outside: confirm clean dismissal with zero flicker reopen.
    - Right-click the status item: confirm native macOS context menu shows `系统代理`, `TUN 模式`, `打开 Meowoo`, `退出 Meowoo`.
    - Close main window (`Cmd+W` or red close button): confirm main window disappears, Dock activation policy switches to accessory (no Dock icon), and both the status item and `meow` core remain alive.
-   - Reopen via popover (`打开 Meowoo` / `Cmd+O`) or right-click menu: confirm Dock icon returns and main window focuses.
-4. **Verify `--background` silent launch:**
+   - Reopen via popover (`打开 Meowoo` / `Cmd+O`) or right-click menu: confirm Dock icon returns, main window focuses, and live uptime reflects total elapsed wall-clock time across the hidden interval.
+4. **Verify GPU release & memory reclamation (`vmmap -summary` / `footprint -p <pid>`)**:
+   - Build release (`cargo build --release -p meowoo`) and check `vmmap -summary <pid>` after settling 3 seconds in each idle state:
+     - `--background` launch: `IOSurface` dirty == `0 B`, `IOAccelerator` dirty `< 2 MiB`.
+     - Main window closed (`Cmd+W`): `IOSurface` dirty == `0 B`, `IOAccelerator` dirty `< 2 MiB`, client `phys_footprint` drops by `>= 60%` vs main-window-open state.
+     - Popover opened then dismissed (`Esc`): `IOSurface` dirty == `0 B`, `IOAccelerator` dirty `< 2 MiB`.
+   - Run 5 consecutive main-window open/close cycles and confirm closed `phys_footprint` stays flat with `IOSurface == 0 B` on every cycle.
+5. **Verify `--background` silent launch:**
    ```bash
    MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-bg MEOWOO_MIXED_PORT=17991 target/debug/meowoo --background &
    ```
    Confirm zero main window, accessory activation policy (no Dock icon), active `NSStatusItem` in the menu bar, and live `meow` core running inside `/tmp/meowoo-menubar-bg`.
-5. **Verify clean quit teardown:** trigger Quit (`Cmd+Q` / popover `退出` / right-click `退出 Meowoo`) and confirm the `meowoo` process, its `meow` child, `meow.pid`, `controller.sock`, and `NSStatusItem` window are all gone. Remove the temporary data directories afterwards.
+6. **Verify clean quit teardown:** trigger Quit (`Cmd+Q` / popover `退出` / right-click `退出 Meowoo`) and confirm the `meowoo` process, its `meow` child, `meow.pid`, `controller.sock`, and `NSStatusItem` window are all gone. Remove the temporary data directories afterwards.
 
 ## Gotchas
 

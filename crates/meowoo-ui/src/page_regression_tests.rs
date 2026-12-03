@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ColorTheme, ConnectionEntry,
-    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DnsMode,
-    HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page,
-    Port, ProcessMemorySnapshot, SystemProxyConflictKind, SystemProxyState,
-    SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TunStatus, UiCommand,
-    UpdateChannel,
+    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DelayHistoryEntry,
+    DnsMode, HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode,
+    PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode,
+    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
+    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial};
 
@@ -596,6 +596,170 @@ fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
         vec!["界面", "89.8 MB"]
     );
     assert_eq!(texts_under_key(&rt, "ov-mem-core"), vec!["内核", "—"]);
+}
+
+#[test]
+fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after_delay_tests() {
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    let mut rt = Runtime::new(
+        UiState::new(AppState::default(), Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Fresh non-demo state before core startup: no fabricated 99.8%, no fake 0.30.0 version, no fake "最近 1 小时".
+    assert_eq!(texts_under_key(&rt, "ov-exit-ip"), vec!["出口 IP", "—"]);
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-location"),
+        vec!["所在地", "—"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-stability"),
+        vec!["稳定性", "—"]
+    );
+    let all_initial_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting)
+        .filter_map(|el| el.text)
+        .collect();
+    assert!(
+        !all_initial_texts.iter().any(|t| t.contains("99.8%")),
+        "initial overview must never render hardcoded 99.8%: {all_initial_texts:?}"
+    );
+    assert!(
+        !all_initial_texts.iter().any(|t| t.contains("0.30.0")),
+        "stopped core must never fabricate version 0.30.0: {all_initial_texts:?}"
+    );
+    assert!(
+        !all_initial_texts.iter().any(|t| t.contains("最近 1 小时")),
+        "rule hits card must use real session scope rather than fabricated 1-hour window"
+    );
+
+    // 2. Real core starts with 0 traffic and an untested proxy exit node: stability stays "—".
+    let mut snap = ProxiesSnapshot::default();
+    snap.proxies.insert(
+        "DIRECT".into(),
+        ProxyNode {
+            name: "DIRECT".into(),
+            proxy_type: "Direct".into(),
+            alive: true,
+            ..Default::default()
+        },
+    );
+    snap.proxies.insert(
+        "东京 01".into(),
+        ProxyNode {
+            name: "东京 01".into(),
+            proxy_type: "VLESS".into(),
+            alive: true,
+            udp: true,
+            ..Default::default()
+        },
+    );
+    snap.proxies.insert(
+        "节点选择".into(),
+        ProxyNode {
+            name: "节点选择".into(),
+            proxy_type: "Selector".into(),
+            alive: true,
+            all: Some(vec!["东京 01".into(), "DIRECT".into()]),
+            now: Some("东京 01".into()),
+            ..Default::default()
+        },
+    );
+    ev_tx
+        .send(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.31.0".into(),
+            pid: Some(4242),
+            started_at_unix: 1_764_640_000,
+            under_helper: false,
+        }))
+        .expect("send core running");
+    ev_tx
+        .send(BackendEvent::Proxies(snap.clone()))
+        .expect("send untested proxies");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.05);
+
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-stability"),
+        vec!["稳定性", "—"]
+    );
+    assert!(
+        !rt.elements()
+            .into_iter()
+            .filter(|el| !el.exiting)
+            .filter_map(|el| el.text)
+            .any(|t| t.contains("99.8%")),
+        "running untested core must never display hardcoded 99.8%"
+    );
+
+    // 3. After real delay-test history arrives (3 passes + 1 timeout = 75%) and exit IP resolves.
+    let sample = |delay: u16| DelayHistoryEntry {
+        time: "2026-12-03T00:00:00Z".into(),
+        delay,
+    };
+    if let Some(node) = snap.proxies.get_mut("东京 01") {
+        node.delay = Some(46);
+        node.history = vec![sample(44), sample(0), sample(48), sample(46)];
+    }
+    ev_tx
+        .send(BackendEvent::Proxies(snap.clone()))
+        .expect("send tested proxies");
+    ev_tx
+        .send(BackendEvent::ExitIp {
+            ip: "198.51.100.42".into(),
+            location: Some("日本 · 东京".into()),
+        })
+        .expect("send exit ip");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.10);
+
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-ip"),
+        vec!["出口 IP", "198.51.100.42"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-location"),
+        vec!["所在地", "日本 · 东京"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-stability"),
+        vec!["稳定性", "75%"]
+    );
+
+    // 4. Switching primary selector to built-in DIRECT resets stability back to "—".
+    if let Some(group) = snap.proxies.get_mut("节点选择") {
+        group.now = Some("DIRECT".into());
+    }
+    ev_tx
+        .send(BackendEvent::Proxies(snap))
+        .expect("send direct proxies");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.15);
+
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-stability"),
+        vec!["稳定性", "—"]
+    );
 }
 
 #[test]

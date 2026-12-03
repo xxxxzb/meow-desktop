@@ -208,6 +208,30 @@ impl ProxyNode {
         }
         self.history.last().map(|h| h.delay).filter(|&d| d > 0)
     }
+
+    /// Computes observed delay-test pass rate from `history` (`delay > 0` counts as pass).
+    ///
+    /// Returns `None` for built-in proxies (`DIRECT`, `REJECT`, etc.) or when no delay-test
+    /// samples exist yet so callers never fabricate a synthetic stability percentage.
+    #[must_use]
+    pub fn stability_display(&self) -> Option<String> {
+        if self.is_builtin() || self.history.is_empty() {
+            return None;
+        }
+        let total = self.history.len() as u128;
+        let ok = self.history.iter().filter(|h| h.delay > 0).count() as u128;
+        let mut tenths = (ok * 1000 + total / 2) / total;
+        if ok < total && tenths == 1000 {
+            tenths = 999;
+        } else if ok > 0 && tenths == 0 {
+            tenths = 1;
+        }
+        if tenths.is_multiple_of(10) {
+            Some(format!("{}%", tenths / 10))
+        } else {
+            Some(format!("{}.{}%", tenths / 10, tenths % 10))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,5 +1066,62 @@ mod tests {
         let empty_rules: RulesSnapshot =
             mini_json::from_str(r#"{"rules":null}"#).expect("null rules array");
         assert!(empty_rules.rules.is_empty());
+    }
+
+    #[test]
+    fn proxy_node_stability_display_uses_observed_history_and_never_fabricates() {
+        let mut node = ProxyNode {
+            name: "东京 01".into(),
+            proxy_type: "VLESS".into(),
+            alive: true,
+            delay: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(
+            node.stability_display(),
+            None,
+            "delay without history samples must not fabricate a stability percentage"
+        );
+
+        let sample = |delay: u16| DelayHistoryEntry {
+            time: "2026-12-03T00:00:00Z".into(),
+            delay,
+        };
+
+        node.history = vec![sample(42)];
+        assert_eq!(node.stability_display().as_deref(), Some("100%"));
+
+        node.history = vec![sample(0), sample(0), sample(0)];
+        assert_eq!(node.stability_display().as_deref(), Some("0%"));
+
+        node.history = vec![sample(40), sample(45), sample(0), sample(41)];
+        assert_eq!(node.stability_display().as_deref(), Some("75%"));
+
+        node.history = vec![sample(38), sample(0), sample(44)];
+        assert_eq!(node.stability_display().as_deref(), Some("66.7%"));
+
+        // Rounding boundary guards: never claim 100% when failures exist, or 0% when passes exist.
+        let mut almost_all_ok = vec![sample(30); 9_999];
+        almost_all_ok.push(sample(0));
+        node.history = almost_all_ok;
+        assert_eq!(node.stability_display().as_deref(), Some("99.9%"));
+
+        let mut almost_all_fail = vec![sample(0); 9_999];
+        almost_all_fail.push(sample(30));
+        node.history = almost_all_fail;
+        assert_eq!(node.stability_display().as_deref(), Some("0.1%"));
+
+        let direct = ProxyNode {
+            name: "DIRECT".into(),
+            proxy_type: "Direct".into(),
+            alive: true,
+            history: vec![sample(1)],
+            ..Default::default()
+        };
+        assert_eq!(
+            direct.stability_display(),
+            None,
+            "built-in proxies must not report proxy stability"
+        );
     }
 }

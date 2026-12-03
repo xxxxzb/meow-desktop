@@ -42,6 +42,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
     } {
         inner = inner.child(
             card(p)
+                .key("set-core-gaveup-card")
                 .w_full()
                 .padding(16.0)
                 .child(
@@ -329,6 +330,7 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
         "外观",
         None,
         card(p)
+            .key("set-appearance-card")
             .w_full()
             .child(setting_row(
                 "明暗模式",
@@ -351,7 +353,7 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
         }
     });
 
-    let mut cards_col = card(p).w_full();
+    let mut cards_col = card(p).key("set-subscriptions-card").w_full();
     if s.app.add_sub_open {
         let has_sub_err = s.sub_form_error.is_some();
         let mut sub_url_box = el()
@@ -1042,6 +1044,7 @@ fn network_section(s: &UiState, p: Palette) -> El {
     let lan_on = s.app.settings.allow_lan;
 
     let body = card(p)
+        .key("set-network-card")
         .w_full()
         .child(system_proxy_row(s, p))
         .child(tun_row(s, p))
@@ -1134,6 +1137,7 @@ fn dns_section(s: &UiState, p: Palette) -> El {
         .child(text(current_up).font(mono(12.0, 400.0)).color(p.ink));
 
     let body = card(p)
+        .key("set-dns-card")
         .w_full()
         .child(setting_row(
             "解析方式",
@@ -1295,6 +1299,7 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
 
     let auto_check = s.app.settings.auto_check_app_update;
     let body = card(p)
+        .key("set-app-update-card")
         .w_full()
         .child(update_row)
         .child(setting_row(
@@ -1420,6 +1425,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
     );
 
     let body = card(p)
+        .key("set-core-card")
         .w_full()
         .child(setting_row("meow-rs", &ver_sub, core_actions, false, p))
         .child(setting_row(
@@ -1458,6 +1464,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
 fn general_section(s: &UiState, p: Palette) -> El {
     let login = s.app.settings.launch_at_login;
     let body = card(p)
+        .key("set-general-card")
         .w_full()
         .child(setting_row(
             "登录时打开",

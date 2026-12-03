@@ -107,6 +107,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
         .collect();
 
     let groups_card = card(p)
+        .key("px-groups-card")
         .w(if narrow { 196.0 } else { 248.0 })
         .padding(8.0)
         .gap(2.0)

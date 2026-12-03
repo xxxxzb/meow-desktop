@@ -28,6 +28,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         .map(|prov| {
             let prov_name = prov.name.clone();
             card(p)
+                .key(format!("rp-card-{}", prov.name))
                 .grow(1.0)
                 .min_w(0.0)
                 .px(16.0)

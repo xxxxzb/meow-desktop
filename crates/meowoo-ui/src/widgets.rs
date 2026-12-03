@@ -49,7 +49,7 @@ impl Card {
 
     pub fn min_h(mut self, height: f32) -> Self {
         self.outer = self.outer.min_h(height);
-        self.inner = self.inner.min_h(height);
+        self.inner = self.inner.min_h((height - 2.0).max(0.0));
         self
     }
 
@@ -114,9 +114,12 @@ pub fn card(p: Palette) -> Card {
         outer = outer.box_shadow(sh);
     }
     let inner_radius = (R_LG - 1.0).max(0.0);
+    // Use `h_full()` instead of `grow(1.0)` so auto-height cards (e.g. inside `row().items_start()`)
+    // size to their content instead of collapsing to `flex-basis: 0`, while stretched/bounded cards
+    // still fill the outer shell's height.
     let inner = col()
         .w_full()
-        .grow(1.0)
+        .h_full()
         .min_w(0.0)
         .clip_rounded(inner_radius);
     Card { outer, inner }

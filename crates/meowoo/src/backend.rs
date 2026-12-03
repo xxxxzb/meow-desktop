@@ -279,15 +279,33 @@ async fn run_backend_with_services<
     let store = CoreStore::new(dirs.clone(), bundled);
     let keychain = PlatformKeychain;
 
-    // Never collide with another proxy already holding the saved mixed port on startup,
-    // and never overwrite `settings.mixed_port` with a temporary fallback port.
-    let mut active_port = pick_startup_port(settings.mixed_port, &emit);
-    emit.send(BackendEvent::ActivePort(active_port));
-
-    // Probe helper daemon (isolated dev/headless/test runs skip production socket cleanly).
+    // Probe helper daemon first (isolated dev/headless/test runs skip production socket cleanly)
+    // so an already-running helper-managed `meow` holding `settings.mixed_port` (e.g. after GUI
+    // SIGKILL) is not misdiagnosed as a foreign port conflict.
     let (init_helper_state, init_tun_state) = helper.probe().await;
     emit.send(BackendEvent::HelperService(init_helper_state));
     emit.send(BackendEvent::Tun(init_tun_state));
+
+    let helper_already_owns_saved_port = if helper.should_supervise_under_helper()
+        && helper.core_pid.is_some()
+        && let Some(hc) = helper.client()
+        && let Ok(st) = hc.with_timeout(Duration::from_secs(2)).status().await
+        && let Ok(c) = make_helper_core_client(&st)
+        && let Ok(cfg) = c.with_timeout(Duration::from_secs(2)).configs().await
+    {
+        cfg.mixed_port == settings.mixed_port.get()
+    } else {
+        false
+    };
+
+    // Never collide with another proxy already holding the saved mixed port on startup,
+    // and never overwrite `settings.mixed_port` with a temporary fallback port.
+    let mut active_port = if helper_already_owns_saved_port {
+        settings.mixed_port
+    } else {
+        pick_startup_port(settings.mixed_port, &emit)
+    };
+    emit.send(BackendEvent::ActivePort(active_port));
 
     let mut mode = OutboundMode::Rule;
     let mut machine = CoreMachine::new();
@@ -1118,20 +1136,14 @@ fn make_helper_core_client(
     let sock = status
         .control_socket_path
         .as_deref()
-        .ok_or_else(|| "特权助手未返回控制套接字路径".to_string())?;
-    let secret_path = status
-        .secret_file_path
-        .as_deref()
-        .ok_or_else(|| "特权助手未返回认证密钥路径".to_string())?;
-    let secret = std::fs::read_to_string(secret_path)
-        .map_err(|e| format!("无法读取特权助手密钥文件 {secret_path}: {e}"))?
-        .trim()
-        .to_string();
+        .ok_or_else(|| "特权助手未返回受控 API 套接字路径".to_string())?;
     #[cfg(unix)]
     let endpoint = ControlEndpoint::Unix(PathBuf::from(sock));
     #[cfg(not(unix))]
     let endpoint = ControlEndpoint::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 19090)));
-    Ok(CoreClient::new(endpoint, Some(secret)))
+    // Helper's `<root>/run/api.sock` authenticates via kernel peer UID and injects the root-only
+    // bearer secret internally before forwarding allowlisted requests to `meow`.
+    Ok(CoreClient::new(endpoint, None))
 }
 
 fn step_supervision_running(
@@ -1418,7 +1430,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             .await;
         }
         UiCommand::UninstallHelper => {
-            handle_uninstall_helper(dirs, helper, emit);
+            handle_uninstall_helper(dirs, machine, helper, emit);
         }
         UiCommand::SelectProxy { group, node } => {
             if let Some(c) = client.as_ref() {
@@ -3783,6 +3795,17 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
         );
         return;
     }
+    if matches!(
+        machine.status,
+        CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }
+    ) {
+        emit.toast(
+            ToastLevel::Info,
+            "内核升级或回滚进行中",
+            Some("请等待内核操作完成后再切换 TUN 模式。".into()),
+        );
+        return;
+    }
     if let HelperEndpointPolicy::DisabledForIsolation { reason } = helper.policy {
         helper.tun_status = TunStatus::Off;
         emit.send(BackendEvent::Tun(TunStatus::Off));
@@ -4060,6 +4083,17 @@ async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
         );
         return;
     }
+    if matches!(
+        machine.status,
+        CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }
+    ) {
+        emit.toast(
+            ToastLevel::Info,
+            "内核升级或回滚进行中",
+            Some("请等待内核操作完成后再安装或修复特权助手。".into()),
+        );
+        return;
+    }
     if let Some(hc) = helper.client()
         && hc.with_timeout(Duration::from_secs(2)).ping().await.is_ok()
     {
@@ -4097,6 +4131,7 @@ async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
 
 fn handle_uninstall_helper<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
+    machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     emit: &Arc<Emitter>,
 ) {
@@ -4105,6 +4140,17 @@ fn handle_uninstall_helper<H: HelperServiceInstaller + 'static>(
             ToastLevel::Info,
             "特权助手操作正在进行中",
             Some("请等待当前安装或卸载完成。".into()),
+        );
+        return;
+    }
+    if matches!(
+        machine.status,
+        CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }
+    ) {
+        emit.toast(
+            ToastLevel::Info,
+            "内核升级或回滚进行中",
+            Some("请等待内核操作完成后再卸载特权助手。".into()),
         );
         return;
     }
@@ -6060,6 +6106,56 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn spawn_mock_helper_api_proxy(
+        api_sock: PathBuf,
+        upstream_sock: PathBuf,
+        secret: String,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::UnixListener::bind(&api_sock).expect("bind mock api proxy sock");
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut client, _)) = accepted else { continue };
+                        let upstream_sock = upstream_sock.clone();
+                        let secret = secret.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut upstream) = tokio::net::UnixStream::connect(&upstream_sock).await else {
+                                return;
+                            };
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut tmp = [0u8; 2048];
+                            let head_end = loop {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                                let Ok(n) = client.read(&mut tmp).await else { return };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                            };
+                            let auth = format!("\r\nAuthorization: Bearer {secret}");
+                            if upstream.write_all(&buf[..head_end]).await.is_err()
+                                || upstream.write_all(auth.as_bytes()).await.is_err()
+                                || upstream.write_all(&buf[head_end..]).await.is_err()
+                                || upstream.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                        });
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&api_sock);
+        })
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uninstall() {
         use meowoo_helper_proto::{
@@ -6078,9 +6174,10 @@ mod tests {
         };
 
         let helper_sock = tmp.path().join("mock-helper.sock");
+        let helper_api_sock = tmp.path().join("mock-helper-api.sock");
         let helper_dirs = AppDirs::from_root(tmp.path().join("helper-root"));
         helper_dirs.ensure_layout().expect("helper layout");
-        ensure_secret_file(&helper_dirs).expect("helper secret");
+        let helper_secret = ensure_secret_file(&helper_dirs).expect("helper secret");
         let fake_helper_bin = tmp.path().join("meowoo-helper");
         std::fs::write(&fake_helper_bin, b"stub").expect("write helper bin");
 
@@ -6092,6 +6189,7 @@ mod tests {
             core: tokio::sync::Mutex<Option<ManagedCore>>,
             tun_enabled: AtomicBool,
             helper_dirs: AppDirs,
+            api_sock: PathBuf,
             meow_bin: PathBuf,
             socket_path: PathBuf,
         }
@@ -6103,12 +6201,19 @@ mod tests {
             apply_count: AtomicU32::new(0),
             core: tokio::sync::Mutex::new(None),
             tun_enabled: AtomicBool::new(false),
-            helper_dirs,
+            helper_dirs: helper_dirs.clone(),
+            api_sock: helper_api_sock.clone(),
             meow_bin: real_meow,
             socket_path: helper_sock.clone(),
         });
 
         let server_cancel = CancellationToken::new();
+        let api_proxy_task = spawn_mock_helper_api_proxy(
+            helper_api_sock,
+            helper_dirs.control_sock.clone(),
+            helper_secret,
+            server_cancel.clone(),
+        );
         let srv_state = Arc::clone(&state);
         let srv_cancel = server_cancel.clone();
         let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mock helper sock");
@@ -6159,10 +6264,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6228,10 +6330,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6251,10 +6350,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6271,10 +6367,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6557,6 +6650,7 @@ mod tests {
             .expect("actor panic");
         server_cancel.cancel();
         let _ = server_task.await;
+        let _ = api_proxy_task.await;
         assert!(!dirs.pid_file.exists());
         assert!(!dirs.control_sock.exists());
     }
@@ -6691,8 +6785,9 @@ mod tests {
         let dirs2 = AppDirs::from_root(tmp.path().join("mismatch-app"));
         let helper_dirs = AppDirs::from_root(tmp.path().join("mismatch-helper"));
         helper_dirs.ensure_layout().expect("helper layout");
-        ensure_secret_file(&helper_dirs).expect("mismatch helper secret");
+        let helper_secret = ensure_secret_file(&helper_dirs).expect("mismatch helper secret");
         let helper_sock = tmp.path().join("mismatch-helper.sock");
+        let helper_api_sock = tmp.path().join("mismatch-helper-api.sock");
         let fake_helper_bin = tmp.path().join("meowoo-helper-bin");
         std::fs::write(&fake_helper_bin, b"stub").expect("write helper stub");
 
@@ -6700,18 +6795,26 @@ mod tests {
             proto_ver: AtomicU32,
             core: tokio::sync::Mutex<Option<ManagedCore>>,
             helper_dirs: AppDirs,
+            api_sock: PathBuf,
             meow_bin: PathBuf,
             repaired: AtomicBool,
         }
         let st = Arc::new(MismatchState {
             proto_ver: AtomicU32::new(PROTOCOL_VERSION.saturating_sub(1)),
             core: tokio::sync::Mutex::new(None),
-            helper_dirs,
+            helper_dirs: helper_dirs.clone(),
+            api_sock: helper_api_sock.clone(),
             meow_bin: real_meow,
             repaired: AtomicBool::new(false),
         });
         let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mismatch sock");
         let cancel = CancellationToken::new();
+        let api_proxy2 = spawn_mock_helper_api_proxy(
+            helper_api_sock,
+            helper_dirs.control_sock.clone(),
+            helper_secret,
+            cancel.clone(),
+        );
         let srv_cancel = cancel.clone();
         let srv_st = Arc::clone(&st);
         let srv = tokio::spawn(async move {
@@ -6748,10 +6851,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6786,10 +6886,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6808,10 +6905,7 @@ mod tests {
                                                 restart_count: 0,
                                                 gave_up: false,
                                                 control_socket_path: Some(
-                                                    st.helper_dirs.control_sock.display().to_string(),
-                                                ),
-                                                secret_file_path: Some(
-                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                    st.api_sock.display().to_string(),
                                                 ),
                                             },
                                         }
@@ -6963,5 +7057,6 @@ mod tests {
             .expect("repaired panic");
         cancel.cancel();
         let _ = srv.await;
+        let _ = api_proxy2.await;
     }
 }

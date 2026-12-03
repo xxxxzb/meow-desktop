@@ -2,18 +2,24 @@
 //!
 //! Security boundary:
 //! - Only accepts Unix socket connections whose peer UID matches `--allow-uid` or `root` (UID 0).
-//! - Exclusively owns its root-owned runtime directory (`<root>/run/controller.sock`,
-//!   `<root>/run/secret`, `<root>/home`); NEVER accepts caller-supplied file or socket paths in
-//!   `ApplyCore` and NEVER runs `chmod`/`chown`/`remove_file` on user-controlled paths.
+//! - Exclusively owns its root-only internal runtime storage (`<root>/priv/ctl.sock`,
+//!   `<root>/priv/secret`, `<root>/home`, `<root>/cores`, `<root>/logs` — all `0700`/`0600`
+//!   root-owned) and NEVER exposes `meow`'s raw control socket or bearer secret to callers.
+//! - Exposes ONLY a peer-UID-authenticated, strict allowlisting HTTP/1.1 + WebSocket reverse proxy
+//!   at `<root>/run/api.sock` that hard-rejects (`403 Forbidden`) `PUT /configs`, disallowed
+//!   `PATCH /configs` keys, `/api/subscriptions`, `/listeners`, and `/ui`.
 //! - Rejects `InstallCoreArchive` fail-closed (never executes unverified caller-submitted archives
 //!   as `root`), and rejects symlink `--core` binaries.
-//! - Rejects `allow-lan: true` unless every `lan-allowed-ips` CIDR belongs to `ALLOWED_LAN_SOURCES`,
-//!   forbids custom `listeners:`, external controller / UI directives, YAML `secret`, privileged
-//!   ports (`< 1024`), non-loopback `bind-address` when `allow-lan` is disabled, non-loopback or
-//!   privileged `dns.listen`, and absolute or `..` provider `path` values.
+//! - Enforces a strict top-level YAML allowlist matching `meowoo-core-manager::build_runtime_config`
+//!   (blocking `geodata`, `geox-url`, `listeners`, `external-*`, `secret`, `subscriptions`, `tls`,
+//!   etc.), restricts `allow-lan` to `ALLOWED_LAN_SOURCES`, forbids privileged ports (`< 1024`),
+//!   non-loopback `bind-address` when `allow-lan` is false, non-loopback/privileged `dns.listen`,
+//!   `dns.nftset`, external SIP003 proxy plugins, and escaping provider names/paths.
 //! - Never modifies macOS system DNS directly (`meow-rs` owns `DnsGuard` in `meow-listener/src/tun/dns.rs`);
 //!   always sends `SIGTERM` and waits for graceful core exit on stop, restart, or daemon shutdown so
 //!   `meow` cleanly restores routes and DNS.
+
+mod api_proxy;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -22,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use api_proxy::InternalApiTarget;
 use meowoo_core_client::{ControlEndpoint, CoreClient};
 use meowoo_core_manager::CoreStore;
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private};
@@ -35,7 +42,7 @@ use meowoo_helper_proto::{
 use meowoo_model::{CompatibilityStatus, CoreVersion};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, info, warn};
 
 const DEFAULT_SOCKET_PATH: &str = "/var/run/meowoo-helper.sock";
@@ -44,23 +51,40 @@ const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
 const CONTROL_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 
-const FORBIDDEN_CONFIG_KEYS: &[&str] = &[
-    "external-controller",
-    "external-controller-tls",
-    "external-controller-unix",
-    "external-controller-pipe",
-    "external-ui",
-    "external-ui-url",
-    "external-ui-name",
-    "secret",
+/// Strict top-level YAML allowlist matching `meowoo_core_manager::build_runtime_config`.
+/// Every unlisted key (including `geodata`, `geox-url`, `geo-auto-update`, `listeners`,
+/// `external-controller*`, `external-ui*`, `secret`, `port`, `socks-port`, `subscriptions`,
+/// `tls`, `logbook`, `traffic-ledger`, `ntp`, `profile`, `tunnels`, etc.) is unconditionally rejected.
+const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "mixed-port",
+    "mode",
+    "log-level",
+    "ipv6",
+    "allow-lan",
+    "bind-address",
+    "lan-allowed-ips",
+    "dns",
+    "tun",
+    "proxies",
+    "proxy-groups",
+    "proxy-providers",
+    "rules",
+    "rule-providers",
+    "sub-rules",
 ];
 
-const PORT_KEYS: &[&str] = &[
-    "mixed-port",
-    "port",
-    "socks-port",
-    "redir-port",
-    "tproxy-port",
+/// In-process built-in Shadowsocks plugins supported by `meow-rs` without spawning external binaries.
+const BUILTIN_SS_PLUGINS: &[&str] = &[
+    "obfs",
+    "simple-obfs",
+    "obfs-local",
+    "v2ray-plugin",
+    "gost-plugin",
+    "shadow-tls",
+    "restls",
+    "jls",
+    "kcptun",
+    "ech-tls-tunnel",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,10 +162,12 @@ struct RunningCoreMeta {
 
 pub struct HelperDaemon {
     dirs: AppDirs,
+    internal_dir: PathBuf,
     run_dir: PathBuf,
+    api_socket_path: PathBuf,
+    api_target: Arc<RwLock<Option<InternalApiTarget>>>,
     store: CoreStore,
     bundled_core: Option<PathBuf>,
-    allow_uid: Option<u32>,
     core: Option<ManagedCore>,
     running_meta: Option<RunningCoreMeta>,
     tun_enabled: bool,
@@ -152,18 +178,24 @@ pub struct HelperDaemon {
 
 impl HelperDaemon {
     #[must_use]
-    pub fn new(root: PathBuf, bundled_core: Option<PathBuf>, allow_uid: Option<u32>) -> Self {
+    pub fn new(root: PathBuf, bundled_core: Option<PathBuf>) -> Self {
         let mut dirs = AppDirs::from_root(root);
+        let internal_dir = dirs.root.join("priv");
         let run_dir = dirs.root.join("run");
-        dirs.control_sock = run_dir.join("controller.sock");
-        dirs.secret_file = run_dir.join("secret");
+        let api_socket_path = run_dir.join("api.sock");
+        // Raw `meow` control socket and bearer secret live strictly inside root-only `priv/`
+        // (short names keep canonicalized Unix `sun_path` well under macOS's 104-byte limit).
+        dirs.control_sock = internal_dir.join("ctl.sock");
+        dirs.secret_file = internal_dir.join("secret");
         let store = CoreStore::new(dirs.clone(), bundled_core.clone());
         Self {
             dirs,
+            internal_dir,
             run_dir,
+            api_socket_path,
+            api_target: Arc::new(RwLock::new(None)),
             store,
             bundled_core,
-            allow_uid,
             core: None,
             running_meta: None,
             tun_enabled: false,
@@ -171,6 +203,15 @@ impl HelperDaemon {
             restart_count: 0,
             gave_up: false,
         }
+    }
+
+    #[cfg(unix)]
+    fn api_proxy_setup(&self) -> (PathBuf, PathBuf, Arc<RwLock<Option<InternalApiTarget>>>) {
+        (
+            self.run_dir.clone(),
+            self.api_socket_path.clone(),
+            Arc::clone(&self.api_target),
+        )
     }
 
     fn refresh_running_state(&mut self) -> bool {
@@ -197,12 +238,12 @@ impl HelperDaemon {
             tun_enabled: self.tun_enabled && running,
             restart_count: self.restart_count,
             gave_up: self.gave_up,
-            control_socket_path: Some(self.dirs.control_sock.to_string_lossy().into_owned()),
-            secret_file_path: Some(self.dirs.secret_file.to_string_lossy().into_owned()),
+            control_socket_path: Some(self.api_socket_path.to_string_lossy().into_owned()),
         }
     }
 
     pub async fn stop_core(&mut self) {
+        *self.api_target.write().await = None;
         if let Some(mut c) = self.core.take() {
             c.stop_gracefully().await;
         }
@@ -311,18 +352,45 @@ impl HelperDaemon {
 
     fn ensure_helper_runtime_layout(&self) -> Result<String, String> {
         self.dirs.ensure_layout().map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.internal_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.run_dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            // `0755` on root-owned `run/` allows `allow-uid` to traverse into `run/` to connect to
-            // the `0600` control socket and read the `0600` secret file, while forbidding any
-            // non-root user from creating, renaming, unlinking, or planting symlinks inside `run/`.
+            // `0755` on root-owned `<root>` and `<root>/run/` allows `allow-uid` to traverse ONLY
+            // to the `0600` allowlisting API proxy socket `<root>/run/api.sock`, while forbidding
+            // non-root creation/renaming/symlinks. All sensitive subdirectories (`internal/`,
+            // `home/`, `cores/`, `logs/`) stay strictly `0700` owner-only.
+            fs::set_permissions(&self.dirs.root, fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
             fs::set_permissions(&self.run_dir, fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
+            for private_dir in [
+                &self.internal_dir,
+                &self.dirs.home_dir,
+                &self.dirs.cores_dir,
+                &self.dirs.profiles_dir,
+                &self.dirs.logs_dir,
+            ] {
+                fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
         }
         let secret = ensure_secret_file(&self.dirs).map_err(|e| e.to_string())?;
-        grant_private_file_access(&self.dirs.secret_file, self.allow_uid)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = fs::symlink_metadata(&self.dirs.secret_file)
+                .map_err(|e| format!("stat secret {}: {e}", self.dirs.secret_file.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refused non-regular secret file {}",
+                    self.dirs.secret_file.display()
+                ));
+            }
+            fs::set_permissions(&self.dirs.secret_file, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
         Ok(secret)
     }
 
@@ -447,12 +515,17 @@ impl HelperDaemon {
             child.stop_gracefully().await;
             return err("spawn_failed", msg);
         }
-        if let Err(msg) = grant_socket_access(&control_socket_path, self.allow_uid) {
+        // Keep `meow`'s raw internal control socket strictly `0600` owner-only inside `0700`
+        // `<root>/internal/`; unprivileged callers only ever talk to `<root>/run/api.sock`.
+        if let Err(msg) = harden_internal_control_socket(&control_socket_path) {
             child.stop_gracefully().await;
             return err("socket_permission_failed", msg);
         }
 
-        let client = CoreClient::new(ControlEndpoint::Unix(control_socket_path), Some(secret));
+        let client = CoreClient::new(
+            ControlEndpoint::Unix(control_socket_path.clone()),
+            Some(secret.clone()),
+        );
         let ready_ver = match mixed_port {
             Some(port) => health_check(&client, port, HEALTH_CHECK_TIMEOUT)
                 .await
@@ -481,6 +554,10 @@ impl HelperDaemon {
         self.running_meta = Some(desired_meta);
         self.core_version = Some(live_version);
         self.tun_enabled = effective_tun;
+        *self.api_target.write().await = Some(InternalApiTarget {
+            socket_path: control_socket_path,
+            secret,
+        });
 
         if tun_enabled && !effective_tun {
             return err(
@@ -590,44 +667,19 @@ fn grant_socket_access(_socket_path: &Path, _allow_uid: Option<u32>) -> Result<(
 }
 
 #[cfg(unix)]
-fn grant_private_file_access(file_path: &Path, allow_uid: Option<u32>) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let meta = fs::symlink_metadata(file_path)
-        .map_err(|e| format!("stat file {}: {e}", file_path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!("refused non-regular file {}", file_path.display()));
+fn harden_internal_control_socket(socket_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    let meta = fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("stat internal socket {}: {e}", socket_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(format!("refused non-socket path {}", socket_path.display()));
     }
-    fs::set_permissions(file_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod file {}: {e}", file_path.display()))?;
-    if let Some(uid) = allow_uid {
-        match std::os::unix::fs::lchown(file_path, Some(uid), None) {
-            Ok(()) => {
-                debug!(
-                    file = %file_path.display(),
-                    uid,
-                    "granted 0600 file ownership to allowed UID"
-                );
-            }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                debug!(
-                    file = %file_path.display(),
-                    uid,
-                    "skipping file lchown while running unprivileged"
-                );
-            }
-            Err(e) => {
-                return Err(format!(
-                    "lchown file {} to uid {uid}: {e}",
-                    file_path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod internal socket {}: {e}", socket_path.display()))
 }
 
 #[cfg(not(unix))]
-fn grant_private_file_access(_file_path: &Path, _allow_uid: Option<u32>) -> Result<(), String> {
+fn harden_internal_control_socket(_socket_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -652,43 +704,67 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
     let Some(map) = parsed.as_object() else {
         return Err("config must be a mapping".into());
     };
-    if let Some(listeners) = map.get("listeners")
-        && !listeners.is_null()
-    {
-        let Some(arr) = listeners.as_array() else {
-            return Err("listeners must be an array".into());
-        };
-        if !arr.is_empty() {
-            return Err("custom listeners are forbidden under privileged helper".into());
-        }
-    }
 
-    for &key in FORBIDDEN_CONFIG_KEYS {
-        if let Some(val) = map.get(key)
-            && !is_empty_yaml_value(val)
-        {
+    // Strict top-level allowlist: reject every directive outside the exact schema generated by
+    // `meowoo_core_manager::build_runtime_config` (blocks `geodata`, `geox-url`, `listeners`,
+    // `external-*`, `secret`, `subscriptions`, `tls`, `port`/`socks-port`, `logbook`, `ntp`, etc.).
+    for key in map.keys() {
+        if !ALLOWED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
             return Err(format!(
-                "directive '{key}' is forbidden under privileged helper"
+                "top-level directive '{key}' is not permitted under privileged helper"
             ));
         }
     }
 
-    for &port_key in PORT_KEYS {
-        if let Some(val) = map.get(port_key)
-            && !val.is_null()
-        {
-            let Some(port) = val.as_u64() else {
-                return Err(format!("'{port_key}' must be an unsigned integer"));
-            };
-            if port > 0 && port < 1024 {
-                return Err(format!(
-                    "privileged port {port} in '{port_key}' is forbidden under helper"
-                ));
-            }
-            if port > u64::from(u16::MAX) {
-                return Err(format!("port {port} in '{port_key}' out of range"));
-            }
+    if let Some(val) = map.get("mixed-port")
+        && !val.is_null()
+    {
+        let Some(port) = val.as_u64() else {
+            return Err("'mixed-port' must be an unsigned integer".into());
+        };
+        if port > 0 && port < 1024 {
+            return Err(format!(
+                "privileged port {port} in 'mixed-port' is forbidden under helper"
+            ));
         }
+        if port > u64::from(u16::MAX) {
+            return Err(format!("port {port} in 'mixed-port' out of range"));
+        }
+    }
+
+    if let Some(mode_val) = map.get("mode")
+        && !mode_val.is_null()
+    {
+        let Some(mode) = mode_val.as_str() else {
+            return Err("'mode' must be a string".into());
+        };
+        if !matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "rule" | "global" | "direct"
+        ) {
+            return Err(format!("unsupported mode '{mode}'"));
+        }
+    }
+
+    if let Some(level_val) = map.get("log-level")
+        && !level_val.is_null()
+    {
+        let Some(level) = level_val.as_str() else {
+            return Err("'log-level' must be a string".into());
+        };
+        if !matches!(
+            level.trim().to_ascii_lowercase().as_str(),
+            "silent" | "error" | "warning" | "info" | "debug"
+        ) {
+            return Err(format!("unsupported log-level '{level}'"));
+        }
+    }
+
+    if let Some(ipv6_val) = map.get("ipv6")
+        && !ipv6_val.is_null()
+        && !ipv6_val.is_boolean()
+    {
+        return Err("'ipv6' must be a boolean".into());
     }
 
     if let Some(tun) = map.get("tun")
@@ -704,6 +780,11 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
         let Some(dns_map) = dns.as_object() else {
             return Err("dns section must be a mapping".into());
         };
+        if let Some(nftset) = dns_map.get("nftset")
+            && !nftset.is_null()
+        {
+            return Err("dns.nftset is forbidden under privileged helper".into());
+        }
         if let Some(listen_val) = dns_map.get("listen")
             && !is_empty_yaml_value(listen_val)
         {
@@ -714,6 +795,45 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
         }
     }
 
+    if let Some(proxies_val) = map.get("proxies")
+        && !proxies_val.is_null()
+    {
+        let Some(proxies) = proxies_val.as_array() else {
+            return Err("proxies must be an array".into());
+        };
+        for (idx, proxy) in proxies.iter().enumerate() {
+            if let Some(obj) = proxy.as_object()
+                && let Some(plugin_val) = obj.get("plugin")
+                && !is_empty_yaml_value(plugin_val)
+            {
+                let Some(plugin) = plugin_val.as_str() else {
+                    return Err(format!("proxies[{idx}].plugin must be a string"));
+                };
+                if !BUILTIN_SS_PLUGINS.contains(&plugin.trim()) {
+                    return Err(format!(
+                        "external proxy plugin '{plugin}' in proxies[{idx}] is forbidden under privileged helper"
+                    ));
+                }
+            }
+        }
+    }
+
+    for array_key in ["proxy-groups", "rules"] {
+        if let Some(val) = map.get(array_key)
+            && !val.is_null()
+            && !val.is_array()
+        {
+            return Err(format!("{array_key} must be an array"));
+        }
+    }
+
+    if let Some(sub_rules) = map.get("sub-rules")
+        && !sub_rules.is_null()
+        && !sub_rules.is_object()
+    {
+        return Err("sub-rules must be a mapping".into());
+    }
+
     for section_key in ["proxy-providers", "rule-providers"] {
         if let Some(providers_val) = map.get(section_key)
             && !providers_val.is_null()
@@ -722,9 +842,20 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
                 return Err(format!("{section_key} must be a mapping"));
             };
             for (name, entry) in providers {
+                validate_provider_name(name, section_key)?;
                 let Some(entry_map) = entry.as_object() else {
                     return Err(format!("{section_key}.{name} must be a mapping"));
                 };
+                if section_key == "proxy-providers"
+                    && entry_map
+                        .get("allow-external-plugin")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "{section_key}.{name}.allow-external-plugin is forbidden under privileged helper"
+                    ));
+                }
                 if let Some(path_val) = entry_map.get("path")
                     && !path_val.is_null()
                 {
@@ -737,17 +868,12 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
         }
     }
 
-    let allow_lan = map
-        .get("allow-lan")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if allow_lan {
-        let Some(allowed) = map.get("lan-allowed-ips").and_then(Value::as_array) else {
-            return Err("allow-lan requires explicit lan-allowed-ips allowlist".into());
+    if let Some(allowed_val) = map.get("lan-allowed-ips")
+        && !allowed_val.is_null()
+    {
+        let Some(allowed) = allowed_val.as_array() else {
+            return Err("lan-allowed-ips must be an array".into());
         };
-        if allowed.is_empty() {
-            return Err("lan-allowed-ips must not be empty when allow-lan is enabled".into());
-        }
         for item in allowed {
             let Some(cidr) = item.as_str() else {
                 return Err("lan-allowed-ips entries must be strings".into());
@@ -758,7 +884,43 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
                 ));
             }
         }
-    } else if let Some(bind) = map.get("bind-address").and_then(Value::as_str) {
+    }
+
+    let allow_lan = match map.get("allow-lan") {
+        Some(v) if !v.is_null() => v
+            .as_bool()
+            .ok_or_else(|| "'allow-lan' must be a boolean".to_string())?,
+        _ => false,
+    };
+    if allow_lan {
+        let Some(allowed) = map.get("lan-allowed-ips").and_then(Value::as_array) else {
+            return Err("allow-lan requires explicit lan-allowed-ips allowlist".into());
+        };
+        if allowed.is_empty() {
+            return Err("lan-allowed-ips must not be empty when allow-lan is enabled".into());
+        }
+        if let Some(bind_val) = map.get("bind-address")
+            && !bind_val.is_null()
+        {
+            let Some(bind) = bind_val.as_str() else {
+                return Err("'bind-address' must be a string".into());
+            };
+            let trimmed = bind.trim();
+            if !trimmed.is_empty()
+                && !matches!(trimmed, "*" | "0.0.0.0" | "::")
+                && !is_loopback_bind(trimmed)
+            {
+                return Err(format!(
+                    "unsupported bind-address '{trimmed}' when allow-lan is true"
+                ));
+            }
+        }
+    } else if let Some(bind_val) = map.get("bind-address")
+        && !bind_val.is_null()
+    {
+        let Some(bind) = bind_val.as_str() else {
+            return Err("'bind-address' must be a string".into());
+        };
         let trimmed = bind.trim();
         if !trimmed.is_empty() && !is_loopback_bind(trimmed) {
             return Err(format!(
@@ -768,6 +930,20 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
     }
 
     Ok(parsed)
+}
+
+fn validate_provider_name(name: &str, section: &str) -> Result<(), String> {
+    if name.trim().is_empty()
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return Err(format!(
+            "{section} provider name '{name}' contains forbidden path characters"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_dns_listen(raw: &str) -> Result<(), String> {
@@ -917,12 +1093,30 @@ async fn serve_unix(
         }
     }
 
+    let (run_dir, api_socket_path, api_target) = { daemon.lock().await.api_proxy_setup() };
+    fs::create_dir_all(&run_dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(root_dir) = run_dir.parent() {
+            let _ = fs::set_permissions(root_dir, fs::Permissions::from_mode(0o755));
+        }
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755))?;
+    }
+    let (proxy_shutdown_tx, proxy_shutdown_rx) = watch::channel(false);
+    let api_proxy_task = api_proxy::spawn_api_proxy(
+        api_socket_path.clone(),
+        allow_uid,
+        api_target,
+        proxy_shutdown_rx,
+    )?;
+
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
     let own_uid = own_uid_from_socket(&socket_path);
     grant_socket_access(&socket_path, allow_uid).map_err(io::Error::other)?;
 
     info!(
         socket = %socket_path.display(),
+        api_socket = %api_socket_path.display(),
         allow_uid = ?allow_uid,
         protocol_version = PROTOCOL_VERSION,
         "meowoo-helper listening"
@@ -994,7 +1188,16 @@ async fn serve_unix(
     }
 
     daemon.lock().await.stop_core().await;
-    let _ = fs::remove_file(&socket_path);
+    let _ = proxy_shutdown_tx.send(true);
+    let _ = api_proxy_task.await;
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = fs::symlink_metadata(&socket_path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(&socket_path);
+        }
+    }
     info!("meowoo-helper shut down cleanly");
     Ok(())
 }
@@ -1027,7 +1230,6 @@ async fn main() {
     let daemon = Arc::new(Mutex::new(HelperDaemon::new(
         opts.root_dir,
         opts.bundled_core,
-        opts.allow_uid,
     )));
     #[cfg(unix)]
     if let Err(e) = serve_unix(opts.socket_path, opts.allow_uid, daemon).await {
@@ -1155,12 +1357,66 @@ mod tests {
             )
             .is_ok()
         );
+        // Strict top-level allowlist blocks geodata/geox-url/subscriptions/tls/logbook/ntp/profile/etc.
+        assert!(
+            verify_privileged_config(
+                "mixed-port: 7890\ngeodata:\n  mmdb-path: /tmp/pwn.plist\n  url:\n    mmdb: http://127.0.0.1:9999/p\n"
+            )
+            .is_err(),
+            "geodata directive must be rejected by strict top-level allowlist"
+        );
+        assert!(
+            verify_privileged_config("geox-url:\n  geoip: http://127.0.0.1/x\n").is_err(),
+            "geox-url directive must be rejected"
+        );
+        assert!(
+            verify_privileged_config("geo-auto-update: true\n").is_err(),
+            "geo-auto-update directive must be rejected"
+        );
+        assert!(
+            verify_privileged_config("subscriptions: []\n").is_err(),
+            "subscriptions directive must be rejected"
+        );
+        assert!(
+            verify_privileged_config("tls:\n  certificate: /etc/ssl/cert.pem\n").is_err(),
+            "tls directive must be rejected"
+        );
+        assert!(
+            verify_privileged_config("dns:\n  enable: true\n  nftset: {}\n").is_err(),
+            "dns.nftset must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "proxies:\n  - name: pwn\n    type: ss\n    plugin: /tmp/evil.sh\n"
+            )
+            .is_err(),
+            "external SIP003 proxy plugin must be rejected"
+        );
+        assert!(
+            verify_privileged_config("proxies:\n  - name: ok\n    type: ss\n    plugin: obfs\n")
+                .is_ok(),
+            "built-in in-process proxy plugin remains permitted"
+        );
+        assert!(
+            verify_privileged_config(
+                "proxy-providers:\n  ../escape:\n    type: http\n    url: https://example.com\n"
+            )
+            .is_err(),
+            "provider name with path traversal must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "proxy-providers:\n  ext:\n    type: http\n    allow-external-plugin: true\n"
+            )
+            .is_err(),
+            "allow-external-plugin on proxy-providers must be rejected"
+        );
     }
 
     #[tokio::test]
     async fn helper_rejects_symlink_archive_low_version_untrusted_archive_and_symlink_core() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut daemon = HelperDaemon::new(tmp.path().join("root"), None, None);
+        let mut daemon = HelperDaemon::new(tmp.path().join("root"), None);
 
         let resp = daemon
             .handle(HelperRequest::InstallCoreArchive {
@@ -1196,7 +1452,7 @@ mod tests {
             fs::write(&core_real, b"bin").unwrap();
             let core_link = tmp.path().join("meow-link");
             std::os::unix::fs::symlink(&core_real, &core_link).unwrap();
-            let sym_daemon = HelperDaemon::new(tmp.path().join("sym-root"), Some(core_link), None);
+            let sym_daemon = HelperDaemon::new(tmp.path().join("sym-root"), Some(core_link));
             assert!(sym_daemon.resolve_trusted_core().is_err());
         }
 

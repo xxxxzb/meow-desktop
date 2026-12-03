@@ -569,7 +569,7 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         let q_core_parent = shell_single_quote(core_parent_str)?;
         lines.push(format!("[ -f {q_src_core} ]"));
         lines.push(format!(
-            "/usr/bin/install -d -m 0755 -o root -g wheel {q_core_parent}"
+            "/usr/bin/install -d -m 0700 -o root -g wheel {q_core_parent}"
         ));
         lines.push(format!("CORE_TMP={q_dst_core}\".tmp.$$\""));
         lines.push(format!("/bin/cp -L {q_src_core} \"$CORE_TMP\""));

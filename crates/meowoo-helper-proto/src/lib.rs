@@ -2,8 +2,12 @@
 //!
 //! Security boundary:
 //! - The desktop app NEVER passes an executable binary path, control socket path, secret file
-//!   path, or core home directory to the helper; `meowoo-helper` exclusively owns its root-owned
-//!   runtime storage, control socket, and bearer secret, returning their paths in [`HelperStatus`].
+//!   path, or core home directory to the helper; `meowoo-helper` exclusively owns its root-only
+//!   internal `meow` control socket and bearer secret (`<root>/priv/`).
+//! - `HelperStatus.control_socket_path` points ONLY to the helper's peer-UID-authenticated,
+//!   allowlisting HTTP/WebSocket reverse proxy socket (`<root>/run/api.sock`), NEVER to `meow`'s
+//!   raw control socket or bearer secret. All configuration mutations must go through
+//!   `HelperRequest::ApplyCore` and `verify_privileged_config`.
 //! - Unverified caller-submitted core archives are rejected fail-closed so an unprivileged caller
 //!   can never achieve arbitrary code execution as `root`.
 
@@ -62,12 +66,10 @@ pub struct HelperStatus {
     pub tun_enabled: bool,
     pub restart_count: u64,
     pub gave_up: bool,
-    /// Root-owned Unix control socket path exposed with `0600` ownership to `allow-uid`.
+    /// Helper-owned, peer-UID-authenticated allowlisting API proxy Unix socket (`<root>/run/api.sock`).
+    /// Never points directly to the root-only internal `meow` control socket.
     #[serde(default)]
     pub control_socket_path: Option<String>,
-    /// Root-owned bearer secret file path exposed with `0600` ownership to `allow-uid`.
-    #[serde(default)]
-    pub secret_file_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,10 +155,7 @@ mod tests {
                 restart_count: 1,
                 gave_up: false,
                 control_socket_path: Some(
-                    "/Library/Application Support/MeowooHelper/run/controller.sock".into(),
-                ),
-                secret_file_path: Some(
-                    "/Library/Application Support/MeowooHelper/run/secret".into(),
+                    "/Library/Application Support/MeowooHelper/run/api.sock".into(),
                 ),
             },
         };

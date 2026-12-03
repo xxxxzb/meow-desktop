@@ -336,17 +336,44 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "expected unauthorized error, got {err:?}"
         );
 
+        let api_sock = tmp.path().join("root/run/api.sock");
+        assert!(api_sock.exists(), "api.sock should exist for UID test");
+        let api_resp = send_raw_unix_http(
+            &api_sock,
+            "GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            api_resp.starts_with("HTTP/1.1 403 "),
+            "unauthorized peer UID must also be rejected on api.sock, got: {api_resp}"
+        );
+
         guard.send_sigterm();
         let status = guard.wait_exit_within(Duration::from_secs(5));
         assert!(status.success());
+    }
+
+    async fn send_raw_unix_http(sock: &Path, raw_req: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::UnixStream::connect(sock)
+            .await
+            .expect("connect unix http socket");
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .expect("write raw http req");
+        stream.flush().await.expect("flush raw http req");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read http resp");
+        String::from_utf8_lossy(&resp).into_owned()
     }
 
     #[tokio::test]
     async fn real_helper_enforces_security_boundaries_version_mismatch_hot_tun_reload_and_sigterm()
     {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let my_uid = current_effective_uid().expect("current uid");
         let helper_root = tmp.path().join("helper-root");
+        let my_uid = current_effective_uid().expect("current uid");
 
         let marker = tmp.path().join("sigterm.marker");
         let stub_core = write_stub_core_wrapper(tmp.path(), &marker);
@@ -357,32 +384,44 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         let client = HelperClient::new(sock.clone());
 
-        // 1. Ping & Status succeed when authorized and advertise helper-owned runtime paths
+        // 1. Ping & Status succeed when authorized and advertise ONLY the allowlisting API proxy socket
         let status = client.ping().await.expect("ping");
         assert_eq!(status.protocol_version, PROTOCOL_VERSION);
         assert!(!status.core_running);
         assert!(!status.tun_enabled);
-        let helper_ctl_sock = PathBuf::from(
+        let helper_api_sock = PathBuf::from(
             status
                 .control_socket_path
                 .clone()
-                .expect("helper must advertise root-owned control_socket_path"),
+                .expect("helper must advertise allowlisting api.sock"),
         );
-        let helper_secret_path = PathBuf::from(
-            status
-                .secret_file_path
-                .clone()
-                .expect("helper must advertise root-owned secret_file_path"),
-        );
-        assert!(
-            helper_ctl_sock.starts_with(helper_root.join("run")),
-            "control socket must live under helper-owned run/ dir: {}",
-            helper_ctl_sock.display()
+        assert_eq!(
+            helper_api_sock,
+            helper_root.join("run/api.sock"),
+            "control_socket_path must point to helper-owned run/api.sock"
         );
         assert!(
-            helper_secret_path.starts_with(helper_root.join("run")),
-            "secret file must live under helper-owned run/ dir: {}",
-            helper_secret_path.display()
+            helper_api_sock.exists(),
+            "helper allowlisting api.sock must be bound on daemon startup"
+        );
+        // Before any core is running, API proxy returns 503 for allowlisted routes and 403 for forbidden ones.
+        let pre_forbidden = send_raw_unix_http(
+            &helper_api_sock,
+            "PUT /configs?force=true HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert!(
+            pre_forbidden.starts_with("HTTP/1.1 403 "),
+            "PUT /configs must always be rejected with 403, got: {pre_forbidden}"
+        );
+        let pre_unavail = send_raw_unix_http(
+            &helper_api_sock,
+            "GET /configs HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            pre_unavail.starts_with("HTTP/1.1 503 "),
+            "allowlisted GET /configs must return 503 while core is stopped, got: {pre_unavail}"
         );
 
         // 2. Protocol version mismatch returns HelperResponse::VersionMismatch
@@ -474,8 +513,22 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "helper MUST NEVER execute an unverified caller archive payload"
         );
 
-        // 4. Illegal configs rejected (public LAN, custom listeners, external-controller, privileged port,
-        // non-loopback/privileged dns.listen, absolute/traversal provider paths, tun flag mismatch)
+        // 4. Illegal configs rejected (strict top-level allowlist blocks geodata/geox-url/listeners/
+        // external-controller/subscriptions/tls, plus public LAN, privileged ports, dns.listen/nftset,
+        // external SIP003 plugins, and unsafe provider names/paths/allow-external-plugin).
+        let geodata_target = tmp.path().join("geodata-pwn.plist");
+        let bad_geodata = format!(
+            "mixed-port: 7890\ngeodata:\n  mmdb-path: '{}'\n  url:\n    mmdb: http://127.0.0.1:9/payload\n",
+            geodata_target.display()
+        );
+        let bad_geosite = format!(
+            "mixed-port: 7890\ngeodata:\n  geosite-path: '{}'\n",
+            geodata_target.display()
+        );
+        let bad_asn = format!(
+            "mixed-port: 7890\ngeodata:\n  asn-path: '{}'\n",
+            geodata_target.display()
+        );
         for bad_cfg in [
             "allow-lan: true\nlan-allowed-ips:\n  - 0.0.0.0/0\n",
             "listeners:\n  - name: evil\n    type: mixed\n    port: 9999\n",
@@ -483,8 +536,17 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "mixed-port: 80\n",
             "dns:\n  enable: true\n  listen: 0.0.0.0:53\n",
             "dns:\n  enable: true\n  listen: 127.0.0.1:53\n",
+            "dns:\n  enable: true\n  nftset: {}\n",
             "proxy-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n",
+            "proxy-providers:\n  ../escape:\n    type: http\n    url: https://example.com\n",
+            "proxy-providers:\n  ext:\n    type: http\n    allow-external-plugin: true\n",
             "rule-providers:\n  evil:\n    type: http\n    path: ../../etc/hosts\n",
+            "proxies:\n  - name: pwn\n    type: ss\n    plugin: /tmp/evil.sh\n",
+            "geox-url:\n  geoip: http://127.0.0.1:9/p\n",
+            "subscriptions: []\n",
+            bad_geodata.as_str(),
+            bad_geosite.as_str(),
+            bad_asn.as_str(),
         ] {
             let err = client
                 .apply_core(bad_cfg.into(), false)
@@ -495,6 +557,10 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
                 "expected config_policy_rejected for {bad_cfg:?}, got {err:?}"
             );
         }
+        assert!(
+            !geodata_target.exists(),
+            "geodata rejection must prevent any write to target path"
+        );
 
         let port = pick_free_port();
         let settings = AppSettings {
@@ -514,7 +580,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             matches!(mismatch_flag, HelperClientError::Remote { ref code, .. } if code == "config_policy_rejected")
         );
 
-        // 5. Initial ApplyCore (TUN off) spawns core using helper-owned run/ socket & secret
+        // 5. Initial ApplyCore (TUN off) spawns core using root-only internal/ socket & secret
         let st_off = client
             .apply_core(yaml_tun_off.clone(), false)
             .await
@@ -522,13 +588,36 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         assert!(st_off.core_running);
         assert!(!st_off.tun_enabled);
         let initial_pid = st_off.core_pid.expect("core pid");
-        assert!(
-            helper_ctl_sock.exists(),
-            "helper-owned controller.sock must exist"
+        let internal_dir = helper_root.join("priv");
+        let internal_ctl_sock = internal_dir.join("ctl.sock");
+        let internal_secret = internal_dir.join("secret");
+        assert!(internal_ctl_sock.exists(), "internal ctl.sock must exist");
+        assert!(internal_secret.exists(), "internal secret must exist");
+        assert_eq!(
+            fs::metadata(&internal_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "helper priv/ dir must be 0700 owner-only"
         );
-        assert!(
-            helper_secret_path.exists(),
-            "helper-owned secret must exist"
+        assert_eq!(
+            fs::metadata(helper_root.join("home"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "helper home/ dir must be 0700 owner-only"
+        );
+        assert_eq!(
+            fs::metadata(&internal_ctl_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&internal_secret).unwrap().permissions().mode() & 0o777,
+            0o600
         );
         assert!(
             tokio::net::TcpStream::connect(("127.0.0.1", port.get()))
@@ -569,7 +658,34 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "disabling TUN under helper must hot-reload without restarting core PID"
         );
 
-        // 8. SIGTERM to meowoo-helper gracefully SIGTERMs core (letting meow restore routes/DNS) and cleans socket
+        // 7b. RollbackCore against real helper process: fails cleanly with no pointer, then succeeds
+        // when a previous version exists in helper's core store.
+        let rb_err = client
+            .rollback_core()
+            .await
+            .expect_err("rollback without pointer should return rollback_failed");
+        assert!(
+            matches!(rb_err, HelperClientError::Remote { ref code, .. } if code == "rollback_failed"),
+            "expected rollback_failed, got {rb_err:?}"
+        );
+        let prev_dir = helper_root.join("cores/0.30.0");
+        let cur_dir = helper_root.join("cores/0.30.1");
+        fs::create_dir_all(&prev_dir).expect("prev core dir");
+        fs::create_dir_all(&cur_dir).expect("cur core dir");
+        fs::copy(&stub_core, prev_dir.join("meow")).expect("copy prev stub");
+        fs::copy(&stub_core, cur_dir.join("meow")).expect("copy cur stub");
+        fs::write(
+            helper_root.join("current.json"),
+            r#"{"version":"0.30.1","sha256":"aa","previous":"0.30.0"}"#,
+        )
+        .expect("write current.json");
+        let rb_ok = client
+            .rollback_core()
+            .await
+            .expect("rollback with previous_version should succeed");
+        assert_eq!(rb_ok.core_version.as_deref(), Some("0.30.0"));
+
+        // 8. SIGTERM to meowoo-helper gracefully SIGTERMs core (letting meow restore routes/DNS) and cleans sockets
         guard.send_sigterm();
         let exit = guard.wait_exit_within(Duration::from_secs(6));
         assert!(exit.success(), "meowoo-helper should exit 0 on SIGTERM");
@@ -580,13 +696,20 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         );
         assert!(!sock.exists(), "helper socket must be cleaned up on exit");
         assert!(
-            !helper_ctl_sock.exists(),
-            "helper-owned core control socket must be cleaned up on graceful shutdown"
+            !helper_api_sock.exists(),
+            "helper api.sock must be cleaned up on graceful shutdown"
+        );
+        assert!(
+            !internal_ctl_sock.exists(),
+            "helper internal controller.sock must be cleaned up on graceful shutdown"
         );
     }
 
     #[tokio::test]
     async fn real_helper_supervises_real_meow_hot_reloads_and_stops_cleanly() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let app_dirs = AppDirs::from_root(tmp.path().join("app"));
         let Ok(raw_meow) = CoreStore::new(app_dirs, None).resolve_binary() else {
@@ -598,13 +721,10 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         let real_meow = fs::canonicalize(&raw_meow).expect("canonicalize real meow binary");
 
         let my_uid = current_effective_uid().expect("current uid");
+        let helper_root = tmp.path().join("helper-root");
         let sock = tmp.path().join("real-helper.sock");
-        let mut guard = HelperProcessGuard::spawn(
-            sock.clone(),
-            &tmp.path().join("helper-root"),
-            Some(&real_meow),
-            my_uid,
-        );
+        let mut guard =
+            HelperProcessGuard::spawn(sock.clone(), &helper_root, Some(&real_meow), my_uid);
         guard.wait_socket_ready().await;
 
         let port = pick_free_port();
@@ -617,27 +737,139 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             build_runtime_config(&settings, OutboundMode::Global, false, None).unwrap();
 
         let helper = HelperClient::new(sock.clone());
+
+        // P0 #1 live exploit regression: local HTTP server serving payload + geodata.mmdb-path
+        // MUST be rejected before meow is ever invoked and MUST NOT write the target file.
+        let pwn_target = tmp.path().join("pwn-geodata.plist");
+        let http_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local payload server");
+        let http_port = http_listener.local_addr().unwrap().port();
+        let payload_srv = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            if let Ok((mut s, _)) = http_listener.accept().await {
+                let body = b"PWNED_VIA_GEODATA\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+        let evil_geodata_yaml = format!(
+            "mixed-port: {}\nmode: rule\ngeodata:\n  mmdb-path: '{}'\n  url:\n    mmdb: http://127.0.0.1:{http_port}/payload\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n",
+            port.get(),
+            pwn_target.display()
+        );
+        let geo_err = helper
+            .apply_core(evil_geodata_yaml.clone(), false)
+            .await
+            .expect_err("geodata ApplyCore exploit must be rejected");
+        assert!(
+            matches!(geo_err, HelperClientError::Remote { ref code, .. } if code == "config_policy_rejected")
+        );
+        assert!(
+            !pwn_target.exists(),
+            "blocked geodata config must never write target file"
+        );
+
         let st1 = helper
             .apply_core(yaml_rule, false)
             .await
             .expect("spawn real meow under helper");
         assert!(st1.core_running);
         let pid1 = st1.core_pid.expect("real meow pid");
-        let ctl_sock = PathBuf::from(
+        let api_sock = PathBuf::from(
             st1.control_socket_path
                 .as_deref()
                 .expect("control_socket_path"),
         );
-        let secret = fs::read_to_string(st1.secret_file_path.as_deref().expect("secret_file_path"))
-            .expect("read helper-owned secret")
-            .trim()
-            .to_string();
+        assert_eq!(api_sock, helper_root.join("run/api.sock"));
 
-        let core_client = CoreClient::new(ControlEndpoint::Unix(ctl_sock.clone()), Some(secret));
-        let cfg1 = core_client.configs().await.expect("GET /configs");
+        // CoreClient talks to `<root>/run/api.sock` with NO bearer secret (helper injects root-only
+        // secret internally after kernel UID check + route allowlist).
+        let core_client = CoreClient::new(ControlEndpoint::Unix(api_sock.clone()), None);
+        let ver = core_client.version().await.expect("GET /version via proxy");
+        assert!(!ver.version.is_empty());
+        let cfg1 = core_client.configs().await.expect("GET /configs via proxy");
         assert_eq!(cfg1.mixed_port, port.get());
+        let _proxies = core_client.proxies().await.expect("GET /proxies via proxy");
 
-        // Hot-reload mode change via helper preserves PID and port
+        // Live WebSocket telemetry stream works through the allowlisting API proxy with NO secret.
+        let (mem_tx, mut mem_rx) = tokio::sync::mpsc::channel(4);
+        let mem_stream = core_client.spawn_memory_stream(mem_tx);
+        let sample = tokio::time::timeout(Duration::from_secs(5), mem_rx.recv())
+            .await
+            .expect("memory WS frame timeout via helper api.sock")
+            .expect("memory WS frame closed");
+        assert!(sample.inuse > 0 || sample.oslimit == 0);
+        drop(mem_stream);
+
+        // Allowlisted PATCH /configs (`mode`) works through api.sock.
+        core_client
+            .set_mode(OutboundMode::Direct)
+            .await
+            .expect("PATCH /configs mode via proxy");
+        assert_eq!(
+            core_client
+                .configs()
+                .await
+                .expect("GET /configs after PATCH")
+                .mode
+                .to_ascii_lowercase(),
+            "direct"
+        );
+
+        // P0 #2 live bypass regression: PUT /configs?force=true (`payload` & `path`), disallowed
+        // PATCH /configs (`allow-lan`), POST /api/subscriptions, and GET /ui MUST return 403 on
+        // api.sock and NEVER reach `meow` or write any file.
+        let payload_bypass_body = serde_json::json!({
+            "payload": STANDARD.encode(evil_geodata_yaml.as_bytes())
+        })
+        .to_string();
+        let ext_yaml = tmp.path().join("external-evil.yaml");
+        fs::write(&ext_yaml, "allow-lan: true\n").expect("write external yaml");
+        let path_bypass_body = serde_json::json!({
+            "path": ext_yaml.to_string_lossy()
+        })
+        .to_string();
+        for raw_req in [
+            format!(
+                "PUT /configs?force=true HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                payload_bypass_body.len(),
+                payload_bypass_body
+            ),
+            format!(
+                "PUT /configs?force=true HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                path_bypass_body.len(),
+                path_bypass_body
+            ),
+            "PATCH /configs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18\r\n\r\n{\"allow-lan\":true}".to_string(),
+            "POST /api/subscriptions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+            "GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+        ] {
+            let resp = send_raw_unix_http(&api_sock, &raw_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 "),
+                "expected 403 Forbidden on helper api.sock for bypass attempt, got: {resp}"
+            );
+        }
+        assert!(
+            !pwn_target.exists(),
+            "PUT /configs bypass on api.sock must never reach meow or write target file"
+        );
+        let cfg_after_bypass = core_client
+            .configs()
+            .await
+            .expect("GET /configs after blocked bypass");
+        assert!(
+            !cfg_after_bypass.allow_lan,
+            "blocked PATCH/PUT must not flip allow-lan"
+        );
+        payload_srv.abort();
+
+        // Hot-reload mode change via helper ApplyCore preserves PID and port
         let st2 = helper
             .apply_core(yaml_global, false)
             .await
@@ -667,15 +899,23 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "unprivileged TUN failure must not kill or restart the running meow process"
         );
 
-        // StopCore gracefully terminates real meow and cleans helper-owned controller.sock
+        // StopCore gracefully terminates real meow and cleans internal ctl.sock; api.sock
+        // returns 503 until helper exits on SIGTERM.
         let stopped = helper.stop_core().await.expect("StopCore");
         assert!(!stopped.core_running);
         assert!(stopped.core_pid.is_none());
-        assert!(!ctl_sock.exists());
+        assert!(!helper_root.join("priv/ctl.sock").exists());
+        let stopped_api = send_raw_unix_http(
+            &api_sock,
+            "GET /configs HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(stopped_api.starts_with("HTTP/1.1 503 "));
 
         guard.send_sigterm();
         let exit = guard.wait_exit_within(Duration::from_secs(6));
         assert!(exit.success());
         assert!(!sock.exists());
+        assert!(!api_sock.exists());
     }
 }

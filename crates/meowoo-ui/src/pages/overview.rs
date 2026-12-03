@@ -387,12 +387,14 @@ fn exit_card(s: &UiState, p: Palette) -> El {
     }
 
     let foot = row()
+        .key("ov-exit-foot")
         .w_full()
         .pt(14.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .gap(12.0)
         .child(
             col()
+                .key("ov-exit-ip")
                 .grow(1.0)
                 .gap(4.0)
                 .child(text("出口 IP").font(sans(11.0, 400.0)).color(p.ink3))
@@ -405,6 +407,7 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         )
         .child(
             col()
+                .key("ov-exit-location")
                 .grow(1.0)
                 .gap(4.0)
                 .child(text("所在地").font(sans(11.0, 400.0)).color(p.ink3))
@@ -417,6 +420,7 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         )
         .child(
             col()
+                .key("ov-exit-stability")
                 .w(68.0)
                 .gap(4.0)
                 .child(text("稳定性").font(sans(11.0, 400.0)).color(p.ink3))
@@ -428,6 +432,7 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         );
 
     card(p)
+        .key("ov-exit-card")
         .grow(1.25)
         .min_w(0.0)
         .padding(20.0)
@@ -524,7 +529,7 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                 .items_center()
                 .justify_between()
                 .child(text("规则命中").font(sans(12.0, 500.0)).color(p.ink2))
-                .child(text("最近 1 小时").font(sans(11.0, 400.0)).color(p.ink3)),
+                .child(text("本次会话").font(sans(11.0, 400.0)).color(p.ink3)),
         )
         .child(col().w_full().gap(12.0).children(rows))
         .into_el()

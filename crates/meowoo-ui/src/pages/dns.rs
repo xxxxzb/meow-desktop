@@ -403,7 +403,15 @@ fn build_cache_card(s: &UiState, p: Palette) -> El {
         );
 
     if stats.is_none() {
-        let ver = s.app.core_version_display();
+        let notice_msg = if s.app.core_status.running_version().is_some() {
+            let ver = s.app.core_version_display();
+            format!(
+                "当前内核 (meow-rs {ver}) 暂未提供这几项数据的接口。升级到提供该接口的内核后，这里会自动显示。"
+            )
+        } else {
+            "当前内核暂未提供这几项数据的接口。启动或升级到提供该接口的内核后，这里会自动显示。"
+                .into()
+        };
         content = content.child(
             row()
                 .w_full()
@@ -416,14 +424,12 @@ fn build_cache_card(s: &UiState, p: Palette) -> El {
                 .items_start()
                 .child(icon(&icons::INFO, 14.0).color(p.ink3).pt(1.0))
                 .child(
-                    text(format!(
-                        "当前内核 (meow-rs {ver}) 暂未提供这几项数据的接口。升级到提供该接口的内核后，这里会自动显示。"
-                    ))
-                    .font(sans(11.0, 400.0))
-                    .color(p.ink2)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
+                    text(notice_msg)
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink2)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 ),
         );
     }

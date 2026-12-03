@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::api::{
     ConnectionEntry, ConnectionMetadata, ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot,
-    DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry, ProcessMemorySnapshot,
-    ProxiesSnapshot, ProxyNode, RuleEntry, RuleExtra, RuleProviderEntry, RuleProvidersSnapshot,
-    RulesSnapshot, StatisticsSnapshot, TrafficSample,
+    DelayHistoryEntry, DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry,
+    ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode, RuleEntry, RuleExtra, RuleProviderEntry,
+    RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample,
 };
 use crate::app_update_machine::AppUpdateStatus;
 use crate::core_machine::CoreStatus;
@@ -609,7 +609,7 @@ impl AppState {
         self.core_status
             .running_version()
             .map(|v| v.trim_start_matches('v').to_string())
-            .unwrap_or_else(|| "0.30.0".into())
+            .unwrap_or_else(|| "—".into())
     }
 
     /// Derives the active exit node and full strategy-group hop chain.
@@ -655,6 +655,7 @@ impl AppState {
             },
         );
         let delay_ms = leaf.and_then(ProxyNode::latest_delay_ms);
+        let stability = leaf.and_then(ProxyNode::stability_display);
         let mut route_hops = Vec::with_capacity(chain.len() + 1);
         route_hops.push(if self.mode == OutboundMode::Global {
             "GLOBAL".into()
@@ -670,7 +671,7 @@ impl AppState {
             route_hops,
             exit_ip: self.exit_ip.clone(),
             location: self.exit_location.clone(),
-            stability: Some("99.8%".into()),
+            stability,
         }
     }
 
@@ -928,12 +929,33 @@ impl AppState {
         ];
         let all_names: Vec<String> = node_defs.iter().map(|(n, ..)| (*n).into()).collect();
         for &(name, kind, delay, alive) in node_defs {
+            let history = match delay {
+                Some(ms) => vec![
+                    DelayHistoryEntry {
+                        time: "2026-12-02T12:25:00Z".into(),
+                        delay: ms,
+                    },
+                    DelayHistoryEntry {
+                        time: "2026-12-02T12:26:00Z".into(),
+                        delay: ms,
+                    },
+                    DelayHistoryEntry {
+                        time: "2026-12-02T12:27:00Z".into(),
+                        delay: ms,
+                    },
+                ],
+                None => vec![DelayHistoryEntry {
+                    time: "2026-12-02T12:27:00Z".into(),
+                    delay: 0,
+                }],
+            };
             state.proxies.proxies.insert(
                 name.into(),
                 ProxyNode {
                     name: name.into(),
                     proxy_type: kind.into(),
                     alive,
+                    history,
                     udp: true,
                     delay,
                     ..Default::default()
@@ -1603,5 +1625,107 @@ mod tests {
             port: 17890,
         }));
         assert!(state.sysproxy_takeover.is_none());
+    }
+
+    #[test]
+    fn resolved_exit_stability_reflects_real_delay_history_with_no_hardcoded_fallback() {
+        let mut state = AppState::default();
+        assert_eq!(state.resolved_exit().stability, None);
+
+        // Freshly started real core: strategy group points to an untested proxy node (empty history).
+        let mut snap = ProxiesSnapshot::default();
+        snap.proxies.insert(
+            "DIRECT".into(),
+            ProxyNode {
+                name: "DIRECT".into(),
+                proxy_type: "Direct".into(),
+                alive: true,
+                ..Default::default()
+            },
+        );
+        snap.proxies.insert(
+            "东京 01".into(),
+            ProxyNode {
+                name: "东京 01".into(),
+                proxy_type: "VLESS".into(),
+                alive: true,
+                udp: true,
+                ..Default::default()
+            },
+        );
+        snap.proxies.insert(
+            "节点选择".into(),
+            ProxyNode {
+                name: "节点选择".into(),
+                proxy_type: "Selector".into(),
+                alive: true,
+                all: Some(vec!["东京 01".into(), "DIRECT".into()]),
+                now: Some("东京 01".into()),
+                ..Default::default()
+            },
+        );
+        state.apply_event(BackendEvent::CoreStatus(running_status(Some(4242))));
+        state.apply_event(BackendEvent::Proxies(snap.clone()));
+
+        let initial_exit = state.resolved_exit();
+        assert_eq!(initial_exit.name, "东京 01");
+        assert_eq!(initial_exit.delay_ms, None);
+        assert_eq!(
+            initial_exit.stability, None,
+            "untested real exit must report None rather than a hardcoded percentage"
+        );
+
+        // Observed delay tests (3 passes + 1 timeout) produce 75%.
+        let sample = |delay: u16| DelayHistoryEntry {
+            time: "2026-12-03T00:00:00Z".into(),
+            delay,
+        };
+        if let Some(node) = snap.proxies.get_mut("东京 01") {
+            node.delay = Some(46);
+            node.history = vec![sample(44), sample(0), sample(48), sample(46)];
+        }
+        state.apply_event(BackendEvent::Proxies(snap.clone()));
+        let tested_exit = state.resolved_exit();
+        assert_eq!(tested_exit.delay_ms, Some(46));
+        assert_eq!(tested_exit.stability.as_deref(), Some("75%"));
+
+        // Direct mode never fabricates stability.
+        state.mode = OutboundMode::Direct;
+        assert_eq!(state.resolved_exit().stability, None);
+        state.mode = OutboundMode::Rule;
+
+        // Selecting built-in DIRECT inside the primary group also yields None stability.
+        if let Some(group) = snap.proxies.get_mut("节点选择") {
+            group.now = Some("DIRECT".into());
+        }
+        state.apply_event(BackendEvent::Proxies(snap));
+        assert_eq!(state.resolved_exit().name, "DIRECT");
+        assert_eq!(state.resolved_exit().stability, None);
+
+        // Demo fixture derives stability through the same history path (never hardcoded 99.8%).
+        let demo = AppState::demo_fixture(ThemePreference::Dark, false);
+        assert_eq!(demo.resolved_exit().stability.as_deref(), Some("100%"));
+    }
+
+    #[test]
+    fn core_version_display_returns_placeholder_until_core_reports_running_version() {
+        let mut state = AppState::default();
+        assert_eq!(state.core_version_display(), "—");
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Starting {
+            attempt: 1,
+        }));
+        assert_eq!(state.core_version_display(), "—");
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "v0.31.2".into(),
+            pid: Some(1234),
+            started_at_unix: 1_764_640_000,
+            under_helper: false,
+        }));
+        assert_eq!(state.core_version_display(), "0.31.2");
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
+        assert_eq!(state.core_version_display(), "—");
     }
 }

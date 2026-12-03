@@ -237,6 +237,7 @@ cargo run -p meowoo -- --background
 | `MEOWOO_CORE_BINARY=<path>` | 显式指定 `meow` 内核二进制路径（未设置或为空时自动回退读取 `MEOW_CORE_BINARY`） |
 | `MEOWOO_DATA_DIR=<dir>` | 覆盖应用数据目录（默认 `~/Library/Application Support/Meowoo`，存放 `config.yaml`、`controller.sock`、`meow.pid`、`settings.json` 与 `profiles/`） |
 | `MEOWOO_MIXED_PORT=<port>` | 覆盖默认混合代理端口（HTTP 与 SOCKS5 共用，需 `>= 1024`） |
+| `MEOWOO_NO_SYSPROXY=1` | 显式禁用宿主机 macOS 系统代理读写（改用无副作用的内存实现，适用于 `MEOWOO_DEV=1` 或自定义 `MEOWOO_DATA_DIR` 隔离运行；`MEOWOO_LIVE_HEADLESS=1` 默认自动启用） |
 | `MEOWOO_CODESIGN_IDENTITY=<id>` | 打包脚本使用的 macOS `codesign` 证书标识（默认 `-`，ad-hoc 签名） |
 
 ---

@@ -234,6 +234,7 @@ Run [scripts/package-macos.sh](scripts/package-macos.sh) to compile a release bi
 | `MEOWOO_CORE_BINARY=<path>` | Explicit path to the `meow` core binary (falls back to `MEOW_CORE_BINARY` when unset or empty) |
 | `MEOWOO_DATA_DIR=<dir>` | Override the application data directory (default `~/Library/Application Support/Meowoo`) |
 | `MEOWOO_MIXED_PORT=<port>` | Override the HTTP and SOCKS5 mixed port (`>= 1024`) |
+| `MEOWOO_NO_SYSPROXY=1` | Explicitly disable host macOS system proxy reads/writes by injecting a side-effect-free in-memory backend (useful with `MEOWOO_DEV=1` or custom `MEOWOO_DATA_DIR`; enabled automatically under `MEOWOO_LIVE_HEADLESS=1`) |
 | `MEOWOO_CODESIGN_IDENTITY=<id>` | Signing identity for `scripts/package-macos.sh` (default `-`, ad-hoc) |
 
 ---

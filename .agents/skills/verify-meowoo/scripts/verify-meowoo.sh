@@ -286,6 +286,9 @@ cmd_live_backend() {
     echo "=== cargo test -p meowoo-platform helper:: -- --nocapture ==="
     cargo test -p meowoo-platform helper:: -- --nocapture
     echo ""
+    echo "=== cargo test -p meowoo-platform sysproxy:: -- --nocapture ==="
+    cargo test -p meowoo-platform sysproxy:: -- --nocapture
+    echo ""
     echo "=== cargo test -p meowoo-helper -- --nocapture ==="
     cargo test -p meowoo-helper -- --nocapture
     echo ""

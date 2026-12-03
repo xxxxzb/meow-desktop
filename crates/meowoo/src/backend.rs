@@ -36,10 +36,11 @@ use meowoo_platform::helper::{
     HelperClientError, HelperEndpointPolicy, HelperServiceInstaller, MacHelperInstaller,
 };
 use meowoo_platform::{
-    CredentialStore as _, EnableSystemProxyOutcome, MacSystemProxy, PlatformKeychain,
-    ProcessMemorySample, SystemProxyBackend, SystemProxyError, SystemProxyService,
-    current_process_memory_bytes, lookup_exit_ip, open_directory, open_external_url,
-    reveal_in_file_manager, sample_process_memory as sample_os_process_memory, set_launch_at_login,
+    CredentialStore as _, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
+    ProcessMemorySample, SystemProxyBackend, SystemProxyError, SystemProxyPolicy,
+    SystemProxyService, current_process_memory_bytes, lookup_exit_ip, open_directory,
+    open_external_url, reveal_in_file_manager, sample_process_memory as sample_os_process_memory,
+    set_launch_at_login,
 };
 use tokio::sync::mpsc as async_mpsc;
 use tokio_util::sync::CancellationToken;
@@ -232,16 +233,23 @@ impl Drop for ActiveStreams {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_backend(
     dirs: AppDirs,
     settings: AppSettings,
     allow_auto_app_update: bool,
     helper_policy: HelperEndpointPolicy,
+    sysproxy_policy: SystemProxyPolicy,
     cmd_rx: mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
 ) {
-    let sysproxy = Arc::new(SystemProxyService::new(MacSystemProxy));
+    if let SystemProxyPolicy::DisabledForIsolation { reason } = &sysproxy_policy {
+        info!(reason, "system proxy isolated with in-memory backend");
+    }
+    let sysproxy = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
+        &sysproxy_policy,
+    )));
     let helper = HelperBridge::new(helper_policy, Arc::new(MacHelperInstaller), false);
     run_backend_with_services(
         dirs,
@@ -5712,6 +5720,9 @@ mod tests {
             HelperEndpointPolicy::DisabledForIsolation {
                 reason: "live backend test",
             },
+            SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
             cmd_rx,
             ev_tx,
             waker,
@@ -5848,6 +5859,9 @@ mod tests {
             settings,
             false,
             HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend test",
             },
             cmd_rx,
@@ -7058,5 +7072,404 @@ mod tests {
         cancel.cancel();
         let _ = srv.await;
         let _ = api_proxy2.await;
+    }
+
+    fn pick_two_free_ports() -> (Port, Port) {
+        let sock_a = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind port a");
+        let sock_b = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind port b");
+        let port_a = sock_a.local_addr().expect("addr a").port();
+        let port_b = sock_b.local_addr().expect("addr b").port();
+        drop(sock_a);
+        drop(sock_b);
+        assert_ne!(port_a, port_b, "two ephemeral ports must be distinct");
+        (
+            Port::try_new(port_a).expect("ephemeral port a >= 1024"),
+            Port::try_new(port_b).expect("ephemeral port b >= 1024"),
+        )
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &std::path::Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, content).expect("write sentinel script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod sentinel script");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_backend_sysproxy_isolation_never_invokes_host_os_commands() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sentinel_bin = tmp.path().join("sentinel-bin");
+        std::fs::create_dir_all(&sentinel_bin).expect("create sentinel bin dir");
+
+        write_executable_script(
+            &sentinel_bin.join("scutil"),
+            r#"#!/bin/sh
+printf 'scutil %s\n' "$*" >> "$MEOWOO_SENTINEL_LOG"
+cat <<EOF
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : ${MEOWOO_SENTINEL_HOST_PORT}
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : ${MEOWOO_SENTINEL_HOST_PORT}
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : ${MEOWOO_SENTINEL_HOST_PORT}
+  SOCKSProxy : 127.0.0.1
+}
+EOF
+"#,
+        );
+        write_executable_script(
+            &sentinel_bin.join("networksetup"),
+            r#"#!/bin/sh
+printf 'networksetup %s\n' "$*" >> "$MEOWOO_SENTINEL_LOG"
+if [ "$1" = "-listallnetworkservices" ]; then
+  printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n'
+fi
+exit 0
+"#,
+        );
+        write_executable_script(
+            &sentinel_bin.join("plutil"),
+            r#"#!/bin/sh
+printf 'plutil %s\n' "$*" >> "$MEOWOO_SENTINEL_LOG"
+exit 1
+"#,
+        );
+
+        let mut path_entries = vec![sentinel_bin];
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        let poisoned_path = std::env::join_paths(path_entries).expect("join poisoned PATH");
+        let current_exe = std::env::current_exe().expect("current test binary");
+
+        let run_child = |mode: &str,
+                         log_path: &std::path::Path,
+                         host_port: u16,
+                         extra_envs: &[(&str, String)]| {
+            let mut cmd = std::process::Command::new(&current_exe);
+            cmd.args([
+                "--exact",
+                "backend::tests::sysproxy_isolation_sentinel_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PATH", &poisoned_path)
+            .env("MEOWOO_SENTINEL_MODE", mode)
+            .env("MEOWOO_SENTINEL_LOG", log_path)
+            .env("MEOWOO_SENTINEL_HOST_PORT", host_port.to_string())
+            .env_remove("MEOWOO_LIVE_HEADLESS")
+            .env_remove("MEOWOO_NO_SYSPROXY")
+            .env_remove("MEOWOO_DEV")
+            .env_remove("MEOWOO_DATA_DIR");
+            for (k, v) in extra_envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn sentinel child test");
+            assert!(
+                out.status.success(),
+                "sentinel child '{mode}' failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::fs::read_to_string(log_path).unwrap_or_default()
+        };
+
+        // 1. Positive control (macOS): proves our sentinel intercepts `scutil` and `networksetup`
+        // when the production backend runs `disable_if_ours` against a matching host proxy port.
+        #[cfg(target_os = "macos")]
+        {
+            let (ctrl_port, _) = pick_two_free_ports();
+            let ctrl_log = tmp.path().join("control.log");
+            let calls = run_child("production_control", &ctrl_log, ctrl_port.get(), &[]);
+            assert!(
+                calls.contains("scutil --proxy"),
+                "positive control did not intercept scutil: {calls:?}"
+            );
+            assert!(
+                calls.contains("networksetup -listallnetworkservices")
+                    && calls.contains("networksetup -setwebproxystate Wi-Fi off"),
+                "positive control did not intercept destructive networksetup clear: {calls:?}"
+            );
+        }
+
+        // 2. Live-headless isolation: startup inspect, toggle, mixed-port rebind, 4s periodic
+        // inspect, and shutdown cleanup (`disable_sysproxy_if_ours`) must make zero OS calls even
+        // when the simulated host system proxy points at the exact same port.
+        let (port_a, port_b) = pick_two_free_ports();
+        let data_dir_1 = tempfile::Builder::new()
+            .prefix("mw1-")
+            .tempdir()
+            .expect("create live-headless data dir");
+        let log_1 = tmp.path().join("live-headless.log");
+        let calls_1 = run_child(
+            "live_headless",
+            &log_1,
+            port_b.get(),
+            &[
+                ("MEOWOO_LIVE_HEADLESS", "1".into()),
+                (
+                    "MEOWOO_DATA_DIR",
+                    data_dir_1.path().to_string_lossy().into_owned(),
+                ),
+                ("MEOWOO_SENTINEL_PORT_A", port_a.get().to_string()),
+                ("MEOWOO_SENTINEL_PORT_B", port_b.get().to_string()),
+            ],
+        );
+        assert!(
+            calls_1.is_empty(),
+            "MEOWOO_LIVE_HEADLESS=1 invoked host OS proxy commands:\n{calls_1}"
+        );
+
+        // 3. Explicit MEOWOO_NO_SYSPROXY=1 isolation (with MEOWOO_DEV=1 + custom MEOWOO_DATA_DIR):
+        // host proxy points at the exact startup & final port; startup, port switch, and quit
+        // teardown must never inspect or disable the host proxy.
+        let (port_c, port_d) = pick_two_free_ports();
+        let data_dir_2 = tempfile::Builder::new()
+            .prefix("mw2-")
+            .tempdir()
+            .expect("create dev data dir");
+        let log_2 = tmp.path().join("dev-no-sysproxy.log");
+        let calls_2 = run_child(
+            "no_sysproxy_dev",
+            &log_2,
+            port_c.get(),
+            &[
+                ("MEOWOO_DEV", "1".into()),
+                (
+                    "MEOWOO_DATA_DIR",
+                    data_dir_2.path().to_string_lossy().into_owned(),
+                ),
+                ("MEOWOO_NO_SYSPROXY", "1".into()),
+                ("MEOWOO_SENTINEL_PORT_A", port_c.get().to_string()),
+                ("MEOWOO_SENTINEL_PORT_B", port_d.get().to_string()),
+            ],
+        );
+        assert!(
+            calls_2.is_empty(),
+            "MEOWOO_NO_SYSPROXY=1 invoked host OS proxy commands:\n{calls_2}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "internal cross-process sentinel child"]
+    async fn sysproxy_isolation_sentinel_child() {
+        let mode = std::env::var("MEOWOO_SENTINEL_MODE")
+            .expect("MEOWOO_SENTINEL_MODE must be set when running sentinel child");
+
+        if mode == "production_control" {
+            let port: u16 = std::env::var("MEOWOO_SENTINEL_HOST_PORT")
+                .expect("host port")
+                .parse()
+                .expect("parse host port");
+            let svc = SystemProxyService::new(PolicySystemProxy::from_policy(
+                &SystemProxyPolicy::Production,
+            ));
+            let state = svc
+                .disable_if_ours(port)
+                .expect("production disable_if_ours");
+            assert_eq!(state, SystemProxyState::Off);
+            return;
+        }
+
+        let data_dir = PathBuf::from(std::env::var_os("MEOWOO_DATA_DIR").expect("MEOWOO_DATA_DIR"));
+        let port_a = Port::try_new(
+            std::env::var("MEOWOO_SENTINEL_PORT_A")
+                .expect("port a")
+                .parse()
+                .expect("parse port a"),
+        )
+        .expect("valid port a");
+        let port_b = Port::try_new(
+            std::env::var("MEOWOO_SENTINEL_PORT_B")
+                .expect("port b")
+                .parse()
+                .expect("parse port b"),
+        )
+        .expect("valid port b");
+
+        let is_headless = mode == "live_headless";
+        let sysproxy_policy = meowoo_platform::resolve_system_proxy_policy_from_env(is_headless);
+        assert!(
+            !sysproxy_policy.uses_host_os(),
+            "expected isolated SystemProxyPolicy for mode '{mode}', got {sysproxy_policy:?}"
+        );
+
+        let dirs = AppDirs::from_root(data_dir);
+        dirs.ensure_layout().expect("layout");
+        let has_real_core = CoreStore::new(dirs.clone(), None).resolve_binary().is_ok();
+        let settings = AppSettings {
+            mixed_port: port_a,
+            ..AppSettings::default()
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+        let actor = tokio::spawn(run_backend(
+            dirs.clone(),
+            settings,
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "sentinel isolation test",
+            },
+            sysproxy_policy,
+            cmd_rx,
+            ev_tx,
+            waker,
+        ));
+
+        // Startup must report Off from the isolated in-memory backend (never reading host scutil).
+        let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_initial_off = false;
+        let mut saw_running = false;
+        let mut last_core_status: Option<CoreStatus> = None;
+        while tokio::time::Instant::now() < startup_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::SystemProxy(sp) if !saw_initial_off => {
+                        assert_eq!(
+                            sp,
+                            SystemProxyState::Off,
+                            "isolated startup must ignore host proxy state"
+                        );
+                        saw_initial_off = true;
+                    }
+                    BackendEvent::CoreStatus(st) => {
+                        if matches!(st, CoreStatus::Running { .. }) {
+                            saw_running = true;
+                        }
+                        last_core_status = Some(st);
+                    }
+                    _ => {}
+                }
+            }
+            if saw_initial_off && (!has_real_core || saw_running) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_initial_off,
+            "backend never emitted initial SystemProxy(Off); last_core_status={last_core_status:?}"
+        );
+
+        if mode == "live_headless" {
+            // Toggle in-memory system proxy ON so port rebind, periodic inspect, and shutdown
+            // `disable_sysproxy_if_ours` all exercise active write/follow/clear paths.
+            cmd_tx
+                .send(UiCommand::ToggleSystemProxy)
+                .expect("send toggle on");
+            let toggle_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut saw_ours_a = false;
+            while tokio::time::Instant::now() < toggle_dl {
+                while let Ok(ev) = ev_rx.try_recv() {
+                    if matches!(
+                        ev,
+                        BackendEvent::SystemProxy(SystemProxyState::Ours { port })
+                            if port == port_a.get()
+                    ) {
+                        saw_ours_a = true;
+                    }
+                }
+                if saw_ours_a {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                saw_ours_a,
+                "in-memory ToggleSystemProxy did not transition to Ours on port_a"
+            );
+
+            if has_real_core {
+                assert!(
+                    saw_running,
+                    "real meow core did not reach Running (last_core_status={last_core_status:?})"
+                );
+                cmd_tx
+                    .send(UiCommand::SetMixedPort(port_b))
+                    .expect("send port rebind");
+                // Wait for port rebind (`settle_for_port_change` -> 1st Ours(port_b)) AND at least
+                // one 4s periodic inspect (`request_periodic_inspect` -> 2nd Ours(port_b)).
+                let poll_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+                let mut port_b_synced = false;
+                let mut ours_b_events: usize = 0;
+                while tokio::time::Instant::now() < poll_dl {
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        match ev {
+                            BackendEvent::Config(cfg) if cfg.mixed_port == port_b.get() => {
+                                port_b_synced = true;
+                            }
+                            BackendEvent::SystemProxy(SystemProxyState::Ours { port })
+                                if port == port_b.get() =>
+                            {
+                                ours_b_events += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if port_b_synced && ours_b_events >= 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(port_b_synced, "SetMixedPort did not rebind to port_b");
+                assert!(
+                    ours_b_events >= 2,
+                    "expected follow_port + periodic inspect Ours(port_b) events, got {ours_b_events}"
+                );
+            }
+        } else if mode == "no_sysproxy_dev" && has_real_core {
+            assert!(
+                saw_running,
+                "real meow core did not reach Running (last_core_status={last_core_status:?})"
+            );
+            // Rebind away from port_c and back to port_c (the simulated host proxy port) without
+            // enabling Meowoo's in-memory proxy, then quit to prove shutdown never disables host.
+            for target_port in [port_b, port_a] {
+                cmd_tx
+                    .send(UiCommand::SetMixedPort(target_port))
+                    .expect("send port switch");
+                let dl = tokio::time::Instant::now() + Duration::from_secs(8);
+                let mut synced = false;
+                while tokio::time::Instant::now() < dl {
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        if let BackendEvent::Config(cfg) = ev
+                            && cfg.mixed_port == target_port.get()
+                        {
+                            synced = true;
+                        }
+                    }
+                    if synced {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(synced, "SetMixedPort did not sync to {target_port}");
+            }
+        }
+
+        cmd_tx.send(UiCommand::Quit).expect("send quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("isolated backend shutdown timed out")
+            .expect("isolated backend panicked");
+
+        assert!(
+            !dirs.pid_file.exists(),
+            "meow.pid left behind after isolated shutdown"
+        );
+        assert!(
+            !dirs.control_sock.exists(),
+            "controller.sock left behind after isolated shutdown"
+        );
     }
 }

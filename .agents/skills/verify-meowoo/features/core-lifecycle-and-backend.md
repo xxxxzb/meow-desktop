@@ -9,9 +9,10 @@ Core lifecycle and backend supervise a real `meow` proxy core binary in an isola
 - `backend-helper-unified-hosting` proves unified helper takeover on install, hot TUN toggle without restart, safe pre-swap abort of `StartCoreUpgrade` while under helper, unexpected helper-core exit backoff recovery, `VersionMismatch` repair, smooth migration back to user-mode `ManagedCore` on uninstall, and strict `DisabledForIsolation` refusal on dev/headless runs.
 - `backend-live-commands` rebinds mixed port, imports a valid URI, rejects a broken URI, deletes a profile, and streams traffic.
 - `backend-sysproxy-async` executes `ToggleSystemProxy` and `ForceTakeoverSystemProxy` asynchronously via single-flight intent coalescing (never blocking other UI commands, discarding stale generations on rapid bursts, rolling back UI state on conflict/failure, and parallelizing macOS `networksetup` writes across network services while skipping unchanged state).
+- `backend-sysproxy-isolation` resolves `SystemProxyPolicy::DisabledForIsolation` automatically for headless / `MEOWOO_LIVE_HEADLESS=1` runs and explicitly via `MEOWOO_NO_SYSPROXY=1` (for `MEOWOO_DEV=1` or custom `MEOWOO_DATA_DIR`), injecting `InMemorySystemProxy` via `PolicySystemProxy` instead of `MacSystemProxy` so startup inspection, 4s periodic polling, mixed-port rebinding, toggles, and shutdown cleanup (`disable_sysproxy_if_ours`) make zero host `scutil`/`networksetup`/`plutil` calls even when the host system proxy points at the exact same port.
 - `backend-dual-memory` samples both client (`meowoo`) and supervised core (`meow`) macOS `phys_footprint` in `meowoo-platform`, resets core memory to `None` when core stops while keeping client memory live, and preserves `peak >= current`.
 - `backend-clean-shutdown` shuts down the Tokio runtime and supervised core without panicking from non-Tokio threads.
-- `full-stack-gui-live-core` runs the real `meowoo` binary headlessly with `--realtime`, `MEOWOO_LIVE_HEADLESS=1`, an isolated `MEOWOO_DATA_DIR`, and an ephemeral `MEOWOO_MIXED_PORT`, verifying `BackendEvent` reaches the Rune UI (`内核运行中` plus live `ov-mem-client` / `ov-mem-core` readings) and `meow.pid` / `controller.sock` are removed on exit.
+- `full-stack-gui-live-core` runs the real `meowoo` binary headlessly with `--realtime`, `MEOWOO_LIVE_HEADLESS=1`, an isolated `MEOWOO_DATA_DIR`, and an ephemeral `MEOWOO_MIXED_PORT`, automatically isolating both privileged helper (`HelperEndpointPolicy::DisabledForIsolation`) and host system proxy (`SystemProxyPolicy::DisabledForIsolation`), verifying `BackendEvent` reaches the Rune UI (`内核运行中` plus live `ov-mem-client` / `ov-mem-core` readings) and `meow.pid` / `controller.sock` are removed on exit.
 
 ## How to get to it (user POV)
 
@@ -29,6 +30,8 @@ Preconditions:
   - `lifecycle_tests::generated_config_validates_spawns_and_health_checks_real_meow ... ok`
   - `lifecycle_tests::generated_tun_config_passes_real_meow_validation ... ok`
   - `helper::install::tests::launchd_plist_renders_allow_uid_escapes_xml_and_passes_plutil_lint ... ok`
+  - `sysproxy::tests::system_proxy_policy_isolates_headless_and_explicit_env_opt_out ... ok`
+  - `sysproxy::tests::in_memory_and_isolated_policy_backend_track_state_without_loopback_probe ... ok`
   - `unix_integration::real_helper_rejects_unauthorized_peer_uid ... ok`
   - `unix_integration::real_helper_enforces_security_boundaries_version_mismatch_hot_tun_reload_and_sigterm ... ok`
   - `unix_integration::real_helper_supervises_real_meow_hot_reloads_and_stops_cleanly ... ok`
@@ -36,13 +39,15 @@ Preconditions:
   - `backend::tests::live_backend_helper_version_mismatch_repair_and_isolation_guard ... ok`
   - `backend::tests::live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes ... ok`
   - `backend::tests::live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly ... ok`
+  - `backend::tests::live_backend_sysproxy_isolation_never_invokes_host_os_commands ... ok`
   - Absence of `skipping lifecycle test` or `skipping real meow`.
 - **Confirm zero host LaunchDaemon / helper socket side effects.** Verify `/Library/LaunchDaemons/app.meowoo.helper.plist` and `/var/run/meowoo-helper.sock` were not created or modified during verification.
-- **Run full-stack GUI + live `meow` core E2E.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-e2e --run-id "$RUN_ID"`. This automatically picks a free port, creates `/tmp/meowoo-verify-$RUN_ID/live-data`, launches `MEOWOO_LIVE_HEADLESS=1 MEOWOO_DATA_DIR=... MEOWOO_MIXED_PORT=... target/debug/meowoo --realtime`, waits for real `meow` core startup, taps `nav-Settings`, captures `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` and `.tree.json`, asserts `"内核运行中"` is visible in the UI tree, and verifies `meow.pid` and `controller.sock` are cleanly removed on exit.
+- **Run full-stack GUI + live `meow` core E2E (with host sysproxy sentinel proof).** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-e2e --run-id "$RUN_ID"`. This automatically picks a free port, creates `/tmp/meowoo-verify-$RUN_ID/live-data`, launches `MEOWOO_LIVE_HEADLESS=1 MEOWOO_DATA_DIR=... MEOWOO_MIXED_PORT=... target/debug/meowoo --realtime`, waits for real `meow` core startup, taps `nav-Settings`, captures `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` and `.tree.json`, asserts `"内核运行中"` is visible in the UI tree, and verifies `meow.pid` and `controller.sock` are cleanly removed on exit. To prove zero host OS proxy calls in `live-e2e`, prepend a temporary sentinel `bin/` containing logging `scutil`, `networksetup`, and `plutil` wrappers to `PATH` before invoking `verify-meowoo.sh live-e2e --run-id "$RUN_ID"` and confirm the sentinel log remains empty (0 invocations).
 - **Verify live Overview dual-memory and honest exit-card readings.** Pass a custom script `[{"t": 2.5, "type": "mark", "name": "end"}]` with `--label live-overview --at mark:end` to `live-e2e`, assert `ov-mem-cell`, `ov-mem-total`, `ov-mem-peak`, `ov-mem-client`, `ov-mem-core`, `ov-exit-card`, `ov-exit-ip`, `ov-exit-location`, and `ov-exit-stability` are present with live non-placeholder client + core memory values, confirm `ov-exit-stability` renders `—` (no fabricated `99.8%` in `live-overview.tree.json` when freshly started with 0 traffic and no delay tests), visually inspect `live-overview.png`, and cross-check memory against macOS `footprint`/`top` when auditing accuracy.
 - **Visual proof.** Inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` to confirm the live sidebar shows `内核运行中` and the Settings page shows the isolated config path.
 
 ## Gotchas
 
-- `MEOWOO_LIVE_HEADLESS=1` is intentionally refused unless `MEOWOO_DATA_DIR` is explicitly set, so an agent can never accidentally drive the user's real profile in headless live mode.
+- `MEOWOO_LIVE_HEADLESS=1` is intentionally refused unless `MEOWOO_DATA_DIR` is explicitly set, and automatically isolates both privileged helper and macOS system proxy (`InMemorySystemProxy`) so automated runs can never touch host OS settings or the user's real profile.
+- For manual `MEOWOO_DEV=1` or custom `MEOWOO_DATA_DIR` sessions that also want zero host system proxy reads/writes, pass `MEOWOO_NO_SYSPROXY=1`.
 - If `meow` is missing from the machine, `lifecycle_tests::generated_config_validates_spawns_and_health_checks_real_meow` prints `skipping lifecycle test: no meow binary installed` and exits `0`; always report skips honestly.

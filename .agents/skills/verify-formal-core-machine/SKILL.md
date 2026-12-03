@@ -12,22 +12,22 @@ description: "Formally verify the Meowoo core-supervisor state machine (crates/m
 We run an **exhaustive finite-state BFS model checker directly in Rust** (`crates/meowoo-model/tests/formal_core_machine.rs`) against the real `CoreMachine::step` code instead of an external hand-translated TLA+ file:
 - Zero external binary setup required (runs in every local/CI environment via `cargo test` in < 10 ms).
 - True to the real compiled Rust code — no drift between a separate specification and the implementation.
-- Explores **every reachable state** (82 states, 1,230 transitions) under canonical payloads and prints the **shortest concrete event trace** on any violation.
+- Explores **every reachable state** (43 states, 860 transitions — clearing `pre_upgrade_running` on `StopRequested` eliminated unreachable ghost states, while expanding `Running` / `UpgradeSucceeded` / `RollbackSucceeded` / `SupervisionTransferred` across both user-mode and `under_helper: true` supervision) under canonical payloads and prints the **shortest concrete event trace** on any violation.
 
 ## Verified properties (plain words)
 
-- **I1 (Stopped is quiet)**: Once stopped, no stray event (crash, backoff timer, upgrade callback) can restart or schedule a core — only an explicit `StartRequested` can.
-- **I2 (Stop always stops, idempotently)**: From any reachable state, `StopRequested` moves immediately to `Stopped`, emits `[DisconnectStreams, StopCore]` if not already stopped, and emits nothing if already stopped.
+- **I1 (Stopped is quiet)**: Once stopped, no stray event (crash, backoff timer, upgrade callback, supervision transfer) can restart or schedule a core — only an explicit `StartRequested` can.
+- **I2 (Stop always stops, idempotently)**: From any reachable state, `StopRequested` moves immediately to `Stopped`, clears any saved `pre_upgrade_running`, emits `[DisconnectStreams, StopCore]` if not already stopped, and emits nothing if already stopped.
 - **I3 (Bounded retries and backoff)**: `Starting.attempt` stays in `1..=5`, `Backoff.attempt` stays in `1..5`, and `wait_secs` always equals `backoff_secs(attempt)` capped at `30s`.
 - **I4 (No infinite crash loop)**: From any `Starting` or `Backoff` state, repeated failures + `BackoffElapsed` always terminate in `GaveUp` within bounded steps.
-- **I5 (Pre-swap upgrade abort keeps live core)**: `UpgradeAborted` restores `Running` with the exact prior version and never disconnects streams or restarts the core.
+- **I5 (Pre-swap upgrade abort & helper transfer preserve live core)**: `UpgradeAborted` restores `Running` with the exact prior version and `under_helper` ownership and never disconnects streams or restarts the core; `SupervisionTransferred` updates `Running` ownership cleanly emitting only `ConnectStreams`.
 - **I6 (Post-swap upgrade failure rolls back)**: `UpgradeFailed` transitions to `RollingBack(from_version)` and emits `DisconnectStreams` + `SpawnPreviousCore`.
 - **I7 (Single-spawn discipline)**: No single transition ever emits multiple spawn/upgrade effects or emits `StopCore` together with a spawn/upgrade effect.
 - **I8 (No wedged state)**: From every reachable state, `Running` is reachable through a valid event sequence (no permanent deadlock).
 
 ## Scope and what is NOT covered
 
-- **Covered**: All reachable combinations of `CoreStatus`, `UpgradeStage`, `attempt`, and `pre_upgrade_running` under the 15 canonical `CoreEvent` shapes in `CoreMachine::step`.
+- **Covered**: All reachable combinations of `CoreStatus` (including `under_helper: bool`), `UpgradeStage`, `attempt`, and `pre_upgrade_running` under the 20 canonical `CoreEvent` shapes (including `SupervisionTransferred`) in `CoreMachine::step`.
 - **Not covered**: Real OS process spawning, Tokio task scheduling, Unix socket I/O, or file-system atomicity inside `crates/meowoo-core-manager` (those are covered by `verify-meowoo`'s `live-backend` suite).
 
 ## When to run
@@ -51,4 +51,4 @@ cargo test -p meowoo-model --test formal_core_machine -- --nocapture
 - `covered_files`: `crates/meowoo-model/src/core_machine.rs`
 - `covered_symbols`: `CoreMachine::step`, `CoreStatus`, `CoreEvent`, `CoreEffect`, `UpgradeStage`, `backoff_secs`, `MAX_CONSECUTIVE_FAILURES`, `MAX_BACKOFF_SECS`
 - `checker_file`: `crates/meowoo-model/tests/formal_core_machine.rs`
-- `sync_commit`: `a91dee7e0b4dfd253a82e73b91753b74e88f5c1f`
+- `sync_commit`: `3105f6f17ac0d897554eff85c732d3559bea8bee`

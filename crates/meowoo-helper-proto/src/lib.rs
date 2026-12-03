@@ -1,9 +1,11 @@
 //! Versioned IPC protocol between `meowoo` and the privileged `meowoo-helper` daemon.
 //!
-//! Security boundary: the desktop app NEVER passes an executable binary path to the helper.
-//! It only transfers a release archive path and release metadata; the helper copies the archive
-//! with no-symlink checks, independently verifies SHA-256 against GitHub Releases, unpacks it
-//! into root-owned storage, validates `-v` and `-t`, and runs the core.
+//! Security boundary:
+//! - The desktop app NEVER passes an executable binary path, control socket path, secret file
+//!   path, or core home directory to the helper; `meowoo-helper` exclusively owns its root-owned
+//!   runtime storage, control socket, and bearer secret, returning their paths in [`HelperStatus`].
+//! - Unverified caller-submitted core archives are rejected fail-closed so an unprivileged caller
+//!   can never achieve arbitrary code execution as `root`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -33,23 +35,21 @@ pub struct HelperRequestEnvelope {
 pub enum HelperRequest {
     Ping,
     Status,
-    /// Install a verified core release from a `.tar.gz` archive (never a raw executable path).
+    /// Core release archive submission (validated and fail-closed unless independently verified).
     InstallCoreArchive {
         version: String,
         archive_path: String,
         expected_sha256: String,
-        /// Optional loopback mixed port of the currently running core so the helper can query
-        /// GitHub release digests over TLS through the user's proxy.
+        /// Optional loopback mixed port of the currently running core for future TLS verification.
         proxy_port: Option<u16>,
     },
-    /// Start or hot-apply a configuration with TUN enabled or disabled.
+    /// Start or hot-apply a configuration with TUN enabled or disabled inside helper-owned paths.
     ApplyCore {
         config_yaml: String,
         tun_enabled: bool,
-        control_socket_path: String,
-        secret_file_path: String,
-        home_dir: String,
     },
+    /// Roll back the helper's committed core version pointer to the previous known-good release.
+    RollbackCore,
     StopCore,
 }
 
@@ -62,6 +62,12 @@ pub struct HelperStatus {
     pub tun_enabled: bool,
     pub restart_count: u64,
     pub gave_up: bool,
+    /// Root-owned Unix control socket path exposed with `0600` ownership to `allow-uid`.
+    #[serde(default)]
+    pub control_socket_path: Option<String>,
+    /// Root-owned bearer secret file path exposed with `0600` ownership to `allow-uid`.
+    #[serde(default)]
+    pub secret_file_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +152,12 @@ mod tests {
                 tun_enabled: true,
                 restart_count: 1,
                 gave_up: false,
+                control_socket_path: Some(
+                    "/Library/Application Support/MeowooHelper/run/controller.sock".into(),
+                ),
+                secret_file_path: Some(
+                    "/Library/Application Support/MeowooHelper/run/secret".into(),
+                ),
             },
         };
         let encoded_resp = encode_response(&resp).unwrap();

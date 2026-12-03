@@ -14,8 +14,7 @@ mod unix_integration {
     use std::time::{Duration, Instant};
 
     use meowoo_core_client::{ControlEndpoint, CoreClient};
-    use meowoo_core_manager::paths::{AppDirs, atomic_write_private};
-    use meowoo_core_manager::process::ensure_secret_file;
+    use meowoo_core_manager::paths::AppDirs;
     use meowoo_core_manager::{CoreStore, build_runtime_config, compute_sha256_hex};
     use meowoo_helper_proto::{HelperRequest, HelperResponse, PROTOCOL_VERSION};
     use meowoo_model::{AppSettings, OutboundMode, Port};
@@ -348,10 +347,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         let tmp = tempfile::tempdir().expect("tempdir");
         let my_uid = current_effective_uid().expect("current uid");
         let helper_root = tmp.path().join("helper-root");
-        let app_root = tmp.path().join("app-root");
-        let app_dirs = AppDirs::from_root(app_root);
-        app_dirs.ensure_layout().expect("app layout");
-        let _secret = ensure_secret_file(&app_dirs).expect("secret");
 
         let marker = tmp.path().join("sigterm.marker");
         let stub_core = write_stub_core_wrapper(tmp.path(), &marker);
@@ -362,11 +357,33 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         let client = HelperClient::new(sock.clone());
 
-        // 1. Ping & Status succeed when authorized
+        // 1. Ping & Status succeed when authorized and advertise helper-owned runtime paths
         let status = client.ping().await.expect("ping");
         assert_eq!(status.protocol_version, PROTOCOL_VERSION);
         assert!(!status.core_running);
         assert!(!status.tun_enabled);
+        let helper_ctl_sock = PathBuf::from(
+            status
+                .control_socket_path
+                .clone()
+                .expect("helper must advertise root-owned control_socket_path"),
+        );
+        let helper_secret_path = PathBuf::from(
+            status
+                .secret_file_path
+                .clone()
+                .expect("helper must advertise root-owned secret_file_path"),
+        );
+        assert!(
+            helper_ctl_sock.starts_with(helper_root.join("run")),
+            "control socket must live under helper-owned run/ dir: {}",
+            helper_ctl_sock.display()
+        );
+        assert!(
+            helper_secret_path.starts_with(helper_root.join("run")),
+            "secret file must live under helper-owned run/ dir: {}",
+            helper_secret_path.display()
+        );
 
         // 2. Protocol version mismatch returns HelperResponse::VersionMismatch
         let mismatch = client
@@ -381,7 +398,8 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             }
         );
 
-        // 3. Low version & symlink archive rejection
+        // 3. Low version, symlink archive, AND caller-crafted trojan archive with self-computed SHA-256
+        // must all be rejected WITHOUT ever unpacking or executing the payload.
         let low_ver_err = client
             .install_core_archive(
                 "0.29.0".into(),
@@ -412,21 +430,64 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             matches!(sym_err, HelperClientError::Remote { ref code, .. } if code == "unsafe_archive")
         );
 
-        // 4. Illegal configs rejected (public LAN, custom listeners, external-controller, privileged port, tun flag mismatch)
+        let pwn_stage = tmp.path().join("pwn-stage");
+        fs::create_dir_all(&pwn_stage).expect("pwn stage");
+        let pwn_marker = tmp.path().join("pwn-executed.marker");
+        let pwn_bin = pwn_stage.join("meow");
+        fs::write(
+            &pwn_bin,
+            format!(
+                "#!/bin/sh\necho pwned > '{}'\necho 'Meow Meta 0.30.9'\n",
+                pwn_marker.display()
+            ),
+        )
+        .expect("write trojan script");
+        fs::set_permissions(&pwn_bin, fs::Permissions::from_mode(0o755)).expect("chmod trojan");
+        let pwn_archive = tmp.path().join("pwn.tar.gz");
+        let tar_status = Command::new("/usr/bin/tar")
+            .args([
+                "-czf",
+                &pwn_archive.to_string_lossy(),
+                "-C",
+                &pwn_stage.to_string_lossy(),
+                "meow",
+            ])
+            .status()
+            .expect("pack pwn.tar.gz");
+        assert!(tar_status.success());
+        let pwn_bytes = fs::read(&pwn_archive).expect("read pwn archive");
+        let pwn_err = client
+            .install_core_archive(
+                "0.30.9".into(),
+                &pwn_archive,
+                compute_sha256_hex(&pwn_bytes),
+                None,
+            )
+            .await
+            .expect_err("caller-crafted archive must fail closed");
+        assert!(
+            matches!(pwn_err, HelperClientError::Remote { ref code, .. } if code == "untrusted_archive_origin"),
+            "expected untrusted_archive_origin, got {pwn_err:?}"
+        );
+        assert!(
+            !pwn_marker.exists(),
+            "helper MUST NEVER execute an unverified caller archive payload"
+        );
+
+        // 4. Illegal configs rejected (public LAN, custom listeners, external-controller, privileged port,
+        // non-loopback/privileged dns.listen, absolute/traversal provider paths, tun flag mismatch)
         for bad_cfg in [
             "allow-lan: true\nlan-allowed-ips:\n  - 0.0.0.0/0\n",
             "listeners:\n  - name: evil\n    type: mixed\n    port: 9999\n",
             "external-controller: 0.0.0.0:9090\n",
             "mixed-port: 80\n",
+            "dns:\n  enable: true\n  listen: 0.0.0.0:53\n",
+            "dns:\n  enable: true\n  listen: 127.0.0.1:53\n",
+            "proxy-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n",
+            "rule-providers:\n  evil:\n    type: http\n    path: ../../etc/hosts\n",
         ] {
             let err = client
-                .apply_core(
-                    bad_cfg.into(),
-                    false,
-                    &app_dirs.control_sock,
-                    &app_dirs.secret_file,
-                    &app_dirs.home_dir,
-                )
+                .apply_core(bad_cfg.into(), false)
                 .await
                 .expect_err("illegal config must be rejected");
             assert!(
@@ -446,51 +507,29 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         // Requesting tun_enabled=true with YAML lacking tun.enable=true must be rejected.
         let mismatch_flag = client
-            .apply_core(
-                yaml_tun_off.clone(),
-                true,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
+            .apply_core(yaml_tun_off.clone(), true)
             .await
             .expect_err("tun_enabled flag mismatch must be rejected");
         assert!(
             matches!(mismatch_flag, HelperClientError::Remote { ref code, .. } if code == "config_policy_rejected")
         );
 
-        // Symlink control_socket_path must be rejected cleanly before touching filesystem.
-        let sym_ctl = tmp.path().join("sym-controller.sock");
-        std::os::unix::fs::symlink(&real_archive, &sym_ctl).expect("symlink control sock");
-        let sym_ctl_err = client
-            .apply_core(
-                yaml_tun_off.clone(),
-                false,
-                &sym_ctl,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
-            .await
-            .expect_err("symlink control_socket_path must be rejected");
-        assert!(
-            matches!(sym_ctl_err, HelperClientError::Remote { ref code, .. } if code == "invalid_path"),
-            "expected invalid_path for symlink control socket, got {sym_ctl_err:?}"
-        );
-
-        // 5. Initial ApplyCore (TUN off) spawns core and binds mixed-port
+        // 5. Initial ApplyCore (TUN off) spawns core using helper-owned run/ socket & secret
         let st_off = client
-            .apply_core(
-                yaml_tun_off.clone(),
-                false,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
+            .apply_core(yaml_tun_off.clone(), false)
             .await
             .expect("initial ApplyCore (TUN off)");
         assert!(st_off.core_running);
         assert!(!st_off.tun_enabled);
         let initial_pid = st_off.core_pid.expect("core pid");
+        assert!(
+            helper_ctl_sock.exists(),
+            "helper-owned controller.sock must exist"
+        );
+        assert!(
+            helper_secret_path.exists(),
+            "helper-owned secret must exist"
+        );
         assert!(
             tokio::net::TcpStream::connect(("127.0.0.1", port.get()))
                 .await
@@ -500,13 +539,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         // 6. Toggle TUN ON via ApplyCore -> hot-reloads with IDENTICAL PID and unbroken mixed-port!
         let st_on = client
-            .apply_core(
-                yaml_tun_on,
-                true,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
+            .apply_core(yaml_tun_on, true)
             .await
             .expect("hot reload TUN ON");
         assert!(st_on.core_running);
@@ -525,13 +558,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         // 7. Toggle TUN OFF via ApplyCore -> hot-reloads back to OFF with IDENTICAL PID!
         let st_back_off = client
-            .apply_core(
-                yaml_tun_off,
-                false,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
+            .apply_core(yaml_tun_off, false)
             .await
             .expect("hot reload TUN OFF");
         assert!(st_back_off.core_running);
@@ -553,8 +580,8 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         );
         assert!(!sock.exists(), "helper socket must be cleaned up on exit");
         assert!(
-            !app_dirs.control_sock.exists(),
-            "core control socket must be cleaned up on graceful shutdown"
+            !helper_ctl_sock.exists(),
+            "helper-owned core control socket must be cleaned up on graceful shutdown"
         );
     }
 
@@ -562,11 +589,13 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
     async fn real_helper_supervises_real_meow_hot_reloads_and_stops_cleanly() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let app_dirs = AppDirs::from_root(tmp.path().join("app"));
-        app_dirs.ensure_layout().expect("app layout");
-        let Ok(real_meow) = CoreStore::new(app_dirs.clone(), None).resolve_binary() else {
+        let Ok(raw_meow) = CoreStore::new(app_dirs, None).resolve_binary() else {
             eprintln!("skipping real meow helper test: no meow binary installed");
             return;
         };
+        // Production install copies core via `cp -L` into a non-symlink regular file; resolve any
+        // Homebrew symlink here since hardened `resolve_trusted_core` refuses symlink `--core`.
+        let real_meow = fs::canonicalize(&raw_meow).expect("canonicalize real meow binary");
 
         let my_uid = current_effective_uid().expect("current uid");
         let sock = tmp.path().join("real-helper.sock");
@@ -578,7 +607,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         );
         guard.wait_socket_ready().await;
 
-        let secret = ensure_secret_file(&app_dirs).expect("secret");
         let port = pick_free_port();
         let settings = AppSettings {
             mixed_port: port,
@@ -587,38 +615,31 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         let yaml_rule = build_runtime_config(&settings, OutboundMode::Rule, false, None).unwrap();
         let yaml_global =
             build_runtime_config(&settings, OutboundMode::Global, false, None).unwrap();
-        atomic_write_private(&app_dirs.config_yaml, yaml_rule.as_bytes()).unwrap();
 
         let helper = HelperClient::new(sock.clone());
         let st1 = helper
-            .apply_core(
-                yaml_rule,
-                false,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
+            .apply_core(yaml_rule, false)
             .await
             .expect("spawn real meow under helper");
         assert!(st1.core_running);
         let pid1 = st1.core_pid.expect("real meow pid");
-
-        let core_client = CoreClient::new(
-            ControlEndpoint::Unix(app_dirs.control_sock.clone()),
-            Some(secret),
+        let ctl_sock = PathBuf::from(
+            st1.control_socket_path
+                .as_deref()
+                .expect("control_socket_path"),
         );
+        let secret = fs::read_to_string(st1.secret_file_path.as_deref().expect("secret_file_path"))
+            .expect("read helper-owned secret")
+            .trim()
+            .to_string();
+
+        let core_client = CoreClient::new(ControlEndpoint::Unix(ctl_sock.clone()), Some(secret));
         let cfg1 = core_client.configs().await.expect("GET /configs");
         assert_eq!(cfg1.mixed_port, port.get());
 
         // Hot-reload mode change via helper preserves PID and port
         let st2 = helper
-            .apply_core(
-                yaml_global,
-                false,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
+            .apply_core(yaml_global, false)
             .await
             .expect("hot reload real meow via helper");
         assert_eq!(st2.core_pid, Some(pid1));
@@ -631,15 +652,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         // Attempting to enable TUN without root utun privileges must fail cleanly without
         // crashing or restarting the running real `meow` process.
         let yaml_tun = build_runtime_config(&settings, OutboundMode::Global, true, None).unwrap();
-        let tun_res = helper
-            .apply_core(
-                yaml_tun,
-                true,
-                &app_dirs.control_sock,
-                &app_dirs.secret_file,
-                &app_dirs.home_dir,
-            )
-            .await;
+        let tun_res = helper.apply_core(yaml_tun, true).await;
         if let Err(err) = tun_res {
             assert!(
                 matches!(err, HelperClientError::Remote { .. }),
@@ -654,11 +667,11 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "unprivileged TUN failure must not kill or restart the running meow process"
         );
 
-        // StopCore gracefully terminates real meow and cleans controller.sock
+        // StopCore gracefully terminates real meow and cleans helper-owned controller.sock
         let stopped = helper.stop_core().await.expect("StopCore");
         assert!(!stopped.core_running);
         assert!(stopped.core_pid.is_none());
-        assert!(!app_dirs.control_sock.exists());
+        assert!(!ctl_sock.exists());
 
         guard.send_sigterm();
         let exit = guard.wait_exit_within(Duration::from_secs(6));

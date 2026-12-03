@@ -2,12 +2,15 @@
 //!
 //! Security boundary:
 //! - Only accepts Unix socket connections whose peer UID matches `--allow-uid` or `root` (UID 0).
-//! - Never executes a caller-supplied binary path; only runs root-installed `--core` or verified
-//!   `.tar.gz` release archives copied with no-symlink checks, SHA-256 verification, version floor
-//!   checks, and `-v` / `-t` validation.
+//! - Exclusively owns its root-owned runtime directory (`<root>/run/controller.sock`,
+//!   `<root>/run/secret`, `<root>/home`); NEVER accepts caller-supplied file or socket paths in
+//!   `ApplyCore` and NEVER runs `chmod`/`chown`/`remove_file` on user-controlled paths.
+//! - Rejects `InstallCoreArchive` fail-closed (never executes unverified caller-submitted archives
+//!   as `root`), and rejects symlink `--core` binaries.
 //! - Rejects `allow-lan: true` unless every `lan-allowed-ips` CIDR belongs to `ALLOWED_LAN_SOURCES`,
 //!   forbids custom `listeners:`, external controller / UI directives, YAML `secret`, privileged
-//!   ports (`< 1024`), and non-loopback `bind-address` when `allow-lan` is disabled.
+//!   ports (`< 1024`), non-loopback `bind-address` when `allow-lan` is disabled, non-loopback or
+//!   privileged `dns.listen`, and absolute or `..` provider `path` values.
 //! - Never modifies macOS system DNS directly (`meow-rs` owns `DnsGuard` in `meow-listener/src/tun/dns.rs`);
 //!   always sends `SIGTERM` and waits for graceful core exit on stop, restart, or daemon shutdown so
 //!   `meow` cleanly restores routes and DNS.
@@ -20,9 +23,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use meowoo_core_client::{ControlEndpoint, CoreClient};
+use meowoo_core_manager::CoreStore;
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private};
-use meowoo_core_manager::process::{ManagedCore, health_check, validate_config, validate_version};
-use meowoo_core_manager::{CoreStore, compute_sha256_hex};
+use meowoo_core_manager::process::{
+    ManagedCore, ensure_secret_file, health_check, validate_config,
+};
 use meowoo_helper_proto::{
     ALLOWED_LAN_SOURCES, HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION,
     decode_request, encode_response,
@@ -129,12 +134,11 @@ impl CliOptions {
 struct RunningCoreMeta {
     binary: PathBuf,
     mixed_port: Option<u16>,
-    control_socket_path: PathBuf,
-    secret_file_path: PathBuf,
 }
 
 pub struct HelperDaemon {
     dirs: AppDirs,
+    run_dir: PathBuf,
     store: CoreStore,
     bundled_core: Option<PathBuf>,
     allow_uid: Option<u32>,
@@ -149,10 +153,14 @@ pub struct HelperDaemon {
 impl HelperDaemon {
     #[must_use]
     pub fn new(root: PathBuf, bundled_core: Option<PathBuf>, allow_uid: Option<u32>) -> Self {
-        let dirs = AppDirs::from_root(root);
+        let mut dirs = AppDirs::from_root(root);
+        let run_dir = dirs.root.join("run");
+        dirs.control_sock = run_dir.join("controller.sock");
+        dirs.secret_file = run_dir.join("secret");
         let store = CoreStore::new(dirs.clone(), bundled_core.clone());
         Self {
             dirs,
+            run_dir,
             store,
             bundled_core,
             allow_uid,
@@ -189,6 +197,8 @@ impl HelperDaemon {
             tun_enabled: self.tun_enabled && running,
             restart_count: self.restart_count,
             gave_up: self.gave_up,
+            control_socket_path: Some(self.dirs.control_sock.to_string_lossy().into_owned()),
+            secret_file_path: Some(self.dirs.secret_file.to_string_lossy().into_owned()),
         }
     }
 
@@ -208,28 +218,27 @@ impl HelperDaemon {
             HelperRequest::InstallCoreArchive {
                 version,
                 archive_path,
-                expected_sha256,
+                expected_sha256: _,
                 proxy_port: _,
-            } => {
-                self.install_archive(&version, Path::new(&archive_path), &expected_sha256)
-                    .await
-            }
+            } => self.install_archive(&version, Path::new(&archive_path)),
             HelperRequest::ApplyCore {
                 config_yaml,
                 tun_enabled,
-                control_socket_path,
-                secret_file_path,
-                home_dir,
-            } => {
-                self.apply_core(
-                    &config_yaml,
-                    tun_enabled,
-                    Path::new(&control_socket_path),
-                    Path::new(&secret_file_path),
-                    Path::new(&home_dir),
-                )
-                .await
-            }
+            } => self.apply_core(&config_yaml, tun_enabled).await,
+            HelperRequest::RollbackCore => match self.store.rollback() {
+                Ok(_) => {
+                    self.core_version = self
+                        .store
+                        .read_pointer()
+                        .ok()
+                        .flatten()
+                        .map(|ptr| ptr.version);
+                    HelperResponse::Ok {
+                        status: self.status(),
+                    }
+                }
+                Err(e) => err("rollback_failed", e.to_string()),
+            },
             HelperRequest::StopCore => {
                 self.stop_core().await;
                 HelperResponse::Ok {
@@ -240,8 +249,8 @@ impl HelperDaemon {
     }
 
     /// Resolves ONLY trusted helper-managed core binaries (committed `current.json` inside the
-    /// helper root, or the explicit `--core` binary installed by root). Never reads untrusted
-    /// environment variables, `PATH`, or user-writable Homebrew directories.
+    /// helper root, or the explicit non-symlink `--core` binary installed by root). Never reads
+    /// untrusted environment variables, `PATH`, symlinks, or user-writable Homebrew directories.
     fn resolve_trusted_core(&self) -> Result<PathBuf, String> {
         if let Some(ptr) = self.store.read_pointer().map_err(|e| e.to_string())? {
             let p = self.store.binary_path_for_version(&ptr.version);
@@ -253,19 +262,19 @@ impl HelperDaemon {
             }
         }
         if let Some(bundled) = &self.bundled_core
-            && bundled.is_file()
+            && let Ok(meta) = fs::symlink_metadata(bundled)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
         {
             return Ok(bundled.clone());
         }
         Err("no trusted meow core binary installed in helper store".into())
     }
 
-    async fn install_archive(
-        &mut self,
-        version: &str,
-        archive_path: &Path,
-        expected_sha256: &str,
-    ) -> HelperResponse {
+    /// Validates archive version/path safety checks and then fails closed before unpacking or
+    /// executing any caller-provided payload as `root` (callers must update the root-owned core
+    /// through an administrator-authorized helper reinstall/upgrade rather than arbitrary IPC).
+    fn install_archive(&self, version: &str, archive_path: &Path) -> HelperResponse {
         let Ok(parsed_ver) = version.parse::<CoreVersion>() else {
             return err("invalid_version", format!("invalid version: {version}"));
         };
@@ -275,62 +284,49 @@ impl HelperDaemon {
                 format!("refused version {version}: below bundled floor"),
             );
         }
-
-        // Plain-file read: never follow symlinks owned by unprivileged users.
-        let bytes = match read_plain_file(archive_path) {
-            Ok(b) => b,
-            Err(e) => return err("unsafe_archive", e),
-        };
-        let actual_sha = compute_sha256_hex(&bytes);
-        if !actual_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
-            return err(
-                "checksum_mismatch",
-                format!("SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"),
-            );
+        if let Err(msg) = validate_abs_no_parent_dir(archive_path, "archive_path") {
+            return err("unsafe_archive", msg);
         }
-
-        let archive_name = archive_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("meow.tar.gz");
-        let staged =
-            match self
-                .store
-                .stage_verified_archive(version, archive_name, &bytes, expected_sha256)
-            {
-                Ok(p) => p,
-                Err(e) => return err("stage_failed", e.to_string()),
-            };
-
-        // Verify the unpacked binary reports the expected version via `-v`.
-        match validate_version(&staged).await {
-            Ok(reported) if reported == parsed_ver => {}
-            Ok(reported) => {
+        match fs::symlink_metadata(archive_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
+            Ok(_) => {
                 return err(
-                    "version_mismatch",
-                    format!("archive reported {reported}, expected {parsed_ver}"),
+                    "unsafe_archive",
+                    format!("refused non-regular archive {}", archive_path.display()),
                 );
             }
-            Err(e) => return err("version_check_failed", e.to_string()),
+            Err(e) => {
+                return err(
+                    "unsafe_archive",
+                    format!("stat {}: {e}", archive_path.display()),
+                );
+            }
         }
-
-        if let Err(e) = self.store.commit_version(version, &actual_sha) {
-            return err("commit_failed", e.to_string());
-        }
-        self.core_version = Some(version.to_string());
-        HelperResponse::Ok {
-            status: self.status(),
-        }
+        // Fail closed: never trust a caller-supplied SHA-256 or execute unverified payloads as root.
+        err(
+            "untrusted_archive_origin",
+            "refused to unpack or execute unverified caller archive as root; reinstall/upgrade helper with administrator authorization to update the privileged core".into(),
+        )
     }
 
-    async fn apply_core(
-        &mut self,
-        config_yaml: &str,
-        tun_enabled: bool,
-        control_socket_path: &Path,
-        secret_file_path: &Path,
-        home_dir: &Path,
-    ) -> HelperResponse {
+    fn ensure_helper_runtime_layout(&self) -> Result<String, String> {
+        self.dirs.ensure_layout().map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.run_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // `0755` on root-owned `run/` allows `allow-uid` to traverse into `run/` to connect to
+            // the `0600` control socket and read the `0600` secret file, while forbidding any
+            // non-root user from creating, renaming, unlinking, or planting symlinks inside `run/`.
+            fs::set_permissions(&self.run_dir, fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        let secret = ensure_secret_file(&self.dirs).map_err(|e| e.to_string())?;
+        grant_private_file_access(&self.dirs.secret_file, self.allow_uid)?;
+        Ok(secret)
+    }
+
+    async fn apply_core(&mut self, config_yaml: &str, tun_enabled: bool) -> HelperResponse {
         let parsed = match verify_privileged_config_value(config_yaml) {
             Ok(v) => v,
             Err(msg) => return err("config_policy_rejected", msg),
@@ -350,46 +346,17 @@ impl HelperDaemon {
             );
         }
 
-        if let Err(msg) = validate_abs_no_parent_dir(control_socket_path, "control_socket_path")
-            .and_then(|()| validate_abs_no_parent_dir(secret_file_path, "secret_file_path"))
-            .and_then(|()| validate_abs_no_parent_dir(home_dir, "home_dir"))
-        {
-            return err("invalid_path", msg);
-        }
-        if let Ok(meta) = fs::symlink_metadata(control_socket_path)
-            && (meta.file_type().is_symlink() || meta.is_dir())
-        {
-            return err(
-                "invalid_path",
-                format!(
-                    "refused symlink or directory control_socket_path {}",
-                    control_socket_path.display()
-                ),
-            );
-        }
-
-        let secret = match read_plain_file(secret_file_path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
-            Err(msg) => return err("invalid_secret_file", msg),
+        let secret = match self.ensure_helper_runtime_layout() {
+            Ok(s) => s,
+            Err(msg) => return err("layout_failed", msg),
         };
-        if secret.is_empty() {
-            return err(
-                "invalid_secret_file",
-                "secret file must not be empty".into(),
-            );
-        }
-
-        if let Err(e) = self.dirs.ensure_layout() {
-            return err("layout_failed", e.to_string());
-        }
         let binary = match self.resolve_trusted_core() {
             Ok(b) => b,
             Err(msg) => return err("core_missing", msg),
         };
 
-        // Always validate and run `meow` against the helper's own root-owned `home_dir` so root
-        // never writes cache files into a user-writable directory or leaves root-owned files behind
-        // after uninstall.
+        // Always validate and run `meow` against the helper's own root-owned `home_dir`,
+        // `run/controller.sock`, and `run/secret` so root never reads/writes/chowns user paths.
         let candidate_path = self.dirs.root.join("config.candidate.yaml");
         if let Err(e) = atomic_write_private(&candidate_path, config_yaml.as_bytes()) {
             return err("write_config_failed", e.to_string());
@@ -408,18 +375,15 @@ impl HelperDaemon {
         let desired_meta = RunningCoreMeta {
             binary: binary.clone(),
             mixed_port,
-            control_socket_path: control_socket_path.to_path_buf(),
-            secret_file_path: secret_file_path.to_path_buf(),
         };
 
+        let control_socket_path = self.dirs.control_sock.clone();
+
         // Seamless hot-reload path: when the supervised core is already running on the same
-        // binary, mixed-port, and control paths, apply via `PUT /configs?force=true` so TUN
-        // toggles and settings changes never drop active ports or WebSocket streams.
+        // binary and mixed-port, apply via `PUT /configs?force=true` so TUN toggles and settings
+        // changes never drop active ports or WebSocket streams.
         if self.refresh_running_state() && self.running_meta.as_ref() == Some(&desired_meta) {
-            let client = CoreClient::new(
-                ControlEndpoint::Unix(control_socket_path.to_path_buf()),
-                Some(secret),
-            );
+            let client = CoreClient::new(ControlEndpoint::Unix(control_socket_path), Some(secret));
             if let Err(e) = client.reload_config_yaml(config_yaml).await {
                 let msg = e.to_string();
                 let code = classify_tun_apply_error(tun_enabled, &msg);
@@ -467,29 +431,28 @@ impl HelperDaemon {
             return err("write_config_failed", e.to_string());
         }
 
-        let mut run_dirs = self.dirs.clone();
-        run_dirs.control_sock = control_socket_path.to_path_buf();
-        run_dirs.secret_file = secret_file_path.to_path_buf();
-
         let mut child =
-            match ManagedCore::spawn_with_args(&binary, &run_dirs, &["--no-external-plugins"]) {
+            match ManagedCore::spawn_with_args(&binary, &self.dirs, &["--no-external-plugins"]) {
                 Ok(c) => c,
                 Err(e) => return err("spawn_failed", e.to_string()),
             };
 
-        if let Err(msg) =
-            wait_for_control_socket(&mut child, control_socket_path, CONTROL_SOCKET_WAIT_TIMEOUT)
-                .await
+        if let Err(msg) = wait_for_control_socket(
+            &mut child,
+            &control_socket_path,
+            CONTROL_SOCKET_WAIT_TIMEOUT,
+        )
+        .await
         {
             child.stop_gracefully().await;
             return err("spawn_failed", msg);
         }
-        grant_socket_access(control_socket_path, self.allow_uid);
+        if let Err(msg) = grant_socket_access(&control_socket_path, self.allow_uid) {
+            child.stop_gracefully().await;
+            return err("socket_permission_failed", msg);
+        }
 
-        let client = CoreClient::new(
-            ControlEndpoint::Unix(control_socket_path.to_path_buf()),
-            Some(secret),
-        );
+        let client = CoreClient::new(ControlEndpoint::Unix(control_socket_path), Some(secret));
         let ready_ver = match mixed_port {
             Some(port) => health_check(&client, port, HEALTH_CHECK_TIMEOUT)
                 .await
@@ -585,17 +548,17 @@ async fn wait_for_api_version(client: &CoreClient, timeout: Duration) -> Result<
 }
 
 #[cfg(unix)]
-fn grant_socket_access(socket_path: &Path, allow_uid: Option<u32>) {
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Err(e) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
-        debug!(
-            socket = %socket_path.display(),
-            error = %e,
-            "failed to chmod socket to 0600"
-        );
+fn grant_socket_access(socket_path: &Path, allow_uid: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    let meta = fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("stat socket {}: {e}", socket_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(format!("refused non-socket path {}", socket_path.display()));
     }
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod socket {}: {e}", socket_path.display()))?;
     if let Some(uid) = allow_uid {
-        match std::os::unix::fs::chown(socket_path, Some(uid), None) {
+        match std::os::unix::fs::lchown(socket_path, Some(uid), None) {
             Ok(()) => {
                 debug!(
                     socket = %socket_path.display(),
@@ -607,23 +570,66 @@ fn grant_socket_access(socket_path: &Path, allow_uid: Option<u32>) {
                 debug!(
                     socket = %socket_path.display(),
                     uid,
-                    "skipping socket chown while running unprivileged"
+                    "skipping socket lchown while running unprivileged"
                 );
             }
             Err(e) => {
-                warn!(
-                    socket = %socket_path.display(),
-                    uid,
-                    error = %e,
-                    "failed to chown socket to allowed UID"
-                );
+                return Err(format!(
+                    "lchown socket {} to uid {uid}: {e}",
+                    socket_path.display()
+                ));
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn grant_socket_access(_socket_path: &Path, _allow_uid: Option<u32>) {}
+fn grant_socket_access(_socket_path: &Path, _allow_uid: Option<u32>) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn grant_private_file_access(file_path: &Path, allow_uid: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let meta = fs::symlink_metadata(file_path)
+        .map_err(|e| format!("stat file {}: {e}", file_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("refused non-regular file {}", file_path.display()));
+    }
+    fs::set_permissions(file_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod file {}: {e}", file_path.display()))?;
+    if let Some(uid) = allow_uid {
+        match std::os::unix::fs::lchown(file_path, Some(uid), None) {
+            Ok(()) => {
+                debug!(
+                    file = %file_path.display(),
+                    uid,
+                    "granted 0600 file ownership to allowed UID"
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                debug!(
+                    file = %file_path.display(),
+                    uid,
+                    "skipping file lchown while running unprivileged"
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "lchown file {} to uid {uid}: {e}",
+                    file_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn grant_private_file_access(_file_path: &Path, _allow_uid: Option<u32>) -> Result<(), String> {
+    Ok(())
+}
 
 fn validate_abs_no_parent_dir(path: &Path, field: &str) -> Result<(), String> {
     if !path.is_absolute() {
@@ -633,14 +639,6 @@ fn validate_abs_no_parent_dir(path: &Path, field: &str) -> Result<(), String> {
         return Err(format!("{field} must not contain '..'"));
     }
     Ok(())
-}
-
-fn read_plain_file(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!("refused non-regular file {}", path.display()));
-    }
-    fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Enforces the privileged root boundary on any config the helper runs.
@@ -700,6 +698,45 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
         return Err("tun section must be a mapping".into());
     }
 
+    if let Some(dns) = map.get("dns")
+        && !dns.is_null()
+    {
+        let Some(dns_map) = dns.as_object() else {
+            return Err("dns section must be a mapping".into());
+        };
+        if let Some(listen_val) = dns_map.get("listen")
+            && !is_empty_yaml_value(listen_val)
+        {
+            let Some(listen) = listen_val.as_str() else {
+                return Err("dns.listen must be a string".into());
+            };
+            validate_dns_listen(listen)?;
+        }
+    }
+
+    for section_key in ["proxy-providers", "rule-providers"] {
+        if let Some(providers_val) = map.get(section_key)
+            && !providers_val.is_null()
+        {
+            let Some(providers) = providers_val.as_object() else {
+                return Err(format!("{section_key} must be a mapping"));
+            };
+            for (name, entry) in providers {
+                let Some(entry_map) = entry.as_object() else {
+                    return Err(format!("{section_key}.{name} must be a mapping"));
+                };
+                if let Some(path_val) = entry_map.get("path")
+                    && !path_val.is_null()
+                {
+                    let Some(path_str) = path_val.as_str() else {
+                        return Err(format!("{section_key}.{name}.path must be a string"));
+                    };
+                    validate_relative_provider_path(path_str, section_key, name)?;
+                }
+            }
+        }
+    }
+
     let allow_lan = map
         .get("allow-lan")
         .and_then(Value::as_bool)
@@ -731,6 +768,66 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
     }
 
     Ok(parsed)
+}
+
+fn validate_dns_listen(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return Err(format!("invalid dns.listen '{trimmed}'"));
+        };
+        let Some(p) = after.strip_prefix(':') else {
+            return Err(format!("dns.listen '{trimmed}' missing port"));
+        };
+        (h, p)
+    } else {
+        let Some((h, p)) = trimmed.rsplit_once(':') else {
+            return Err(format!("dns.listen '{trimmed}' must be host:port"));
+        };
+        (h, p)
+    };
+    if !is_loopback_bind(host) {
+        return Err(format!(
+            "non-loopback dns.listen '{trimmed}' is forbidden under privileged helper"
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in dns.listen '{trimmed}'"))?;
+    if port < 1024 {
+        return Err(format!(
+            "privileged port {port} in dns.listen '{trimmed}' is forbidden under helper"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relative_provider_path(raw: &str, section: &str, name: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('\\')
+    {
+        return Err(format!(
+            "{section}.{name}.path '{raw}' must be a relative path inside helper home_dir"
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "{section}.{name}.path '{raw}' escapes helper home_dir"
+        ));
+    }
+    Ok(())
 }
 
 fn is_empty_yaml_value(val: &Value) -> bool {
@@ -811,15 +908,18 @@ async fn serve_unix(
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if let Ok(meta) = fs::symlink_metadata(&socket_path)
-        && !meta.is_dir()
     {
-        let _ = fs::remove_file(&socket_path);
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = fs::symlink_metadata(&socket_path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(&socket_path);
+        }
     }
 
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
     let own_uid = own_uid_from_socket(&socket_path);
-    grant_socket_access(&socket_path, allow_uid);
+    grant_socket_access(&socket_path, allow_uid).map_err(io::Error::other)?;
 
     info!(
         socket = %socket_path.display(),
@@ -1020,10 +1120,45 @@ mod tests {
             "non-loopback bind-address with allow-lan: false must be rejected"
         );
         assert!(verify_privileged_config("allow-lan: false\nbind-address: 127.0.0.1\n").is_ok());
+        assert!(
+            verify_privileged_config("dns:\n  enable: true\n  listen: 0.0.0.0:53\n").is_err(),
+            "non-loopback privileged dns.listen must be rejected"
+        );
+        assert!(
+            verify_privileged_config("dns:\n  enable: true\n  listen: 127.0.0.1:53\n").is_err(),
+            "privileged port in dns.listen must be rejected"
+        );
+        assert!(
+            verify_privileged_config("dns:\n  enable: true\n  listen: 0.0.0.0:5353\n").is_err(),
+            "non-loopback dns.listen must be rejected"
+        );
+        assert!(
+            verify_privileged_config("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n").is_ok()
+        );
+        assert!(
+            verify_privileged_config(
+                "proxy-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n"
+            )
+            .is_err(),
+            "absolute proxy-provider path must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "rule-providers:\n  evil:\n    type: http\n    path: ../../etc/hosts\n"
+            )
+            .is_err(),
+            "parent traversal rule-provider path must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "rule-providers:\n  ok:\n    type: http\n    path: ./rules/direct.yaml\n"
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]
-    async fn helper_rejects_symlink_archive_and_low_version() {
+    async fn helper_rejects_symlink_archive_low_version_untrusted_archive_and_symlink_core() {
         let tmp = tempfile::tempdir().unwrap();
         let mut daemon = HelperDaemon::new(tmp.path().join("root"), None, None);
 
@@ -1037,23 +1172,45 @@ mod tests {
             .await;
         assert!(matches!(resp, HelperResponse::Error { ref code, .. } if code == "version_floor"));
 
+        let target = tmp.path().join("real.tar.gz");
+        fs::write(&target, b"hello").unwrap();
+
         #[cfg(unix)]
         {
-            let target = tmp.path().join("real.tar.gz");
-            fs::write(&target, b"hello").unwrap();
             let link = tmp.path().join("sym.tar.gz");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             let resp = daemon
                 .handle(HelperRequest::InstallCoreArchive {
                     version: "0.30.0".into(),
                     archive_path: link.to_string_lossy().into(),
-                    expected_sha256: compute_sha256_hex(b"hello"),
+                    expected_sha256: meowoo_core_manager::compute_sha256_hex(b"hello"),
                     proxy_port: None,
                 })
                 .await;
             assert!(
                 matches!(resp, HelperResponse::Error { ref code, .. } if code == "unsafe_archive")
             );
+
+            // Symlink `--core` must also be refused by resolve_trusted_core.
+            let core_real = tmp.path().join("meow-real");
+            fs::write(&core_real, b"bin").unwrap();
+            let core_link = tmp.path().join("meow-link");
+            std::os::unix::fs::symlink(&core_real, &core_link).unwrap();
+            let sym_daemon = HelperDaemon::new(tmp.path().join("sym-root"), Some(core_link), None);
+            assert!(sym_daemon.resolve_trusted_core().is_err());
         }
+
+        // Even a regular archive with caller-matched SHA-256 MUST fail closed without unpack/exec.
+        let untrusted = daemon
+            .handle(HelperRequest::InstallCoreArchive {
+                version: "0.30.9".into(),
+                archive_path: target.to_string_lossy().into(),
+                expected_sha256: meowoo_core_manager::compute_sha256_hex(b"hello"),
+                proxy_port: None,
+            })
+            .await;
+        assert!(
+            matches!(untrusted, HelperResponse::Error { ref code, .. } if code == "untrusted_archive_origin")
+        );
     }
 }

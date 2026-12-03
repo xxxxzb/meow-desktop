@@ -532,6 +532,11 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
     let mut lines = vec![
         "set -eu".to_string(),
         "umask 022".to_string(),
+        "HELPER_TMP=''".to_string(),
+        "CORE_TMP=''".to_string(),
+        "PLIST_TMP=''".to_string(),
+        "cleanup_tmp() { [ -n \"$HELPER_TMP\" ] && /bin/rm -f \"$HELPER_TMP\"; [ -n \"$CORE_TMP\" ] && /bin/rm -f \"$CORE_TMP\"; [ -n \"$PLIST_TMP\" ] && /bin/rm -f \"$PLIST_TMP\"; }".to_string(),
+        "trap cleanup_tmp EXIT".to_string(),
         format!("[ -f {q_src_helper} ]"),
         format!(
             "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
@@ -858,6 +863,7 @@ mod tests {
         assert!(install_script.contains("/usr/sbin/chown root:wheel"));
         assert!(install_script.contains("/bin/launchctl bootstrap system"));
         assert!(install_script.contains("/bin/cp -L"));
+        assert!(install_script.contains("trap cleanup_tmp EXIT"));
 
         let uninstall_script =
             build_uninstall_script(&HelperUninstallSpec::default()).expect("build uninstall");

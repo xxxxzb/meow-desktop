@@ -19,8 +19,8 @@ use meowoo_core_manager::{
 use meowoo_model::format::redact_subscription_url;
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
-    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, HelperServiceState, LogEntry,
-    OutboundMode, Port, ProcessMemorySnapshot, SubscriptionKind, SubscriptionMeta,
+    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
+    LogEntry, OutboundMode, Port, ProcessMemorySnapshot, SubscriptionKind, SubscriptionMeta,
     SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand,
     UpdateChannel, UpgradeStage,
 };
@@ -891,9 +891,18 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                 .await;
             }
             CoreEffect::SpawnPreviousCore => {
-                if !helper.should_supervise_under_helper()
-                    && let Err(err) = store.rollback()
-                {
+                if helper.should_supervise_under_helper() {
+                    if let Some(hc) = helper.client()
+                        && let Err(err) = hc.rollback_core().await
+                    {
+                        let _ = internal_tx
+                            .send(CoreEvent::RollbackFailed {
+                                reason: err.to_string(),
+                            })
+                            .await;
+                        continue;
+                    }
+                } else if let Err(err) = store.rollback() {
                     let _ = internal_tx
                         .send(CoreEvent::RollbackFailed {
                             reason: err.to_string(),
@@ -979,16 +988,7 @@ async fn prepare_and_spawn_core<H: HelperServiceInstaller + 'static>(
         let tun_req = helper.tun_desired;
         let yaml = build_runtime_config(settings, mode, tun_req, active_sub_yaml.as_deref())
             .map_err(|e| e.to_string())?;
-        match hc
-            .apply_core(
-                yaml.clone(),
-                tun_req,
-                &dirs.control_sock,
-                &dirs.secret_file,
-                &dirs.home_dir,
-            )
-            .await
-        {
+        match hc.apply_core(yaml.clone(), tun_req).await {
             Ok(status) => {
                 let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
                 helper.core_pid = status.core_pid;
@@ -1002,7 +1002,7 @@ async fn prepare_and_spawn_core<H: HelperServiceInstaller + 'static>(
                     helper.tun_status = next_tun.clone();
                     emit.send(BackendEvent::Tun(next_tun));
                 }
-                *client = Some(make_core_client(dirs, secret));
+                *client = Some(make_helper_core_client(&status)?);
                 return Ok(true);
             }
             Err(HelperClientError::VersionMismatch {
@@ -1040,18 +1040,12 @@ async fn prepare_and_spawn_core<H: HelperServiceInstaller + 'static>(
                     build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
                         .map_err(|e| e.to_string())?;
                 let st = hc
-                    .apply_core(
-                        fallback_yaml.clone(),
-                        false,
-                        &dirs.control_sock,
-                        &dirs.secret_file,
-                        &dirs.home_dir,
-                    )
+                    .apply_core(fallback_yaml.clone(), false)
                     .await
                     .map_err(|e| e.to_string())?;
                 let _ = atomic_write_private(&dirs.config_yaml, fallback_yaml.as_bytes());
                 helper.core_pid = st.core_pid;
-                *client = Some(make_core_client(dirs, secret));
+                *client = Some(make_helper_core_client(&st)?);
                 return Ok(true);
             }
             Err(err) if err.is_unavailable() && helper.is_permanently_absent_on_host() => {
@@ -1118,12 +1112,70 @@ fn make_core_client(dirs: &AppDirs, secret: String) -> CoreClient {
     CoreClient::new(endpoint, Some(secret))
 }
 
+fn make_helper_core_client(
+    status: &meowoo_helper_proto::HelperStatus,
+) -> Result<CoreClient, String> {
+    let sock = status
+        .control_socket_path
+        .as_deref()
+        .ok_or_else(|| "特权助手未返回控制套接字路径".to_string())?;
+    let secret_path = status
+        .secret_file_path
+        .as_deref()
+        .ok_or_else(|| "特权助手未返回认证密钥路径".to_string())?;
+    let secret = std::fs::read_to_string(secret_path)
+        .map_err(|e| format!("无法读取特权助手密钥文件 {secret_path}: {e}"))?
+        .trim()
+        .to_string();
+    #[cfg(unix)]
+    let endpoint = ControlEndpoint::Unix(PathBuf::from(sock));
+    #[cfg(not(unix))]
+    let endpoint = ControlEndpoint::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 19090)));
+    Ok(CoreClient::new(endpoint, Some(secret)))
+}
+
+fn step_supervision_running(
+    machine: &mut CoreMachine,
+    version: String,
+    pid: Option<u32>,
+    under_helper: bool,
+) -> Vec<CoreEffect> {
+    let started_at_unix = unix_now();
+    if machine.status.is_running() {
+        machine.step(CoreEvent::SupervisionTransferred {
+            version,
+            pid,
+            started_at_unix,
+            under_helper,
+        })
+    } else {
+        match machine.status {
+            CoreStatus::Stopped => {
+                let _ = machine.step(CoreEvent::StartRequested);
+            }
+            CoreStatus::Backoff { .. } => {
+                let _ = machine.step(CoreEvent::BackoffElapsed);
+            }
+            CoreStatus::GaveUp { .. } => {
+                let _ = machine.step(CoreEvent::RetryRequested);
+            }
+            _ => {}
+        }
+        machine.step(CoreEvent::HealthCheckPassed {
+            version,
+            pid,
+            started_at_unix,
+            under_helper,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
-    mode: OutboundMode,
+    _mode: OutboundMode,
     target_version: &str,
     emit: &Arc<Emitter>,
     managed_core: &mut Option<ManagedCore>,
@@ -1132,6 +1184,15 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     streams: &mut Option<ActiveStreams>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
 ) {
+    if helper.should_supervise_under_helper() {
+        let _ = internal_tx
+            .send(CoreEvent::UpgradeAborted {
+                reason: "当前内核由特权助手托管，为防止未验签提权已禁用静默替换；请卸载特权助手更新内核后重新安装，或通过完整应用更新同步内核".into(),
+            })
+            .await;
+        return;
+    }
+
     let channel = settings.update_channel;
     let rel_client = match ReleaseClient::new(Some(settings.mixed_port.get())) {
         Ok(c) => c,
@@ -1222,80 +1283,6 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
         return;
     }
 
-    if helper.should_supervise_under_helper()
-        && let Some(hc) = helper.client()
-    {
-        let archive_path = store.archive_path_for_version(&asset.version, &asset.archive_name);
-        if let Err(e) = hc
-            .install_core_archive(
-                asset.version.clone(),
-                &archive_path,
-                expected_sha.clone(),
-                Some(settings.mixed_port.get()),
-            )
-            .await
-        {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: format!("特权助手校验新内核归档失败：{e}"),
-                })
-                .await;
-            return;
-        }
-        *streams = None;
-        let active_sub_yaml = load_active_profile_yaml(dirs, settings);
-        let yaml = match build_runtime_config(
-            settings,
-            mode,
-            helper.tun_desired,
-            active_sub_yaml.as_deref(),
-        ) {
-            Ok(y) => y,
-            Err(e) => {
-                let _ = internal_tx
-                    .send(CoreEvent::UpgradeFailed {
-                        reason: e.to_string(),
-                    })
-                    .await;
-                return;
-            }
-        };
-        match hc
-            .apply_core(
-                yaml.clone(),
-                helper.tun_desired,
-                &dirs.control_sock,
-                &dirs.secret_file,
-                &dirs.home_dir,
-            )
-            .await
-        {
-            Ok(status) => {
-                let _ = store.commit_version(&asset.version, &expected_sha);
-                let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
-                helper.core_pid = status.core_pid;
-                let ver = status.core_version.unwrap_or(asset.version);
-                emit.toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
-                let _ = internal_tx
-                    .send(CoreEvent::UpgradeSucceeded {
-                        version: ver,
-                        pid: status.core_pid,
-                        started_at_unix: unix_now(),
-                        under_helper: true,
-                    })
-                    .await;
-            }
-            Err(e) => {
-                let _ = internal_tx
-                    .send(CoreEvent::UpgradeFailed {
-                        reason: e.to_string(),
-                    })
-                    .await;
-            }
-        }
-        return;
-    }
-
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
     *streams = None;
     if let Some(mut old) = managed_core.take() {
@@ -1328,7 +1315,6 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     match health_check(c, settings.mixed_port.get(), Duration::from_secs(5)).await {
         Ok(ver) => {
             let _ = store.commit_version(&asset.version, &expected_sha);
-            let _ = mode;
             emit.toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
             let _ = internal_tx
                 .send(CoreEvent::UpgradeSucceeded {
@@ -3512,27 +3498,16 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
         && let Some(hc) = helper.client()
     {
         *streams = None;
-        match hc
-            .apply_core(
-                new_yaml.clone(),
-                tun_req,
-                &dirs.control_sock,
-                &dirs.secret_file,
-                &dirs.home_dir,
-            )
-            .await
-        {
+        match hc.apply_core(new_yaml.clone(), tun_req).await {
             Ok(status) => {
                 let _ = atomic_write_private(&dirs.config_yaml, new_yaml.as_bytes());
                 helper.core_pid = status.core_pid;
+                if let Ok(new_client) = make_helper_core_client(&status) {
+                    *client = Some(new_client);
+                }
                 if let Some(c) = client.as_ref() {
                     let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
-                    let _ = machine.step(CoreEvent::SupervisionTransferred {
-                        version: ver,
-                        pid: status.core_pid,
-                        started_at_unix: unix_now(),
-                        under_helper: true,
-                    });
+                    let _ = step_supervision_running(machine, ver, status.core_pid, true);
                     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
                     *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
                 }
@@ -3544,18 +3519,12 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                     build_runtime_config(&eff_old, mode, tun_req, active_sub_yaml.as_deref())
                         .unwrap_or_default()
                 });
-                if let Ok(st) = hc
-                    .apply_core(
-                        rollback_yaml.clone(),
-                        tun_req,
-                        &dirs.control_sock,
-                        &dirs.secret_file,
-                        &dirs.home_dir,
-                    )
-                    .await
-                {
+                if let Ok(st) = hc.apply_core(rollback_yaml.clone(), tun_req).await {
                     let _ = atomic_write_private(&dirs.config_yaml, rollback_yaml.as_bytes());
                     helper.core_pid = st.core_pid;
+                    if let Ok(restored_client) = make_helper_core_client(&st) {
+                        *client = Some(restored_client);
+                    }
                     if let Some(c) = client.as_ref() {
                         *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
                     }
@@ -3705,13 +3674,7 @@ async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
         && let Some(hc) = helper.client()
     {
         let status = hc
-            .apply_core(
-                yaml.clone(),
-                tun_req,
-                &dirs.control_sock,
-                &dirs.secret_file,
-                &dirs.home_dir,
-            )
+            .apply_core(yaml.clone(), tun_req)
             .await
             .map_err(|e| e.to_string())?;
         helper.core_pid = status.core_pid;
@@ -3851,16 +3814,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                 return;
             }
         };
-        match hc
-            .apply_core(
-                yaml.clone(),
-                false,
-                &dirs.control_sock,
-                &dirs.secret_file,
-                &dirs.home_dir,
-            )
-            .await
-        {
+        match hc.apply_core(yaml.clone(), false).await {
             Ok(status) => {
                 let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
                 helper.tun_desired = false;
@@ -3948,16 +3902,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                         return;
                     }
                 };
-                match hc
-                    .apply_core(
-                        yaml.clone(),
-                        true,
-                        &dirs.control_sock,
-                        &dirs.secret_file,
-                        &dirs.home_dir,
-                    )
-                    .await
-                {
+                match hc.apply_core(yaml.clone(), true).await {
                     Ok(st) => {
                         let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
                         helper.tun_desired = true;
@@ -3971,14 +3916,20 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                         }
                         emit.toast(ToastLevel::Success, "TUN 模式已开启", None);
                     }
-                    Err(HelperClientError::Remote { code, message })
-                        if code == "tun_blocked" || code == "tun_apply_failed" =>
-                    {
+                    Err(HelperClientError::Remote { code, message }) if code == "tun_blocked" => {
                         helper.tun_desired = false;
                         helper.tun_status = TunStatus::BlockedByOther {
                             reason: message.clone(),
                         };
                         emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+                        emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
+                    }
+                    Err(HelperClientError::Remote { code, message })
+                        if code == "tun_apply_failed" =>
+                    {
+                        helper.tun_desired = false;
+                        helper.tun_status = TunStatus::Off;
+                        emit.send(BackendEvent::Tun(TunStatus::Off));
                         emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
                     }
                     Err(HelperClientError::VersionMismatch {
@@ -4069,10 +4020,8 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
             }
         }
         Err(err) => {
-            helper.tun_status = TunStatus::BlockedByOther {
-                reason: err.to_string(),
-            };
-            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            helper.tun_status = TunStatus::Off;
+            emit.send(BackendEvent::Tun(TunStatus::Off));
             emit.toast(ToastLevel::Error, "无法连接特权助手", Some(err.to_string()));
         }
     }
@@ -4143,7 +4092,7 @@ async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
 
     helper.spawn_install(dirs, store, false);
     emit.send(BackendEvent::HelperService(helper.service_state));
-    emit.send(BackendEvent::Tun(TunStatus::InstallingHelper));
+    emit.send(BackendEvent::Tun(helper.tun_status.clone()));
 }
 
 fn handle_uninstall_helper<H: HelperServiceInstaller + 'static>(
@@ -4354,16 +4303,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
         old.stop_gracefully().await;
     }
 
-    match hc
-        .apply_core(
-            yaml.clone(),
-            enable_tun,
-            &dirs.control_sock,
-            &dirs.secret_file,
-            &dirs.home_dir,
-        )
-        .await
-    {
+    match hc.apply_core(yaml.clone(), enable_tun).await {
         Ok(status) => {
             let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
             helper.core_pid = status.core_pid;
@@ -4374,59 +4314,31 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
                 TunStatus::Off
             };
             helper.consecutive_probe_failures = 0;
-            *client = Some(make_core_client(dirs, secret));
-            let ver = status.core_version.unwrap_or_else(|| "0.30.0".into());
-
-            if machine.status.is_running() {
-                let fx = machine.step(CoreEvent::SupervisionTransferred {
-                    version: ver,
-                    pid: status.core_pid,
-                    started_at_unix: unix_now(),
-                    under_helper: true,
-                });
-                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                execute_effects(
-                    fx,
-                    dirs,
-                    store,
-                    &eff,
-                    mode,
-                    emit,
-                    managed_core,
-                    pending_under_helper,
-                    helper,
-                    client,
-                    streams,
-                    backoff_deadline,
-                    internal_tx,
-                )
-                .await;
-            } else {
-                let _ = machine.step(CoreEvent::StartRequested);
-                let fx = machine.step(CoreEvent::HealthCheckPassed {
-                    version: ver,
-                    pid: status.core_pid,
-                    started_at_unix: unix_now(),
-                    under_helper: true,
-                });
-                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                execute_effects(
-                    fx,
-                    dirs,
-                    store,
-                    &eff,
-                    mode,
-                    emit,
-                    managed_core,
-                    pending_under_helper,
-                    helper,
-                    client,
-                    streams,
-                    backoff_deadline,
-                    internal_tx,
-                )
-                .await;
+            match make_helper_core_client(&status) {
+                Ok(hc_client) => *client = Some(hc_client),
+                Err(msg) => {
+                    warn!(error = %msg, "helper did not provide readable control endpoint");
+                }
             }
+            let ver = status.core_version.unwrap_or_else(|| "0.30.0".into());
+            let fx = step_supervision_running(machine, ver, status.core_pid, true);
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+            execute_effects(
+                fx,
+                dirs,
+                store,
+                &eff,
+                mode,
+                emit,
+                managed_core,
+                pending_under_helper,
+                helper,
+                client,
+                streams,
+                backoff_deadline,
+                internal_tx,
+            )
+            .await;
 
             emit.send(BackendEvent::Tun(helper.tun_status.clone()));
             if helper.tun_status.is_active() {
@@ -4448,31 +4360,24 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
         {
             // Keep proxy running under helper with TUN off so the user stays online while seeing the reason.
             helper.tun_desired = false;
-            helper.tun_status = TunStatus::BlockedByOther {
-                reason: message.clone(),
+            helper.tun_status = if code == "tun_blocked" {
+                TunStatus::BlockedByOther {
+                    reason: message.clone(),
+                }
+            } else {
+                TunStatus::Off
             };
             if let Ok(yaml_off) =
                 build_runtime_config(&eff, mode, false, active_sub_yaml.as_deref())
-                && let Ok(st) = hc
-                    .apply_core(
-                        yaml_off.clone(),
-                        false,
-                        &dirs.control_sock,
-                        &dirs.secret_file,
-                        &dirs.home_dir,
-                    )
-                    .await
+                && let Ok(st) = hc.apply_core(yaml_off.clone(), false).await
             {
                 let _ = atomic_write_private(&dirs.config_yaml, yaml_off.as_bytes());
                 helper.core_pid = st.core_pid;
-                *client = Some(make_core_client(dirs, secret));
+                if let Ok(hc_client) = make_helper_core_client(&st) {
+                    *client = Some(hc_client);
+                }
                 let ver = st.core_version.unwrap_or_else(|| "0.30.0".into());
-                let fx = machine.step(CoreEvent::SupervisionTransferred {
-                    version: ver,
-                    pid: st.core_pid,
-                    started_at_unix: unix_now(),
-                    under_helper: true,
-                });
+                let fx = step_supervision_running(machine, ver, st.core_pid, true);
                 emit.send(BackendEvent::CoreStatus(machine.status.clone()));
                 execute_effects(
                     fx,
@@ -4522,12 +4427,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
                 && let Ok(ver) = health_check(c, active_port.get(), Duration::from_secs(5)).await
             {
                 let pid = managed_core.as_ref().and_then(ManagedCore::pid);
-                let fx = machine.step(CoreEvent::SupervisionTransferred {
-                    version: ver,
-                    pid,
-                    started_at_unix: unix_now(),
-                    under_helper: false,
-                });
+                let fx = step_supervision_running(machine, ver, pid, false);
                 emit.send(BackendEvent::CoreStatus(machine.status.clone()));
                 execute_effects(
                     fx,
@@ -4605,22 +4505,7 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
                 match health_check(c, active_port.get(), Duration::from_secs(5)).await {
                     Ok(ver) => {
                         let pid = managed_core.as_ref().and_then(ManagedCore::pid);
-                        let fx = if machine.status.is_running() {
-                            machine.step(CoreEvent::SupervisionTransferred {
-                                version: ver,
-                                pid,
-                                started_at_unix: unix_now(),
-                                under_helper: false,
-                            })
-                        } else {
-                            let _ = machine.step(CoreEvent::StartRequested);
-                            machine.step(CoreEvent::HealthCheckPassed {
-                                version: ver,
-                                pid,
-                                started_at_unix: unix_now(),
-                                under_helper: false,
-                            })
-                        };
+                        let fx = step_supervision_running(machine, ver, pid, false);
                         emit.send(BackendEvent::CoreStatus(machine.status.clone()));
                         execute_effects(
                             fx,
@@ -6195,6 +6080,7 @@ mod tests {
         let helper_sock = tmp.path().join("mock-helper.sock");
         let helper_dirs = AppDirs::from_root(tmp.path().join("helper-root"));
         helper_dirs.ensure_layout().expect("helper layout");
+        ensure_secret_file(&helper_dirs).expect("helper secret");
         let fake_helper_bin = tmp.path().join("meowoo-helper");
         std::fs::write(&fake_helper_bin, b"stub").expect("write helper bin");
 
@@ -6272,15 +6158,18 @@ mod tests {
                                                 tun_enabled: st.tun_enabled.load(Ordering::Acquire) && running,
                                                 restart_count: 0,
                                                 gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
                                             },
                                         }
                                     }
                                     Ok(HelperRequest::ApplyCore {
                                         config_yaml,
                                         tun_enabled,
-                                        control_socket_path,
-                                        secret_file_path,
-                                        home_dir,
                                     }) => {
                                         st.apply_count.fetch_add(1, Ordering::AcqRel);
                                         // Strip `tun:` block before feeding unprivileged real `meow` so the
@@ -6297,26 +6186,33 @@ mod tests {
                                             None => false,
                                         };
                                         if running {
-                                            let secret = std::fs::read_to_string(&secret_file_path)
-                                                .unwrap_or_default()
-                                                .trim()
-                                                .to_string();
+                                            let secret =
+                                                std::fs::read_to_string(&st.helper_dirs.secret_file)
+                                                    .unwrap_or_default()
+                                                    .trim()
+                                                    .to_string();
                                             let c = CoreClient::new(
-                                                ControlEndpoint::Unix(PathBuf::from(&control_socket_path)),
+                                                ControlEndpoint::Unix(
+                                                    st.helper_dirs.control_sock.clone(),
+                                                ),
                                                 Some(secret),
                                             );
                                             let _ = c.reload_config_yaml(&safe_yaml).await;
                                             st.tun_enabled.store(tun_enabled, Ordering::Release);
                                         } else {
-                                            let mut run_dirs = st.helper_dirs.clone();
-                                            run_dirs.home_dir = PathBuf::from(&home_dir);
-                                            run_dirs.control_sock = PathBuf::from(&control_socket_path);
-                                            run_dirs.secret_file = PathBuf::from(&secret_file_path);
-                                            atomic_write_private(&run_dirs.config_yaml, safe_yaml.as_bytes())
-                                                .unwrap();
-                                            let child = ManagedCore::spawn(&st.meow_bin, &run_dirs).unwrap();
-                                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                                            while !run_dirs.control_sock.exists() && std::time::Instant::now() < deadline {
+                                            atomic_write_private(
+                                                &st.helper_dirs.config_yaml,
+                                                safe_yaml.as_bytes(),
+                                            )
+                                            .unwrap();
+                                            let child =
+                                                ManagedCore::spawn(&st.meow_bin, &st.helper_dirs)
+                                                    .unwrap();
+                                            let deadline =
+                                                std::time::Instant::now() + Duration::from_secs(5);
+                                            while !st.helper_dirs.control_sock.exists()
+                                                && std::time::Instant::now() < deadline
+                                            {
                                                 tokio::time::sleep(Duration::from_millis(25)).await;
                                             }
                                             *guard = Some(child);
@@ -6331,6 +6227,12 @@ mod tests {
                                                 tun_enabled,
                                                 restart_count: 0,
                                                 gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
                                             },
                                         }
                                     }
@@ -6348,6 +6250,32 @@ mod tests {
                                                 tun_enabled: false,
                                                 restart_count: 0,
                                                 gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
+                                            },
+                                        }
+                                    }
+                                    Ok(HelperRequest::RollbackCore) => {
+                                        let guard = st.core.lock().await;
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: guard.is_some(),
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: guard.as_ref().and_then(ManagedCore::pid),
+                                                tun_enabled: st.tun_enabled.load(Ordering::Acquire),
+                                                restart_count: 0,
+                                                gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
                                             },
                                         }
                                     }
@@ -6502,6 +6430,45 @@ mod tests {
                 .await
                 .is_ok(),
             "mixed port must remain open across TUN toggle"
+        );
+
+        // 3a. StartCoreUpgrade while supervised under helper aborts pre-swap without dropping the core
+        cmd_tx
+            .send(UiCommand::StartCoreUpgrade {
+                version: "0.99.0".into(),
+                channel: UpdateChannel::Stable,
+            })
+            .expect("StartCoreUpgrade under helper");
+        let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_upgrading = false;
+        let mut restored_under_helper = false;
+        while tokio::time::Instant::now() < abort_deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::CoreStatus(CoreStatus::Upgrading { .. }) => saw_upgrading = true,
+                    BackendEvent::CoreStatus(CoreStatus::Running {
+                        under_helper: true,
+                        pid,
+                        ..
+                    }) if saw_upgrading && pid == Some(pid_under_helper) => {
+                        restored_under_helper = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_upgrading && restored_under_helper {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            restored_under_helper,
+            "StartCoreUpgrade under helper must abort pre-swap and preserve live helper core"
+        );
+        assert_eq!(
+            state.core.lock().await.as_ref().and_then(ManagedCore::pid),
+            Some(pid_under_helper),
+            "aborted upgrade under helper must not kill or restart helper core PID"
         );
 
         // 3b. Unexpected exit of helper-managed core triggers Backoff -> automatic recovery under helper
@@ -6724,6 +6691,7 @@ mod tests {
         let dirs2 = AppDirs::from_root(tmp.path().join("mismatch-app"));
         let helper_dirs = AppDirs::from_root(tmp.path().join("mismatch-helper"));
         helper_dirs.ensure_layout().expect("helper layout");
+        ensure_secret_file(&helper_dirs).expect("mismatch helper secret");
         let helper_sock = tmp.path().join("mismatch-helper.sock");
         let fake_helper_bin = tmp.path().join("meowoo-helper-bin");
         std::fs::write(&fake_helper_bin, b"stub").expect("write helper stub");
@@ -6779,27 +6747,31 @@ mod tests {
                                                 tun_enabled: false,
                                                 restart_count: 0,
                                                 gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
                                             },
                                         }
                                     }
-                                    Ok(HelperRequest::ApplyCore {
-                                        config_yaml,
-                                        control_socket_path,
-                                        secret_file_path,
-                                        home_dir,
-                                        ..
-                                    }) => {
+                                    Ok(HelperRequest::ApplyCore { config_yaml, .. }) => {
                                         let mut guard = st.core.lock().await;
                                         if guard.is_none() {
-                                            let mut rd = st.helper_dirs.clone();
-                                            rd.home_dir = PathBuf::from(&home_dir);
-                                            rd.control_sock = PathBuf::from(&control_socket_path);
-                                            rd.secret_file = PathBuf::from(&secret_file_path);
-                                            atomic_write_private(&rd.config_yaml, config_yaml.as_bytes())
-                                                .unwrap();
-                                            let child = ManagedCore::spawn(&st.meow_bin, &rd).unwrap();
-                                            let dl = std::time::Instant::now() + Duration::from_secs(5);
-                                            while !rd.control_sock.exists() && std::time::Instant::now() < dl {
+                                            atomic_write_private(
+                                                &st.helper_dirs.config_yaml,
+                                                config_yaml.as_bytes(),
+                                            )
+                                            .unwrap();
+                                            let child =
+                                                ManagedCore::spawn(&st.meow_bin, &st.helper_dirs)
+                                                    .unwrap();
+                                            let dl =
+                                                std::time::Instant::now() + Duration::from_secs(5);
+                                            while !st.helper_dirs.control_sock.exists()
+                                                && std::time::Instant::now() < dl
+                                            {
                                                 tokio::time::sleep(Duration::from_millis(25)).await;
                                             }
                                             *guard = Some(child);
@@ -6813,6 +6785,12 @@ mod tests {
                                                 tun_enabled: false,
                                                 restart_count: 0,
                                                 gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
                                             },
                                         }
                                     }
@@ -6829,6 +6807,12 @@ mod tests {
                                                 tun_enabled: false,
                                                 restart_count: 0,
                                                 gave_up: false,
+                                                control_socket_path: Some(
+                                                    st.helper_dirs.control_sock.display().to_string(),
+                                                ),
+                                                secret_file_path: Some(
+                                                    st.helper_dirs.secret_file.display().to_string(),
+                                                ),
                                             },
                                         }
                                     }

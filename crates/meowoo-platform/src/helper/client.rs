@@ -149,7 +149,8 @@ impl HelperClient {
         self.call_status(HelperRequest::Status).await
     }
 
-    /// Starts or hot-reloads the supervised `meow` core under `meowoo-helper`.
+    /// Starts or hot-reloads the supervised `meow` core under `meowoo-helper` using the helper's
+    /// own root-owned runtime directory, control socket, and bearer secret.
     ///
     /// # Errors
     /// Returns [`HelperClientError`] if validation, spawn, or hot-reload fails.
@@ -157,18 +158,20 @@ impl HelperClient {
         &self,
         config_yaml: String,
         tun_enabled: bool,
-        control_socket_path: &Path,
-        secret_file_path: &Path,
-        home_dir: &Path,
     ) -> Result<HelperStatus, HelperClientError> {
         self.call_status(HelperRequest::ApplyCore {
             config_yaml,
             tun_enabled,
-            control_socket_path: control_socket_path.to_string_lossy().into_owned(),
-            secret_file_path: secret_file_path.to_string_lossy().into_owned(),
-            home_dir: home_dir.to_string_lossy().into_owned(),
         })
         .await
+    }
+
+    /// Rolls back the helper's committed core pointer to the previous known-good version.
+    ///
+    /// # Errors
+    /// Returns [`HelperClientError`] if rollback fails or IPC is unreachable.
+    pub async fn rollback_core(&self) -> Result<HelperStatus, HelperClientError> {
+        self.call_status(HelperRequest::RollbackCore).await
     }
 
     /// Transfers a verified `.tar.gz` core release archive to the helper for installation.

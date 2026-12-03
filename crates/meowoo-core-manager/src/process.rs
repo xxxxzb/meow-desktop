@@ -215,7 +215,7 @@ impl ManagedCore {
         dirs: &AppDirs,
         extra_args: &[&str],
     ) -> Result<Self, ProcessError> {
-        let _ = fs::remove_file(&dirs.control_sock);
+        remove_stale_control_socket(&dirs.control_sock);
         let mut cmd = Command::new(binary);
         cmd.arg("-d")
             .arg(&dirs.home_dir)
@@ -285,7 +285,7 @@ impl ManagedCore {
             let _ = self.child.wait().await;
         }
         let _ = fs::remove_file(&self.pid_file);
-        let _ = fs::remove_file(&self.control_sock);
+        remove_stale_control_socket(&self.control_sock);
     }
 }
 
@@ -293,6 +293,22 @@ impl Drop for ManagedCore {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
         let _ = fs::remove_file(&self.pid_file);
-        let _ = fs::remove_file(&self.control_sock);
+        remove_stale_control_socket(&self.control_sock);
+    }
+}
+
+fn remove_stale_control_socket(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::remove_file(path);
     }
 }

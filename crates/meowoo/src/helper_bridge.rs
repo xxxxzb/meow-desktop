@@ -178,7 +178,7 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
 
         self.op_in_flight = true;
         self.service_state = HelperServiceState::Installing;
-        if enable_tun_after {
+        if enable_tun_after || matches!(self.tun_status, TunStatus::HelperVersionMismatch { .. }) {
             self.tun_status = TunStatus::InstallingHelper;
         }
 

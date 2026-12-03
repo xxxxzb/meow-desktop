@@ -1326,3 +1326,399 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
         "manifest must not be written when semver validation fails"
     );
 }
+
+#[test]
+fn e2e_release_workflow_and_public_key_validation_gates() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let script = repo_root.join("scripts/generate-app-update-manifest.py");
+    let workflow_path = repo_root.join(".github/workflows/release.yml");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    const SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+
+    let seed = [0x6Bu8; 32];
+    let pk_raw = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let raw_seed_b64 = BASE64.encode(seed);
+    let pub_raw_b64 = BASE64.encode(pk_raw);
+    let mut spki_der = Vec::with_capacity(44);
+    spki_der.extend_from_slice(&SPKI_PREFIX);
+    spki_der.extend_from_slice(&pk_raw);
+    let pub_spki_b64 = BASE64.encode(&spki_der);
+    let pub_pem = format!("-----BEGIN PUBLIC KEY-----\n{pub_spki_b64}\n-----END PUBLIC KEY-----\n");
+
+    let run_validate = |key_env: Option<&str>, extra_args: &[&str]| {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.arg(&script)
+            .arg("--validate-public-key")
+            .args(extra_args)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("MEOW_APP_UPDATE_PUBLIC_KEY");
+        if let Some(val) = key_env {
+            cmd.env("MEOW_APP_UPDATE_PUBLIC_KEY", val);
+        }
+        cmd.output()
+            .expect("run generate-app-update-manifest.py --validate-public-key")
+    };
+
+    // 1. `--validate-public-key` accepts raw 32B base64, 44B SPKI base64, Ed25519 PEM, and file input.
+    let expected_summary = format!("Valid Ed25519 public key (pubkey={pub_raw_b64})");
+    for (label, pub_material) in [
+        ("raw32", pub_raw_b64.as_str()),
+        ("spki44", pub_spki_b64.as_str()),
+        ("pem", pub_pem.as_str()),
+    ] {
+        let out = run_validate(Some(pub_material), &[]);
+        assert!(
+            out.status.success(),
+            "{label}: --validate-public-key failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected_summary,
+            "{label}: unexpected stdout summary"
+        );
+    }
+
+    let pub_file = tmp.path().join("pub.pem");
+    fs::write(&pub_file, &pub_pem).expect("write pub.pem");
+    let file_out = run_validate(
+        None,
+        &[
+            "--public-key-file",
+            pub_file.to_str().expect("pub file path"),
+        ],
+    );
+    assert!(
+        file_out.status.success(),
+        "--public-key-file validation failed: {}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&file_out.stdout).trim(),
+        expected_summary
+    );
+
+    // 2. `--validate-public-key` rejects empty, malformed, wrong-length, non-canonical, and off-curve keys.
+    let non_canonical_y = BASE64.encode([0xffu8; 32]);
+    let mut off_curve_bytes = [0u8; 32];
+    off_curve_bytes[0] = 2; // canonical y=2 < p with no x solution on Ed25519
+    let off_curve_raw_b64 = BASE64.encode(off_curve_bytes);
+    let mut off_curve_spki = Vec::with_capacity(44);
+    off_curve_spki.extend_from_slice(&SPKI_PREFIX);
+    off_curve_spki.extend_from_slice(&off_curve_bytes);
+    let off_curve_pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        BASE64.encode(&off_curve_spki)
+    );
+    let mut bad_sign_x0 = [0u8; 32];
+    bad_sign_x0[0] = 1;
+    bad_sign_x0[31] = 0x80; // y=1 (x==0) with forbidden sign bit 1
+    let bad_sign_x0_b64 = BASE64.encode(bad_sign_x0);
+    let wrong_len_16 = BASE64.encode([0x11u8; 16]);
+    let wrong_len_31 = BASE64.encode([0x22u8; 31]);
+    let wrong_spki_44 = BASE64.encode([0x33u8; 44]);
+
+    assert!(
+        !has_valid_embedded_public_key(Some(&off_curve_raw_b64)),
+        "Rust VerifyingKey must also reject off-curve y=2"
+    );
+
+    for (label, bad_env) in [
+        ("unset", None),
+        ("empty", Some("")),
+        ("whitespace-only", Some("   \n\t  ")),
+        ("malformed-base64", Some("not-valid-base64!")),
+        ("wrong-len-16", Some(wrong_len_16.as_str())),
+        ("wrong-len-31", Some(wrong_len_31.as_str())),
+        ("wrong-spki-prefix-44", Some(wrong_spki_44.as_str())),
+        ("non-canonical-y-ge-p", Some(non_canonical_y.as_str())),
+        ("off-curve-raw32", Some(off_curve_raw_b64.as_str())),
+        ("off-curve-pem", Some(off_curve_pem.as_str())),
+        ("invalid-sign-for-x0", Some(bad_sign_x0_b64.as_str())),
+    ] {
+        let out = run_validate(bad_env, &[]);
+        assert!(
+            !out.status.success(),
+            "{label}: --validate-public-key must reject invalid key"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("error:"),
+            "{label}: expected clear 'error:' on stderr, got: {stderr}"
+        );
+    }
+
+    // 3. Omitting required flags without `--validate-public-key` still fails argparse validation,
+    //    and normal manifest generation rejects off-curve / non-canonical public keys uniformly.
+    let missing_required_args = Command::new("/usr/bin/python3")
+        .arg(&script)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run manifest generator without required flags");
+    assert_eq!(
+        missing_required_args.status.code(),
+        Some(2),
+        "omitting --version/--assets-dir/--output without --validate-public-key must exit 2"
+    );
+
+    let assets_dir = tmp.path().join("assets");
+    fs::create_dir_all(&assets_dir).expect("create assets dir");
+    fs::write(assets_dir.join("Meow-0.3.0-macos-arm64.zip"), b"zip-bytes").expect("write zip");
+    for (label, bad_pub) in [
+        ("non-canonical-y", non_canonical_y.as_str()),
+        ("off-curve-y2", off_curve_raw_b64.as_str()),
+        ("whitespace-only-pub", "   "),
+    ] {
+        let out_json = tmp.path().join(format!("rejected-{label}.json"));
+        let out = Command::new("/usr/bin/python3")
+            .arg(&script)
+            .args([
+                "--version",
+                "v0.3.0",
+                "--assets-dir",
+                assets_dir.to_str().expect("assets dir"),
+                "--arches",
+                "arm64",
+                "--require-all-arches",
+                "--output",
+                out_json.to_str().expect("out json"),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+            .env("MEOW_APP_UPDATE_PUBLIC_KEY", bad_pub)
+            .output()
+            .expect("run manifest generator with invalid public key");
+        assert!(
+            !out.status.success(),
+            "{label}: manifest generator must reject invalid public key"
+        );
+        assert!(
+            !out_json.exists(),
+            "{label}: manifest file must not be written when public key is invalid"
+        );
+    }
+
+    // 4. `.github/workflows/release.yml` parses cleanly as YAML and runs both fail-fast gates
+    //    before Rust setup / core download / packaging, plus requires public key in publish job.
+    let workflow_raw = fs::read_to_string(&workflow_path).expect("read release.yml");
+    let workflow: serde_json::Value = serde_saphyr::from_str(&workflow_raw)
+        .expect("release.yml must parse cleanly as valid YAML");
+
+    let build_steps = workflow["jobs"]["build"]["steps"]
+        .as_array()
+        .expect("jobs.build.steps array");
+    let step_idx = |name: &str| {
+        build_steps
+            .iter()
+            .position(|step| step["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing build step '{name}' in release.yml"))
+    };
+
+    let checkout_idx = step_idx("Checkout");
+    let ver_idx = step_idx("Resolve and validate release version");
+    let pubkey_idx = step_idx("Validate app update public key");
+    let rust_idx = step_idx("Setup Rust toolchain");
+    let core_idx = step_idx("Download and verify meow core binary");
+    let pkg_idx = step_idx("Build and package DMG + ZIP");
+
+    assert!(
+        checkout_idx < ver_idx && ver_idx < pubkey_idx && pubkey_idx < rust_idx,
+        "fail-fast gates must run after Checkout and before Setup Rust toolchain"
+    );
+    assert!(
+        pubkey_idx < core_idx && pubkey_idx < pkg_idx,
+        "fail-fast gates must run before downloading core or compiling/packaging"
+    );
+
+    let ver_step = &build_steps[ver_idx];
+    assert_eq!(ver_step["id"].as_str(), Some("ver"));
+    assert_eq!(
+        ver_step["env"]["INPUT_RELEASE_VERSION"].as_str(),
+        Some("${{ inputs.release_version }}")
+    );
+    let ver_run = ver_step["run"]
+        .as_str()
+        .expect("version validation step run script");
+    assert!(
+        ver_run.contains("Cargo.toml") && ver_run.contains("CARGO_VER"),
+        "version validation step must compare against Cargo.toml"
+    );
+
+    // Execute the real version gate script against repo Cargo.toml for match and mismatch cases.
+    let workspace_ver = env!("CARGO_PKG_VERSION");
+    let gh_output = tmp.path().join("github_output.txt");
+    let ver_ok = Command::new("/bin/bash")
+        .args(["-c", ver_run])
+        .current_dir(&repo_root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITHUB_REF_TYPE", "tag")
+        .env("GITHUB_REF_NAME", format!("v{workspace_ver}"))
+        .env("INPUT_RELEASE_VERSION", "")
+        .env("GITHUB_OUTPUT", &gh_output)
+        .output()
+        .expect("execute version gate script (matching tag)");
+    assert!(
+        ver_ok.status.success(),
+        "matching tag v{workspace_ver} must pass version gate: stdout={} stderr={}",
+        String::from_utf8_lossy(&ver_ok.stdout),
+        String::from_utf8_lossy(&ver_ok.stderr)
+    );
+    assert!(
+        fs::read_to_string(&gh_output)
+            .expect("read GITHUB_OUTPUT")
+            .contains(&format!("version={workspace_ver}")),
+        "version gate must emit version={workspace_ver} to GITHUB_OUTPUT"
+    );
+
+    let ver_bad = Command::new("/bin/bash")
+        .args(["-c", ver_run])
+        .current_dir(&repo_root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITHUB_REF_TYPE", "tag")
+        .env("GITHUB_REF_NAME", "v99.99.99")
+        .env("INPUT_RELEASE_VERSION", "")
+        .env("GITHUB_OUTPUT", &gh_output)
+        .output()
+        .expect("execute version gate script (mismatched tag)");
+    assert!(
+        !ver_bad.status.success(),
+        "mismatched tag v99.99.99 must fail version gate before compilation"
+    );
+    assert!(
+        String::from_utf8_lossy(&ver_bad.stdout).contains("::error::"),
+        "mismatched tag must emit ::error:: annotation"
+    );
+
+    let dispatch_mismatch = Command::new("/bin/bash")
+        .args(["-c", ver_run])
+        .current_dir(&repo_root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITHUB_REF_TYPE", "branch")
+        .env("GITHUB_REF_NAME", "main")
+        .env("INPUT_RELEASE_VERSION", "v99.99.99")
+        .env("GITHUB_OUTPUT", &gh_output)
+        .output()
+        .expect("execute version gate script (dispatch mismatch)");
+    assert!(
+        !dispatch_mismatch.status.success(),
+        "workflow_dispatch with mismatched release_version must fail version gate"
+    );
+
+    let gh_output_default = tmp.path().join("github_output_default.txt");
+    let dispatch_default = Command::new("/bin/bash")
+        .args(["-c", ver_run])
+        .current_dir(&repo_root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITHUB_REF_TYPE", "branch")
+        .env("GITHUB_REF_NAME", "main")
+        .env("INPUT_RELEASE_VERSION", "")
+        .env("GITHUB_OUTPUT", &gh_output_default)
+        .output()
+        .expect("execute version gate script (dispatch default)");
+    assert!(
+        dispatch_default.status.success()
+            && fs::read_to_string(&gh_output_default)
+                .expect("read default GITHUB_OUTPUT")
+                .contains(&format!("version={workspace_ver}")),
+        "workflow_dispatch with empty release_version must fall back to Cargo.toml"
+    );
+
+    // Execute the real public-key gate script for valid, missing, skip-allowed, and malformed+skip cases.
+    let pubkey_step = &build_steps[pubkey_idx];
+    assert_eq!(
+        pubkey_step["env"]["MEOW_APP_UPDATE_PUBLIC_KEY"].as_str(),
+        Some("${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}")
+    );
+    assert_eq!(
+        pubkey_step["env"]["ALLOW_SKIP_UPDATE_SIGNING"].as_str(),
+        Some("${{ inputs.allow_skip_update_signing || 'false' }}")
+    );
+    let pubkey_run = pubkey_step["run"]
+        .as_str()
+        .expect("public key validation step run script");
+    assert!(
+        pubkey_run.contains("--validate-public-key"),
+        "public key gate must call --validate-public-key"
+    );
+
+    let run_pubkey_gate = |pub_key: &str, allow_skip: &str| {
+        Command::new("/bin/bash")
+            .args(["-c", pubkey_run])
+            .current_dir(&repo_root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("MEOW_APP_UPDATE_PUBLIC_KEY", pub_key)
+            .env("ALLOW_SKIP_UPDATE_SIGNING", allow_skip)
+            .output()
+            .expect("execute public key gate script")
+    };
+
+    let pk_valid = run_pubkey_gate(&pub_raw_b64, "false");
+    assert!(
+        pk_valid.status.success(),
+        "valid public key must pass gate: {}",
+        String::from_utf8_lossy(&pk_valid.stderr)
+    );
+    let pk_missing = run_pubkey_gate("", "false");
+    assert!(
+        !pk_missing.status.success()
+            && String::from_utf8_lossy(&pk_missing.stdout).contains("::error::"),
+        "empty public key without opt-in must fail with ::error::"
+    );
+    let pk_skip = run_pubkey_gate("", "true");
+    assert!(
+        pk_skip.status.success()
+            && String::from_utf8_lossy(&pk_skip.stdout).contains("::warning::"),
+        "empty public key with allow_skip_update_signing=true must warn and continue"
+    );
+    let pk_malformed_even_with_skip = run_pubkey_gate(&off_curve_raw_b64, "true");
+    assert!(
+        !pk_malformed_even_with_skip.status.success(),
+        "malformed public key must still fail even when allow_skip_update_signing=true"
+    );
+
+    // Confirm publish job requires MEOW_APP_UPDATE_PUBLIC_KEY whenever private key is set.
+    let publish_steps = workflow["jobs"]["publish"]["steps"]
+        .as_array()
+        .expect("jobs.publish.steps array");
+    let manifest_step = publish_steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Generate and verify signed update manifest"))
+        .expect("missing publish manifest step");
+    assert_eq!(
+        manifest_step["env"]["MEOW_APP_UPDATE_PRIVATE_KEY"].as_str(),
+        Some("${{ secrets.MEOW_APP_UPDATE_PRIVATE_KEY }}")
+    );
+    assert_eq!(
+        manifest_step["env"]["MEOW_APP_UPDATE_PUBLIC_KEY"].as_str(),
+        Some("${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}")
+    );
+    let manifest_run = manifest_step["run"]
+        .as_str()
+        .expect("publish manifest step run script");
+    for (label, missing_pub) in [("empty-pub", ""), ("whitespace-pub", "   ")] {
+        let publish_missing_pub = Command::new("/bin/bash")
+            .args(["-c", manifest_run])
+            .current_dir(&repo_root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GITHUB_REF_NAME", format!("v{workspace_ver}"))
+            .env("GITHUB_REPOSITORY", "xxxxzb/meow-desktop")
+            .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+            .env("MEOW_APP_UPDATE_PUBLIC_KEY", missing_pub)
+            .env("ALLOW_SKIP_UPDATE_SIGNING", "false")
+            .output()
+            .expect("execute publish manifest gate without public key");
+        assert!(
+            !publish_missing_pub.status.success()
+                && String::from_utf8_lossy(&publish_missing_pub.stdout).contains("::error::"),
+            "{label}: publish job must fail with ::error:: when private key is set without public key"
+        );
+    }
+}

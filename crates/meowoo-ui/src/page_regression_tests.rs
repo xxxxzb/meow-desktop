@@ -11,12 +11,13 @@ use meowoo_model::{
     ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DnsMode, LogLevel,
     ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
-    UiCommand, UpdateChannel,
+    ToastLevel, ToastNotice, UiCommand, UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial};
 
 use crate::menubar::{self, PopoverEvent, PopoverState};
 use crate::theme::SIDEBAR_WIDTH;
+use crate::tray_logic::{StatusBarPresentation, TrayMenuChecks};
 use crate::{UiBridge, UiState, on_key, on_popover_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
@@ -1723,4 +1724,370 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
         drawer_rt.find("drawer-body-scroll").is_some(),
         "conn-drawer must mount drawer-body-scroll"
     );
+}
+
+fn switch_checked<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
+    let suffix = format!("/{key}");
+    let elements = rt.elements();
+    let (idx, sw) = elements
+        .iter()
+        .enumerate()
+        .find(|(_, el)| el.path.ends_with(&suffix))
+        .unwrap_or_else(|| panic!("expected switch element '{key}' in rendered tree"));
+    assert_eq!(sw.role, "switch", "element '{key}' must have role 'switch'");
+    let knob = elements
+        .iter()
+        .find(|el| el.parent == Some(idx))
+        .unwrap_or_else(|| panic!("expected knob child under switch '{key}'"));
+    let rel_x = knob.target[0] - sw.target[0];
+    let on_x = sw.target[2] - knob.target[2] - 2.0;
+    if (rel_x - on_x).abs() < 0.5 {
+        true
+    } else if (rel_x - 2.0).abs() < 0.5 {
+        false
+    } else {
+        panic!("unexpected knob target offset for '{key}': rel_x={rel_x} (off=2.0, on={on_x})");
+    }
+}
+
+#[test]
+fn sysproxy_optimistic_toggle_syncs_all_four_surfaces_within_one_frame_and_handles_rapid_clicks() {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    app.active_port = Some(Port::try_new(17890).expect("valid port"));
+    app.port_draft = "17890".into();
+    app.system_proxy = SystemProxyState::Off;
+
+    let mut main_rt = Runtime::new(
+        UiState::new(app.clone(), Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    main_rt.frame(0.0);
+
+    let popover_events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let popover_sink = {
+        let popover_events = Arc::clone(&popover_events);
+        Arc::new(move |ev: PopoverEvent| {
+            popover_events.lock().expect("lock popover events").push(ev);
+        })
+    };
+    let mut popover_rt = Runtime::new(
+        PopoverState::new(app, Some(popover_sink)),
+        menubar::popover_view,
+        (340.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    popover_rt.frame(0.0);
+
+    // Baseline: all four surfaces agree Off.
+    assert!(!switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(!switch_checked(&main_rt, "set-sysproxy"));
+    assert!(!switch_checked(&popover_rt, "mb-sysproxy-sw"));
+    assert!(!TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+    assert_eq!(
+        StatusBarPresentation::from_app(&main_rt.state.app),
+        StatusBarPresentation::Inactive
+    );
+
+    // 1. Entry #1 (Toolbar switch): flips within 1 frame without waiting for backend event.
+    let t0 = std::time::Instant::now();
+    click_key(&mut main_rt, "tb-sysproxy", 0.016);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "optimistic toolbar toggle must settle within 50ms"
+    );
+    assert_eq!(
+        main_rt.state.app.system_proxy,
+        SystemProxyState::Ours { port: 17890 }
+    );
+    assert!(switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(switch_checked(&main_rt, "set-sysproxy"));
+    assert!(TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+    assert!(matches!(
+        StatusBarPresentation::from_app(&main_rt.state.app),
+        StatusBarPresentation::Active { .. }
+    ));
+    assert_eq!(
+        cmd_rx.try_recv().expect("toolbar ToggleSystemProxy"),
+        UiCommand::ToggleSystemProxy
+    );
+    // Sync snapshot into popover (as DesktopShell::sync_external_surfaces does when visible).
+    let snap = main_rt.state.app.clone();
+    popover_rt.update(|p, _| p.app = snap);
+    popover_rt.frame(0.016);
+    assert!(switch_checked(&popover_rt, "mb-sysproxy-sw"));
+
+    // 2. Entry #2 (Settings switch): turns Off within 1 frame across toolbar/settings/tray.
+    click_key(&mut main_rt, "set-sysproxy", 0.032);
+    assert_eq!(main_rt.state.app.system_proxy, SystemProxyState::Off);
+    assert!(!switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(!switch_checked(&main_rt, "set-sysproxy"));
+    assert!(!TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+    assert_eq!(
+        cmd_rx.try_recv().expect("settings ToggleSystemProxy"),
+        UiCommand::ToggleSystemProxy
+    );
+    let snap = main_rt.state.app.clone();
+    popover_rt.update(|p, _| p.app = snap);
+    popover_rt.frame(0.032);
+    assert!(!switch_checked(&popover_rt, "mb-sysproxy-sw"));
+
+    // 3. Entry #3 (Menubar popover tile + inner switch): flips immediately in popover and syncs to main.
+    let (mx, my) = popover_rt.find("mb-sysproxy").expect("mb-sysproxy present");
+    popover_rt.pointer_down(mx, my);
+    popover_rt.pointer_up(mx, my);
+    popover_rt.frame(0.048);
+    assert_eq!(
+        popover_rt.state.app.system_proxy,
+        SystemProxyState::Ours { port: 17890 }
+    );
+    assert!(switch_checked(&popover_rt, "mb-sysproxy-sw"));
+    {
+        let mut evs = popover_events.lock().expect("lock popover events");
+        assert_eq!(
+            *evs,
+            vec![PopoverEvent::Command(UiCommand::ToggleSystemProxy)]
+        );
+        evs.clear();
+    }
+    main_rt.update(|s, _| s.dispatch(UiCommand::ToggleSystemProxy));
+    main_rt.frame(0.048);
+    assert!(switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(switch_checked(&main_rt, "set-sysproxy"));
+    assert!(TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+    assert_eq!(
+        cmd_rx
+            .try_recv()
+            .expect("popover forwarded ToggleSystemProxy"),
+        UiCommand::ToggleSystemProxy
+    );
+
+    // Clicking the nested switch `mb-sysproxy-sw` directly must dispatch ONCE (no double-toggle bubble).
+    let (sx, sy) = popover_rt
+        .find("mb-sysproxy-sw")
+        .expect("mb-sysproxy-sw present");
+    popover_rt.pointer_down(sx, sy);
+    popover_rt.pointer_up(sx, sy);
+    popover_rt.frame(0.064);
+    assert_eq!(popover_rt.state.app.system_proxy, SystemProxyState::Off);
+    assert!(!switch_checked(&popover_rt, "mb-sysproxy-sw"));
+    {
+        let mut evs = popover_events.lock().expect("lock popover events");
+        assert_eq!(
+            *evs,
+            vec![PopoverEvent::Command(UiCommand::ToggleSystemProxy)],
+            "clicking mb-sysproxy-sw must emit ToggleSystemProxy exactly once"
+        );
+        evs.clear();
+    }
+    main_rt.update(|s, _| s.dispatch(UiCommand::ToggleSystemProxy));
+    main_rt.frame(0.064);
+    assert!(!switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(!switch_checked(&main_rt, "set-sysproxy"));
+    assert_eq!(
+        cmd_rx.try_recv().expect("popover switch forwarded"),
+        UiCommand::ToggleSystemProxy
+    );
+
+    // 4. Entry #4 (Native tray menu): flips within 1 frame and keeps all surfaces consistent.
+    main_rt.update(|s, _| s.dispatch_from_tray_menu(UiCommand::ToggleSystemProxy));
+    main_rt.frame(0.080);
+    assert_eq!(
+        main_rt.state.app.system_proxy,
+        SystemProxyState::Ours { port: 17890 }
+    );
+    assert!(switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(switch_checked(&main_rt, "set-sysproxy"));
+    assert!(TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+    assert_eq!(
+        cmd_rx.try_recv().expect("tray ToggleSystemProxy"),
+        UiCommand::ToggleSystemProxy
+    );
+
+    // Rapid 3-click burst on toolbar switch: Ours -> Off -> Ours -> Off.
+    click_key(&mut main_rt, "tb-sysproxy", 0.096);
+    click_key(&mut main_rt, "tb-sysproxy", 0.112);
+    click_key(&mut main_rt, "tb-sysproxy", 0.128);
+    assert_eq!(main_rt.state.app.system_proxy, SystemProxyState::Off);
+    assert!(!switch_checked(&main_rt, "tb-sysproxy"));
+    assert!(!switch_checked(&main_rt, "set-sysproxy"));
+    assert!(!TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+}
+
+#[test]
+fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    app.active_port = Some(Port::try_new(17890).expect("valid port"));
+    app.port_draft = "17890".into();
+    app.system_proxy = SystemProxyState::OtherApp {
+        endpoint: "127.0.0.1:7890".into(),
+    };
+
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert!(!switch_checked(&rt, "tb-sysproxy"));
+    assert!(!switch_checked(&rt, "set-sysproxy"));
+
+    // 1. Optimistic enable from OtherApp -> backend reports active conflict -> rolls back to OtherApp + takeover card.
+    click_key(&mut rt, "tb-sysproxy", 0.016);
+    assert_eq!(
+        cmd_rx.try_recv().expect("ToggleSystemProxy dispatched"),
+        UiCommand::ToggleSystemProxy
+    );
+    assert!(
+        switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "set-sysproxy"),
+        "both switches must turn on optimistically within 1 frame"
+    );
+
+    ev_tx
+        .send(BackendEvent::SystemProxy(SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        }))
+        .expect("send conflict state");
+    ev_tx
+        .send(BackendEvent::SystemProxyTakeoverRequired(
+            SystemProxyTakeoverPrompt {
+                endpoint: "127.0.0.1:7890".into(),
+                our_port: 17890,
+                kind: SystemProxyConflictKind::ActiveLocalProxy,
+            },
+        ))
+        .expect("send takeover prompt");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.032);
+    assert!(
+        !switch_checked(&rt, "tb-sysproxy") && !switch_checked(&rt, "set-sysproxy"),
+        "conflict must roll both switches cleanly back to off"
+    );
+    assert!(!TrayMenuChecks::from_app(&rt.state.app).system_proxy);
+    assert!(rt.find("sysproxy-takeover-card").is_some());
+    assert!(rt.find("tb-sysproxy-conflict-dot").is_some());
+    assert!(rt.find("set-sysproxy-other-badge").is_some());
+
+    // 2. Confirm takeover -> optimistic on -> backend force takeover fails -> rolls back to OtherApp + error toast.
+    click_key(&mut rt, "sysproxy-takeover-confirm", 0.048);
+    assert_eq!(
+        cmd_rx
+            .try_recv()
+            .expect("ForceTakeoverSystemProxy dispatched"),
+        UiCommand::ForceTakeoverSystemProxy
+    );
+    assert!(rt.find("sysproxy-takeover-card").is_none());
+    assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "set-sysproxy"));
+
+    ev_tx
+        .send(BackendEvent::SystemProxy(SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        }))
+        .expect("send rollback state");
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice {
+            level: ToastLevel::Error,
+            title: "接管系统代理失败".into(),
+            detail: Some(
+                "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into(),
+            ),
+        }))
+        .expect("send failure toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.064);
+    assert!(!switch_checked(&rt, "tb-sysproxy") && !switch_checked(&rt, "set-sysproxy"));
+    assert!(!TrayMenuChecks::from_app(&rt.state.app).system_proxy);
+    assert!(rt.find("toast-card").is_some());
+
+    // 3. Toggle Off -> On failure rolls back to Off + toast; Toggle Ours -> Off failure rolls back to Ours + toast.
+    rt.update(|s, _| {
+        s.app.system_proxy = SystemProxyState::Off;
+        s.app.toast = None;
+    });
+    rt.frame(0.080);
+    click_key(&mut rt, "set-sysproxy", 0.096);
+    assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "set-sysproxy"));
+    assert_eq!(
+        cmd_rx.try_recv().expect("ToggleSystemProxy dispatched"),
+        UiCommand::ToggleSystemProxy
+    );
+    ev_tx
+        .send(BackendEvent::SystemProxy(SystemProxyState::Off))
+        .expect("send off rollback");
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice {
+            level: ToastLevel::Error,
+            title: "切换系统代理失败".into(),
+            detail: Some(
+                "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into(),
+            ),
+        }))
+        .expect("send toggle failure toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.112);
+    assert!(!switch_checked(&rt, "tb-sysproxy") && !switch_checked(&rt, "set-sysproxy"));
+    assert!(rt.find("toast-card").is_some());
+
+    rt.update(|s, _| {
+        s.app.system_proxy = SystemProxyState::Ours { port: 17890 };
+        s.app.toast = None;
+    });
+    rt.frame(0.128);
+    click_key(&mut rt, "tb-sysproxy", 0.144);
+    assert!(!switch_checked(&rt, "tb-sysproxy") && !switch_checked(&rt, "set-sysproxy"));
+    assert_eq!(
+        cmd_rx.try_recv().expect("ToggleSystemProxy dispatched"),
+        UiCommand::ToggleSystemProxy
+    );
+    ev_tx
+        .send(BackendEvent::SystemProxy(SystemProxyState::Ours {
+            port: 17890,
+        }))
+        .expect("send ours rollback");
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice {
+            level: ToastLevel::Error,
+            title: "切换系统代理失败".into(),
+            detail: Some(
+                "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into(),
+            ),
+        }))
+        .expect("send disable failure toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.160);
+    assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "set-sysproxy"));
+    assert!(TrayMenuChecks::from_app(&rt.state.app).system_proxy);
+    assert!(rt.find("toast-card").is_some());
 }

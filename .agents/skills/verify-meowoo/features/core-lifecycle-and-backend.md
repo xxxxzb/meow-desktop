@@ -6,6 +6,7 @@ Core lifecycle and backend supervise a real `meow` proxy core binary in an isola
 
 - `core-config-lifecycle` validates generated config with `meow -t`, spawns real `meow`, passes Unix socket health check, and stops cleanly.
 - `backend-live-commands` rebinds mixed port, imports a valid URI, rejects a broken URI, deletes a profile, and streams traffic.
+- `backend-sysproxy-async` executes `ToggleSystemProxy` and `ForceTakeoverSystemProxy` asynchronously via single-flight intent coalescing (never blocking other UI commands, discarding stale generations on rapid bursts, rolling back UI state on conflict/failure, and parallelizing macOS `networksetup` writes across network services while skipping unchanged state).
 - `backend-dual-memory` samples both client (`meowoo`) and supervised core (`meow`) macOS `phys_footprint` in `meowoo-platform`, resets core memory to `None` when core stops while keeping client memory live, and preserves `peak >= current`.
 - `backend-clean-shutdown` shuts down the Tokio runtime and supervised core without panicking from non-Tokio threads.
 - `full-stack-gui-live-core` runs the real `meowoo` binary headlessly with `--realtime`, `MEOWOO_LIVE_HEADLESS=1`, an isolated `MEOWOO_DATA_DIR`, and an ephemeral `MEOWOO_MIXED_PORT`, verifying `BackendEvent` reaches the Rune UI (`内核运行中` plus live `ov-mem-client` / `ov-mem-core` readings) and `meow.pid` / `controller.sock` are removed on exit.

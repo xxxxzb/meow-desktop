@@ -4,7 +4,7 @@
 
 ## 本地开发环境
 
-- **操作系统**：macOS 13.0+（Apple Silicon 或 Intel）
+- **操作系统**：macOS 13.0+（仅支持 Apple Silicon）
 - **Rust 工具链**：仓库根目录已配置 [rust-toolchain.toml](rust-toolchain.toml)（`stable` + `rustfmt` + `clippy`），安装 `rustup` 后会自动匹配
 - **代理内核**：安装 [meow-rs](https://github.com/meow-rs/meow-rs)（`>= 0.30`），放在 `PATH` 下或通过 `MEOW_CORE_BINARY` 指定路径
 

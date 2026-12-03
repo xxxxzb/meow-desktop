@@ -8,7 +8,7 @@
 
 [简体中文](README.md) | **English**
 
-![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B-0e0f12?style=flat-square&logo=apple&logoColor=e3bb7d)
+![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0e0f12?style=flat-square&logo=apple&logoColor=e3bb7d)
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0e0f12?style=flat-square&logo=rust&logoColor=e3bb7d)
 ![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0e0f12?style=flat-square&labelColor=0e0f12&color=94651f)
 ![License MIT](https://img.shields.io/badge/License-MIT-0e0f12?style=flat-square&color=94651f)
@@ -115,10 +115,9 @@ Native `NSStatusItem` menu bar icon and floating popover — check live throughp
 
 ## Download & Install
 
-Prebuilt macOS releases (with the matching `meow` core binary bundled and `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/xxxxzb/meow-desktop/releases):
+Prebuilt Apple Silicon macOS releases (with the `arm64` `meow` core binary bundled and `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/xxxxzb/meow-desktop/releases):
 
-- **Apple Silicon (M1/M2/M3/M4)**: `Meow-<version>-macos-arm64.dmg` (or `.zip`)
-- **Intel Mac**: `Meow-<version>-macos-x86_64.dmg` (or `.zip`)
+- **Apple Silicon (M1 or later)**: `Meow-<version>-macos-arm64.dmg` (or `.zip`)
 
 Open the `.dmg` and drag **Meow.app** into `Applications`.
 
@@ -149,7 +148,7 @@ Open the `.dmg` and drag **Meow.app** into `Applications`.
 
 ### Prerequisites
 
-- **OS**: macOS 13.0+ (Apple Silicon or Intel)
+- **OS**: macOS 13.0+ (Apple Silicon only)
 - **Toolchain**: Rust `stable` (pinned via [rust-toolchain.toml](rust-toolchain.toml)) and Xcode Command Line Tools
 - **Proxy core**: `meow` (`>= 0.30` from [meow-rs](https://github.com/meow-rs/meow-rs)) on `PATH` or pointed to by `MEOW_CORE_BINARY`
 

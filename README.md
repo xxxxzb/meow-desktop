@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README_EN.md)
 
-![macOS 13+](https://img.shields.io/badge/macOS-13.0%2B-0e0f12?style=flat-square&logo=apple&logoColor=e3bb7d)
+![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0e0f12?style=flat-square&logo=apple&logoColor=e3bb7d)
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0e0f12?style=flat-square&logo=rust&logoColor=e3bb7d)
 ![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0e0f12?style=flat-square&labelColor=0e0f12&color=94651f)
 ![License MIT](https://img.shields.io/badge/License-MIT-0e0f12?style=flat-square&color=94651f)
@@ -115,10 +115,9 @@
 
 ## 下载与安装
 
-发布版本可从 [GitHub Releases](https://github.com/xxxxzb/meow-desktop/releases) 获取（已内置对应架构的 `meow` 内核二进制与 `SHA256SUMS.txt` 校验文件）：
+发布版本可从 [GitHub Releases](https://github.com/xxxxzb/meow-desktop/releases) 获取（仅支持 Apple Silicon，已内置 `arm64` 架构的 `meow` 内核二进制与 `SHA256SUMS.txt` 校验文件）：
 
-- **Apple Silicon（M1/M2/M3/M4）**：下载 `Meow-<version>-macos-arm64.dmg`（或 `.zip`）
-- **Intel Mac**：下载 `Meow-<version>-macos-x86_64.dmg`（或 `.zip`）
+- **Apple Silicon（M1 及更新机型）**：下载 `Meow-<version>-macos-arm64.dmg`（或 `.zip`）
 
 打开 `.dmg` 后将 **Meow.app** 拖入 `Applications` 即可使用。
 
@@ -149,7 +148,7 @@
 
 ### 前置条件
 
-- **操作系统**：macOS 13.0+（Apple Silicon 或 Intel）
+- **操作系统**：macOS 13.0+（仅支持 Apple Silicon / M 系列芯片）
 - **工具链**：Rust `stable`（仓库已包含 [rust-toolchain.toml](rust-toolchain.toml)，`rustup` 会自动配置）与 Xcode Command Line Tools
 - **代理内核**：已安装 `meow`（`>= 0.30`，来自 [meow-rs](https://github.com/meow-rs/meow-rs)），位于 `PATH` 下或通过 `MEOW_CORE_BINARY` 指定
 

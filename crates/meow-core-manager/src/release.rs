@@ -197,18 +197,17 @@ impl ReleaseClient {
 
 #[must_use]
 pub fn current_target_triple() -> &'static str {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "aarch64-apple-darwin"
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        "x86_64-apple-darwin"
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "x86_64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "aarch64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "x86_64-pc-windows-msvc"
-    } else {
-        "unknown"
+    target_triple_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[must_use]
+fn target_triple_for(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        _ => "unknown",
     }
 }
 
@@ -218,9 +217,18 @@ mod tests {
     use meow_desktop_model::CompatibilityStatus;
 
     #[test]
-    fn target_triple_is_known_on_mac() {
-        let t = current_target_triple();
-        assert_ne!(t, "unknown");
+    fn target_triple_supports_apple_silicon_and_rejects_intel_mac() {
+        assert_eq!(
+            target_triple_for("macos", "aarch64"),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(target_triple_for("macos", "x86_64"), "unknown");
+
+        let current = current_target_triple();
+        assert_ne!(current, "unknown");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(current, "aarch64-apple-darwin");
+
         assert_eq!(
             CoreVersion::new(0, 30, 0).compatibility(),
             CompatibilityStatus::Supported

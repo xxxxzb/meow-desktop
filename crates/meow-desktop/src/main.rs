@@ -1,6 +1,11 @@
 //! Meow desktop executable: wires the Tokio backend actor, live `meow` core supervisor,
 //! platform services, and the Rune GUI without directly depending on `rune`.
 
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+compile_error!(
+    "Meow Desktop only supports Apple Silicon macOS (aarch64-apple-darwin); Intel Mac (x86_64) is not supported."
+);
+
 mod backend;
 
 use std::ffi::OsStr;

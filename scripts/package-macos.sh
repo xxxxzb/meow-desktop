@@ -18,7 +18,7 @@ DO_OPEN=0
 DO_DMG=0
 DO_ZIP=0
 VERSION_OVERRIDE=""
-ARCH_LABEL="$(uname -m)"
+ARCH_LABEL="arm64"
 BUNDLE_CORE=1
 CORE_OVERRIDE="${MEOW_CORE_BINARY:-}"
 SIGN_ID="${MEOW_CODESIGN_IDENTITY:--}"
@@ -27,8 +27,8 @@ usage() {
   cat <<'EOF'
 Usage: scripts/package-macos.sh [options]
 
-Build Meow.app for macOS, bundle the meow core binary and app icon, ad-hoc sign it,
-and install to /Applications/Meow.app by default.
+Build Meow.app for Apple Silicon macOS (arm64), bundle the meow core binary and
+app icon, ad-hoc sign it, and install to /Applications/Meow.app by default.
 
 Options:
   --debug              Build debug binary instead of release (faster local iteration)
@@ -37,7 +37,7 @@ Options:
   --dmg                Also build a drag-to-Applications .dmg + .sha256 under dist/
   --zip                Also build a signed .zip archive + .sha256 under dist/
   --version <ver>      Override version label used in bundle & archive filenames
-  --arch <arch>        Override architecture label in archive filenames (default: uname -m)
+  --arch <arch>        Architecture label in archive filenames (only "arm64" is supported)
   --core <path>        Explicit path to the meow core binary to bundle
   --no-core            Skip bundling the meow core binary into Resources/core/meow
   --sign <identity>    codesign identity (default: "-", ad-hoc)
@@ -114,6 +114,17 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+HOST_ARCH="$(uname -m)"
+if [[ "$HOST_ARCH" != "arm64" ]]; then
+  echo "error: Meow Desktop only supports Apple Silicon macOS (arm64); Intel Mac (${HOST_ARCH}) is not supported" >&2
+  exit 1
+fi
+
+if [[ "$ARCH_LABEL" != "arm64" ]]; then
+  echo "error: unsupported --arch '${ARCH_LABEL}'; Meow Desktop only supports Apple Silicon (arm64)" >&2
+  exit 2
+fi
+
 if [[ -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
   export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 fi
@@ -154,6 +165,13 @@ if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   if [[ -z "$CORE_BIN" || ! -f "$CORE_BIN" ]]; then
     echo "error: meow core binary not found; pass --core <path> or --no-core" >&2
     exit 1
+  fi
+  if command -v lipo >/dev/null 2>&1; then
+    CORE_ARCHS="$(lipo -archs "$CORE_BIN" 2>/dev/null || true)"
+    if [[ -n "$CORE_ARCHS" && " ${CORE_ARCHS} " != *" arm64 "* ]]; then
+      echo "error: meow core binary at ${CORE_BIN} has archs '${CORE_ARCHS}', expected arm64" >&2
+      exit 1
+    fi
   fi
   CORE_VER="$("$CORE_BIN" -v 2>/dev/null | head -n 1 || echo "unknown")"
 fi

@@ -1137,6 +1137,9 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
                 "v0.3.0",
                 "--assets-dir",
                 assets_dir.to_str().unwrap(),
+                "--arches",
+                "arm64",
+                "--require-all-arches",
                 "--output",
                 manifest_out.to_str().unwrap(),
             ])
@@ -1153,6 +1156,11 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
 
         let manifest: UpdateManifest =
             serde_json::from_slice(&fs::read(&manifest_out).unwrap()).expect("parse manifest json");
+        assert_eq!(
+            manifest.platforms.keys().cloned().collect::<Vec<_>>(),
+            vec!["macos-arm64".to_string()],
+            "{case_name}: arm64-only release manifest must contain only macos-arm64"
+        );
         let validated =
             validate_manifest_for_arch(&manifest, "arm64", UrlPolicy::ProductionGithubOnly)
                 .expect("Rust manifest validation accepts Python generator output");
@@ -1182,7 +1190,117 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
         }
     }
 
-    // 5. Invalid prerelease semver (`v0.3.0-rc..1`) MUST be rejected with non-zero exit & no output file.
+    // 5. Default `--arches` matches arm64-only `--require-all-arches`; missing required `arm64`
+    //    archive, missing multi-arch archive, and invalid `--arches` MUST fail cleanly without writing output.
+    let default_arch_out = tmp.path().join("manifest-default-arches.json");
+    let default_arch_out_res = Command::new("/usr/bin/python3")
+        .arg(&script)
+        .args([
+            "--version",
+            "v0.3.0",
+            "--assets-dir",
+            assets_dir.to_str().unwrap(),
+            "--require-all-arches",
+            "--output",
+            default_arch_out.to_str().unwrap(),
+        ])
+        .env("PATH", "/usr/bin:/bin")
+        .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+        .env("MEOW_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
+        .output()
+        .expect("run manifest generator with default arches");
+    assert!(
+        default_arch_out_res.status.success(),
+        "default --arches with --require-all-arches must succeed for arm64-only assets: {}",
+        String::from_utf8_lossy(&default_arch_out_res.stderr)
+    );
+    assert!(default_arch_out.is_file());
+
+    let empty_assets_dir = tmp.path().join("empty-assets");
+    fs::create_dir_all(&empty_assets_dir).unwrap();
+    let missing_arm64_out = tmp.path().join("missing-arm64-manifest.json");
+    let missing_arm64 = Command::new("/usr/bin/python3")
+        .arg(&script)
+        .args([
+            "--version",
+            "v0.3.0",
+            "--assets-dir",
+            empty_assets_dir.to_str().unwrap(),
+            "--arches",
+            "arm64",
+            "--require-all-arches",
+            "--output",
+            missing_arm64_out.to_str().unwrap(),
+        ])
+        .env("PATH", "/usr/bin:/bin")
+        .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+        .env("MEOW_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
+        .output()
+        .expect("run manifest generator with missing arm64 zip");
+    assert!(
+        !missing_arm64.status.success(),
+        "--arches arm64 --require-all-arches must fail when arm64 zip is missing"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_arm64.stderr).contains("Meow-0.3.0-macos-arm64.zip"),
+        "missing arm64 stderr should name the missing asset: {}",
+        String::from_utf8_lossy(&missing_arm64.stderr)
+    );
+    assert!(
+        !missing_arm64_out.exists(),
+        "manifest must not be written when required arm64 zip is missing"
+    );
+
+    let missing_x86_out = tmp.path().join("missing-x86-manifest.json");
+    let missing_x86 = Command::new("/usr/bin/python3")
+        .arg(&script)
+        .args([
+            "--version",
+            "v0.3.0",
+            "--assets-dir",
+            assets_dir.to_str().unwrap(),
+            "--arches",
+            "arm64,x86_64",
+            "--require-all-arches",
+            "--output",
+            missing_x86_out.to_str().unwrap(),
+        ])
+        .env("PATH", "/usr/bin:/bin")
+        .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+        .env("MEOW_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
+        .output()
+        .expect("run manifest generator with multi-arch missing x86_64 zip");
+    assert!(
+        !missing_x86.status.success(),
+        "--arches arm64,x86_64 --require-all-arches must fail when x86_64 zip is missing"
+    );
+    assert!(!missing_x86_out.exists());
+
+    let bad_arch_out = tmp.path().join("bad-arch-manifest.json");
+    let bad_arch = Command::new("/usr/bin/python3")
+        .arg(&script)
+        .args([
+            "--version",
+            "v0.3.0",
+            "--assets-dir",
+            assets_dir.to_str().unwrap(),
+            "--arches",
+            "arm64,mips",
+            "--output",
+            bad_arch_out.to_str().unwrap(),
+        ])
+        .env("PATH", "/usr/bin:/bin")
+        .env("MEOW_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+        .env("MEOW_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
+        .output()
+        .expect("run manifest generator with unsupported arch");
+    assert!(
+        !bad_arch.status.success(),
+        "manifest generator must reject unsupported --arches value"
+    );
+    assert!(!bad_arch_out.exists());
+
+    // 6. Invalid prerelease semver (`v0.3.0-rc..1`) MUST be rejected with non-zero exit & no output file.
     let bad_manifest_out = tmp.path().join("bad-semver-manifest.json");
     let bad_status = Command::new("/usr/bin/python3")
         .arg(&script)

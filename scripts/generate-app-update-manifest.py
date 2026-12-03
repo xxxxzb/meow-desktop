@@ -26,6 +26,26 @@ SEMVER_RE = re.compile(
     r"(?:-(?:[0-9A-Za-z-]+)(?:\.[0-9A-Za-z-]+)*)?$"
 )
 SUPPORTED_ARCHES = ("arm64", "x86_64")
+DEFAULT_ARCHES = "arm64"
+
+
+def parse_arches(raw: str) -> tuple[str, ...]:
+    if not raw.strip():
+        raise ValueError(
+            f"--arches must not be empty (expected comma-separated subset of {', '.join(SUPPORTED_ARCHES)})"
+        )
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(
+            f"invalid --arches value '{raw}' (expected comma-separated subset of {', '.join(SUPPORTED_ARCHES)})"
+        )
+    unknown = [arch for arch in parts if arch not in SUPPORTED_ARCHES]
+    if unknown:
+        raise ValueError(
+            f"unsupported architecture(s): {', '.join(unknown)} "
+            f"(expected comma-separated subset of {', '.join(SUPPORTED_ARCHES)})"
+        )
+    return tuple(dict.fromkeys(parts))
 
 # Pure-Python RFC 8032 Section 5.1 Ed25519 primitives (stdlib hashlib.sha512 only).
 _P = (1 << 255) - 19
@@ -254,12 +274,23 @@ def main() -> int:
     parser.add_argument("--public-key-file", default="")
     parser.add_argument("--published-at", default="")
     parser.add_argument("--notes", default="")
+    parser.add_argument(
+        "--arches",
+        default=DEFAULT_ARCHES,
+        help="Comma-separated macOS target architectures to include (default: arm64; valid: arm64, x86_64)",
+    )
     parser.add_argument("--require-all-arches", action="store_true")
     args = parser.parse_args()
 
     version = args.version.strip().removeprefix("v")
     if not SEMVER_RE.match(version):
         print(f"error: invalid semantic version: {args.version}", file=sys.stderr)
+        return 2
+
+    try:
+        target_arches = parse_arches(args.arches)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
         return 2
 
     if args.private_key_file:
@@ -308,7 +339,7 @@ def main() -> int:
     download_base = f"https://github.com/{args.repo}/releases/download/{release_tag}"
 
     platforms: dict[str, dict[str, object]] = {}
-    for arch in SUPPORTED_ARCHES:
+    for arch in target_arches:
         asset_name = f"Meow-{version}-macos-{arch}.zip"
         zip_path = assets_dir / asset_name
         if not zip_path.is_file():
@@ -334,7 +365,8 @@ def main() -> int:
 
     if not platforms:
         print(
-            f"error: no Meow-{version}-macos-<arch>.zip archives found in {assets_dir}",
+            f"error: no Meow-{version}-macos-<arch>.zip archives found in {assets_dir} "
+            f"for arches: {', '.join(target_arches)}",
             file=sys.stderr,
         )
         return 1

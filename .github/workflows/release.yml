@@ -155,6 +155,7 @@ jobs:
               --version "$VERSION" \
               --assets-dir release-assets \
               --repo "$GITHUB_REPOSITORY" \
+              --arches arm64 \
               --require-all-arches \
               --output release-assets/meow-desktop-update-manifest.json
           elif [[ "${ALLOW_SKIP_UPDATE_SIGNING}" == "true" ]]; then

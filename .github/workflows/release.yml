@@ -24,21 +24,13 @@ concurrency:
 
 jobs:
   build:
-    name: Package macOS (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-            meow_target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            arch: x86_64
-            meow_target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+    name: Package macOS (arm64)
+    runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
       MEOW_CORE_TAG: ${{ inputs.meow_core_tag || 'v0.30.0' }}
+      RELEASE_ARCH: arm64
+      MEOW_TARGET: aarch64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -62,14 +54,14 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: release-${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: release-${{ runner.os }}-arm64-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            release-${{ runner.os }}-${{ matrix.arch }}-cargo-
+            release-${{ runner.os }}-arm64-cargo-
 
       - name: Download and verify meow core binary
         run: |
           set -euo pipefail
-          ASSET="meow-${MEOW_CORE_TAG}-${{ matrix.meow_target }}.tar.gz"
+          ASSET="meow-${MEOW_CORE_TAG}-${MEOW_TARGET}.tar.gz"
           BASE_URL="https://github.com/meow-rs/meow-rs/releases/download/${MEOW_CORE_TAG}"
           mkdir -p "$RUNNER_TEMP/meow-core"
           curl -fsSL "${BASE_URL}/${ASSET}" -o "$RUNNER_TEMP/meow-core/${ASSET}"
@@ -100,14 +92,14 @@ jobs:
             --no-install \
             --core "$RUNNER_TEMP/meow-core/meow-bin" \
             --version "${{ steps.ver.outputs.version }}" \
-            --arch "${{ matrix.arch }}" \
+            --arch "${RELEASE_ARCH}" \
             --dmg \
             --zip
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: meow-macos-${{ matrix.arch }}
+          name: meow-macos-arm64
           path: |
             dist/Meow-*.dmg
             dist/Meow-*.dmg.sha256
@@ -127,8 +119,8 @@ jobs:
       - name: Download built artifacts
         uses: actions/download-artifact@v8
         with:
+          name: meow-macos-arm64
           path: release-assets
-          merge-multiple: true
 
       - name: Generate combined SHA256SUMS.txt
         run: |

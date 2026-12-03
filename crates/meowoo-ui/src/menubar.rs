@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use meowoo_model::format::{format_bytes, format_rate};
 use meowoo_model::{
-    AppState, AppUpdateStatus, OutboundMode, Page, SystemProxyState, ThemePreference, UiCommand,
+    AppState, AppUpdateStatus, HelperServiceState, OutboundMode, Page, SystemProxyState,
+    ThemePreference, TunStatus, UiCommand,
 };
 use rune::{Cursor, Cx, El, SystemMaterial, Tx, col, el, icon, row, text};
 
@@ -136,6 +137,7 @@ impl FlyoutTarget for PopoverState {
 enum TileVisualState {
     Off,
     Active,
+    Busy,
     Conflict,
 }
 
@@ -155,10 +157,16 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
     let (up_num, up_unit) = format_rate(app.current_up_bps);
 
     let other_ep = app.system_proxy.other_app_display();
+    let tun_warn = matches!(
+        app.tun_status,
+        TunStatus::BlockedByOther { .. } | TunStatus::HelperVersionMismatch { .. }
+    );
     let status_dot = el().size(6.0, 6.0).radius(3.0).fill(if taking_over {
         p.good
-    } else if other_ep.is_some() {
+    } else if other_ep.is_some() || tun_warn {
         p.warn
+    } else if app.tun_status.is_busy() || app.helper_service.is_busy() {
+        p.accent_fill
     } else {
         p.ink3
     });
@@ -166,6 +174,14 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         format!("正在接管流量 · {}模式", app.mode.label())
     } else if other_ep.is_some() {
         "系统代理由其他应用控制".into()
+    } else if matches!(app.tun_status, TunStatus::InstallingHelper) {
+        "正在安装 TUN 特权助手…".into()
+    } else if app.helper_service == HelperServiceState::Uninstalling {
+        "正在卸载 TUN 特权助手…".into()
+    } else if matches!(app.tun_status, TunStatus::HelperVersionMismatch { .. }) {
+        "特权助手版本不匹配 · 需升级修复".into()
+    } else if matches!(app.tun_status, TunStatus::BlockedByOther { .. }) {
+        "TUN 启动受阻 · 被其他服务占用".into()
     } else if app.core_status.is_running() {
         "未接管流量 · 代理已关闭".into()
     } else {
@@ -185,10 +201,18 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                 .child(text("Meowoo").font(sans(13.0, 600.0)).color(p.ink))
                 .child(
                     row()
+                        .w_full()
+                        .min_w(0.0)
                         .items_center()
                         .gap(6.0)
                         .child(status_dot)
-                        .child(text(status_text).font(sans(11.0, 400.0)).color(p.ink2)),
+                        .child(
+                            text(status_text)
+                                .font(sans(11.0, 400.0))
+                                .color(p.ink2)
+                                .truncate()
+                                .min_w(0.0),
+                        ),
                 ),
         )
         .child(
@@ -351,6 +375,23 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     .wrap(),
                 ),
         );
+    } else if let Some((notice_text, notice_color)) = tun_hero_notice(app, p) {
+        hero = hero.child(
+            col()
+                .key("mb-tun-notice")
+                .w_full()
+                .min_w(0.0)
+                .pt(12.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+                .child(
+                    text(notice_text)
+                        .font(sans(12.0, 400.0).lh(18.0))
+                        .color(notice_color)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
     } else {
         hero = hero.child(
             col()
@@ -379,10 +420,20 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             format!("端口 {}", app.active_mixed_port()),
         ),
     };
-    let tun_visual = if app.tun_status.is_active() {
-        TileVisualState::Active
-    } else {
-        TileVisualState::Off
+    let (tun_visual, tun_sub) = match &app.tun_status {
+        TunStatus::Running => (TileVisualState::Active, "已接管全部应用".into()),
+        TunStatus::InstallingHelper => (TileVisualState::Busy, "安装助手中…".into()),
+        TunStatus::BlockedByOther { .. } => (TileVisualState::Conflict, "被其他服务占用".into()),
+        TunStatus::HelperVersionMismatch { .. } => {
+            (TileVisualState::Conflict, "助手需升级修复".into())
+        }
+        TunStatus::Off if app.helper_service == HelperServiceState::Uninstalling => {
+            (TileVisualState::Busy, "卸载助手中…".into())
+        }
+        TunStatus::Off if app.helper_service.is_installed() => {
+            (TileVisualState::Off, "助手已就绪".into())
+        }
+        TunStatus::Off => (TileVisualState::Off, "接管全部应用".into()),
     };
 
     let tile = |key: &str,
@@ -394,6 +445,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         let on = visual == TileVisualState::Active;
         let (badge_bg, badge_fg, sub_color) = match visual {
             TileVisualState::Active => (p.accent_fill, p.accent_ink, p.ink3),
+            TileVisualState::Busy => (p.accent_soft, p.accent_text, p.accent_text),
             TileVisualState::Conflict => (p.warn_soft, p.warn_ink, p.warn_ink),
             TileVisualState::Off => (p.tag_bg, p.ink2, p.ink3),
         };
@@ -408,10 +460,10 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             .hover(p.pop_tile_hover)
             .border(
                 1.0,
-                if visual == TileVisualState::Conflict {
-                    p.warn.alpha(0.45)
-                } else {
-                    p.line2
+                match visual {
+                    TileVisualState::Conflict => p.warn.alpha(0.45),
+                    TileVisualState::Busy => p.accent_line,
+                    TileVisualState::Active | TileVisualState::Off => p.line2,
                 },
             )
             .cursor(Cursor::Pointer)
@@ -476,9 +528,14 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             "mb-tun",
             &icons::SHIELD,
             "TUN 模式",
-            "接管全部应用".into(),
+            tun_sub,
             tun_visual,
-            |st: &mut S| st.dispatch_command(UiCommand::ToggleTun),
+            |st: &mut S| {
+                let app = st.app_state();
+                if !app.tun_status.is_busy() && !app.helper_service.is_busy() {
+                    st.dispatch_command(UiCommand::ToggleTun);
+                }
+            },
         ));
 
     let takeover_banner = app.sysproxy_takeover.as_ref().map(|prompt| {
@@ -976,6 +1033,34 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         FlyoutSurface::ScenePreview => {
             card_el.shadow(18.0, 48.0, p.shadow_color(if p.dark { 0.65 } else { 0.24 }))
         }
+    }
+}
+
+fn tun_hero_notice(app: &AppState, p: Palette) -> Option<(String, rune::Color)> {
+    if app.helper_service == HelperServiceState::Uninstalling {
+        return Some((
+            "正在卸载 TUN 特权助手并平滑迁回普通用户态内核…".into(),
+            p.warn_ink,
+        ));
+    }
+    match &app.tun_status {
+        TunStatus::InstallingHelper => Some((
+            "正在通过 macOS 管理员授权安装特权助手（meowoo-helper），请在系统弹窗中确认。".into(),
+            p.accent_text,
+        )),
+        TunStatus::BlockedByOther { reason } => {
+            Some((format!("TUN 启动受阻：{reason}"), p.warn_ink))
+        }
+        TunStatus::HelperVersionMismatch {
+            installed,
+            expected,
+        } => Some((
+            format!(
+                "已安装的特权助手版本不匹配（v{installed} → v{expected}）。点击下方「TUN 模式」或在设置中升级修复。"
+            ),
+            p.warn_ink,
+        )),
+        TunStatus::Off | TunStatus::Running => None,
     }
 }
 

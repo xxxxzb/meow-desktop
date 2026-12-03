@@ -185,17 +185,23 @@ if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   CORE_VER="$("$CORE_BIN" -v 2>/dev/null | head -n 1 || echo "unknown")"
 fi
 
-echo "==> Building ${BIN_NAME} (${PROFILE})..."
+echo "==> Building ${BIN_NAME} and meowoo-helper (${PROFILE})..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME" -p meowoo-helper
   BIN_PATH="$ROOT_DIR/target/release/$BIN_NAME"
+  HELPER_BIN_PATH="$ROOT_DIR/target/release/meowoo-helper"
 else
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME" -p meowoo-helper
   BIN_PATH="$ROOT_DIR/target/debug/$BIN_NAME"
+  HELPER_BIN_PATH="$ROOT_DIR/target/debug/meowoo-helper"
 fi
 
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "error: built binary missing at $BIN_PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$HELPER_BIN_PATH" ]]; then
+  echo "error: built helper binary missing at $HELPER_BIN_PATH" >&2
   exit 1
 fi
 
@@ -237,6 +243,10 @@ cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 chmod 0755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 cp "$ICNS_PATH" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
+
+mkdir -p "$STAGE_APP/Contents/Resources/helper"
+cp -L "$HELPER_BIN_PATH" "$STAGE_APP/Contents/Resources/helper/meowoo-helper"
+chmod 0755 "$STAGE_APP/Contents/Resources/helper/meowoo-helper"
 
 if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   mkdir -p "$STAGE_APP/Contents/Resources/core"
@@ -285,7 +295,10 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+/usr/bin/plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
+
 echo "==> Code signing (${SIGN_ID})..."
+codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/helper/meowoo-helper"
 if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/core/meow"
 fi

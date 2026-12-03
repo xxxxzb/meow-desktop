@@ -5,6 +5,7 @@
 pub mod app_update;
 pub mod exit_ip;
 pub mod finder;
+pub mod helper;
 pub mod keychain;
 pub mod login_item;
 pub mod memory;

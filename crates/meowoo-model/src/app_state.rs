@@ -12,8 +12,8 @@ use crate::app_update_machine::AppUpdateStatus;
 use crate::core_machine::CoreStatus;
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::settings::{
-    AppSettings, SubscriptionKind, SubscriptionMeta, SystemProxyState, SystemProxyTakeoverPrompt,
-    TunStatus,
+    AppSettings, HelperServiceState, SubscriptionKind, SubscriptionMeta, SystemProxyState,
+    SystemProxyTakeoverPrompt, TunStatus,
 };
 use crate::types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
@@ -90,6 +90,8 @@ pub enum UiCommand {
     ToggleSystemProxy,
     ForceTakeoverSystemProxy,
     ToggleTun,
+    InstallHelper,
+    UninstallHelper,
     SelectProxy {
         group: String,
         node: String,
@@ -181,6 +183,7 @@ pub enum BackendEvent {
     SystemProxy(SystemProxyState),
     SystemProxyTakeoverRequired(SystemProxyTakeoverPrompt),
     Tun(TunStatus),
+    HelperService(HelperServiceState),
     ExitIp {
         ip: String,
         location: Option<String>,
@@ -212,6 +215,7 @@ pub struct AppState {
     pub system_proxy: SystemProxyState,
     pub sysproxy_takeover: Option<SystemProxyTakeoverPrompt>,
     pub tun_status: TunStatus,
+    pub helper_service: HelperServiceState,
     pub config_path_display: String,
 
     // Live traffic & memory
@@ -294,6 +298,7 @@ impl Default for AppState {
             system_proxy: SystemProxyState::Off,
             sysproxy_takeover: None,
             tun_status: TunStatus::Off,
+            helper_service: HelperServiceState::NotInstalled,
             config_path_display: "~/Library/Application Support/Meowoo/config.yaml".into(),
             current_down_bps: 0,
             current_up_bps: 0,
@@ -511,7 +516,28 @@ impl AppState {
                 self.sysproxy_takeover = Some(prompt);
             }
             BackendEvent::Tun(status) => {
+                match &status {
+                    TunStatus::InstallingHelper => {
+                        self.helper_service = HelperServiceState::Installing;
+                    }
+                    TunStatus::Running => {
+                        self.helper_service = HelperServiceState::Installed;
+                    }
+                    TunStatus::HelperVersionMismatch {
+                        installed,
+                        expected,
+                    } => {
+                        self.helper_service = HelperServiceState::VersionMismatch {
+                            installed: *installed,
+                            expected: *expected,
+                        };
+                    }
+                    TunStatus::Off | TunStatus::BlockedByOther { .. } => {}
+                }
                 self.tun_status = status;
+            }
+            BackendEvent::HelperService(state) => {
+                self.helper_service = state;
             }
             BackendEvent::ExitIp { ip, location } => {
                 self.exit_ip = Some(ip);

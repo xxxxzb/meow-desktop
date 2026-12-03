@@ -2,8 +2,9 @@
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsMode, LogLevel, Port, SubscriptionKind,
-    SystemProxyState, ThemePreference, ToastLevel, UiCommand, UpdateChannel,
+    AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsMode, HelperServiceState, LogLevel, Port,
+    SubscriptionKind, SystemProxyState, ThemePreference, ToastLevel, TunStatus, UiCommand,
+    UpdateChannel,
 };
 use rune::{Cursor, El, col, el, icon, row, text, text_input};
 
@@ -663,8 +664,237 @@ fn system_proxy_row(s: &UiState, p: Palette) -> El {
         }))
 }
 
-fn network_section(s: &UiState, p: Palette) -> El {
+fn tun_row(s: &UiState, p: Palette) -> El {
     let tun_on = s.app.tun_status.is_active();
+    let busy = s.app.tun_status.is_busy() || s.app.helper_service.is_busy();
+
+    let mut title_row = row()
+        .items_center()
+        .gap(8.0)
+        .child(text("TUN 模式").font(sans(13.0, 500.0)).color(p.ink));
+
+    let (badge, subtitle_text, subtitle_color) = match &s.app.tun_status {
+        TunStatus::Off => {
+            if s.app.helper_service == HelperServiceState::Uninstalling {
+                (
+                    Some(pill("卸载中…", p.warn_ink, p.warn_soft, false)),
+                    "正在卸载特权助手并平滑迁回普通用户态内核…".to_string(),
+                    p.ink2,
+                )
+            } else if s.app.helper_service.is_installed() || s.app.core_status.is_under_helper() {
+                (
+                    None,
+                    "接管所有应用与命令行流量 · 特权助手已就绪，开关 TUN 仅热重载配置且不中断连接"
+                        .to_string(),
+                    p.ink3,
+                )
+            } else {
+                (
+                    None,
+                    "接管所有应用的流量，包括不认系统代理的命令行工具（首次开启需管理员授权安装特权助手）"
+                        .to_string(),
+                    p.ink3,
+                )
+            }
+        }
+        TunStatus::InstallingHelper => (
+            Some(pill("安装助手中…", p.accent_text, p.accent_soft, false)),
+            "正在通过 macOS 管理员授权安装特权助手（meowoo-helper），请在系统弹窗中确认…"
+                .to_string(),
+            p.ink2,
+        ),
+        TunStatus::Running => (
+            Some(pill("已开启", p.good_ink, p.good_soft, false)),
+            "正在接管全部应用与命令行流量 · 内核由特权助手托管，关闭或退出时自动恢复路由与 DNS"
+                .to_string(),
+            p.ink2,
+        ),
+        TunStatus::BlockedByOther { reason } => (
+            Some(pill("被占用", p.warn_ink, p.warn_soft, false)),
+            format!("TUN 启动受阻：{reason}"),
+            p.warn_ink,
+        ),
+        TunStatus::HelperVersionMismatch {
+            installed,
+            expected,
+        } => (
+            Some(pill("版本不匹配", p.warn_ink, p.warn_soft, false)),
+            format!(
+                "已安装的特权助手协议版本为 v{installed}，当前客户端需要 v{expected}，请点击下方「升级修复」"
+            ),
+            p.warn_ink,
+        ),
+    };
+
+    if let Some(badge_el) = badge {
+        title_row = title_row.child(el().key("set-tun-status-badge").child(badge_el));
+    }
+
+    let subtitle_el = el().key("set-tun-status-detail").w_full().min_w(0.0).child(
+        text(subtitle_text)
+            .font(sans(12.0, 400.0).lh(17.0))
+            .color(subtitle_color)
+            .w_full()
+            .min_w(0.0)
+            .wrap(),
+    );
+
+    let control = switch_control("set-tun", tun_on, false, p, move |st| {
+        if !busy {
+            st.dispatch(UiCommand::ToggleTun);
+        }
+    });
+
+    row()
+        .key("set-tun-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(title_row)
+                .child(subtitle_el),
+        )
+        .child(control)
+}
+
+fn helper_service_row(s: &UiState, p: Palette) -> El {
+    let under_helper = s.app.core_status.is_under_helper();
+    let effective_state = match &s.app.tun_status {
+        TunStatus::InstallingHelper => HelperServiceState::Installing,
+        TunStatus::HelperVersionMismatch {
+            installed,
+            expected,
+        } => HelperServiceState::VersionMismatch {
+            installed: *installed,
+            expected: *expected,
+        },
+        _ => s.app.helper_service,
+    };
+
+    let (badge_el, status_text, status_color, actions_el) = match effective_state {
+        HelperServiceState::NotInstalled => (
+            tag("未安装", p),
+            "作为 macOS LaunchDaemon 托管 TUN 与内核；仅在安装或卸载时请求一次系统授权，日常绝不调用 sudo"
+                .to_string(),
+            p.ink3,
+            button_tonal("set-helper-install", None, "安装特权助手", p, |st| {
+                st.dispatch(UiCommand::InstallHelper);
+            }),
+        ),
+        HelperServiceState::Installing => (
+            pill("安装中…", p.accent_text, p.accent_soft, false),
+            "正在配置 root:wheel LaunchDaemon 并校验特权助手协议…".to_string(),
+            p.ink2,
+            el().key("set-helper-busy").child(tag("正在安装…", p)),
+        ),
+        HelperServiceState::Installed => {
+            let (badge_label, detail) = if under_helper {
+                (
+                    "已安装 · 托管内核",
+                    "meow 内核当前统一由特权助手托管；卸载后将清理系统服务并平滑迁回普通用户态内核",
+                )
+            } else {
+                (
+                    "已安装",
+                    "特权助手已就绪；开启 TUN 模式后内核将由特权助手托管",
+                )
+            };
+            (
+                pill(badge_label, p.good_ink, p.good_soft, false),
+                detail.to_string(),
+                p.ink3,
+                button_ghost(
+                    "set-helper-uninstall",
+                    None,
+                    "卸载特权助手",
+                    false,
+                    true,
+                    p,
+                    |st| st.dispatch(UiCommand::UninstallHelper),
+                ),
+            )
+        }
+        HelperServiceState::Uninstalling => (
+            pill("卸载中…", p.warn_ink, p.warn_soft, false),
+            "正在移除 LaunchDaemon、清理套接字与数据目录，并将内核平滑迁回普通模式…".to_string(),
+            p.ink2,
+            el().key("set-helper-busy").child(tag("正在卸载…", p)),
+        ),
+        HelperServiceState::VersionMismatch {
+            installed,
+            expected,
+        } => (
+            pill(format!("v{installed} → v{expected}"), p.warn_ink, p.warn_soft, false),
+            format!(
+                "检测到已安装的特权助手协议为 v{installed}（需要 v{expected}），建议一键升级修复以恢复 TUN 托管"
+            ),
+            p.warn_ink,
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(button_primary(
+                    "set-helper-repair",
+                    None,
+                    "升级修复",
+                    p,
+                    |st| st.dispatch(UiCommand::InstallHelper),
+                ))
+                .child(button_ghost(
+                    "set-helper-uninstall",
+                    None,
+                    "卸载",
+                    false,
+                    true,
+                    p,
+                    |st| st.dispatch(UiCommand::UninstallHelper),
+                )),
+        ),
+    };
+
+    let title_row = row()
+        .items_center()
+        .gap(8.0)
+        .child(text("特权助手").font(sans(13.0, 500.0)).color(p.ink))
+        .child(el().key("set-helper-badge").child(badge_el));
+
+    let subtitle_el = el().key("set-helper-status").w_full().min_w(0.0).child(
+        text(status_text)
+            .font(sans(12.0, 400.0).lh(17.0))
+            .color(status_color)
+            .w_full()
+            .min_w(0.0)
+            .wrap(),
+    );
+
+    row()
+        .key("set-helper-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(title_row)
+                .child(subtitle_el),
+        )
+        .child(actions_el)
+}
+
+fn network_section(s: &UiState, p: Palette) -> El {
     let lan_on = s.app.settings.allow_lan;
 
     let port_field = row().items_center().gap(8.0).child(
@@ -691,15 +921,8 @@ fn network_section(s: &UiState, p: Palette) -> El {
     let body = card(p)
         .w_full()
         .child(system_proxy_row(s, p))
-        .child(setting_row(
-            "TUN 模式",
-            "接管所有应用的流量，包括不认系统代理的命令行工具",
-            switch_control("set-tun", tun_on, false, p, |st| {
-                st.dispatch(UiCommand::ToggleTun);
-            }),
-            false,
-            p,
-        ))
+        .child(tun_row(s, p))
+        .child(helper_service_row(s, p))
         .child(setting_row(
             "代理端口",
             "HTTP 与 SOCKS5 共用（回车应用）",

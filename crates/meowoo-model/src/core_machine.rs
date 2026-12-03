@@ -70,6 +70,25 @@ impl CoreStatus {
     }
 
     #[must_use]
+    pub fn is_under_helper(&self) -> bool {
+        matches!(
+            self,
+            Self::Running {
+                under_helper: true,
+                ..
+            }
+        )
+    }
+
+    #[must_use]
+    pub fn running_pid(&self) -> Option<u32> {
+        match self {
+            Self::Running { pid, .. } => *pid,
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn running_version(&self) -> Option<&str> {
         match self {
             Self::Running { version, .. } => Some(version.as_str()),
@@ -139,6 +158,14 @@ pub enum CoreEvent {
     },
     RollbackFailed {
         reason: String,
+    },
+    /// Running core ownership migrated cleanly between user-mode `ManagedCore` and privileged
+    /// `meowoo-helper` (or restarted on a new port under the active supervisor).
+    SupervisionTransferred {
+        version: String,
+        pid: Option<u32>,
+        started_at_unix: u64,
+        under_helper: bool,
     },
 }
 
@@ -378,10 +405,28 @@ impl CoreMachine {
                     detail: reason,
                 }]
             }
+            (
+                CoreStatus::Running { .. },
+                CoreEvent::SupervisionTransferred {
+                    version,
+                    pid,
+                    started_at_unix,
+                    under_helper,
+                },
+            ) => {
+                self.status = CoreStatus::Running {
+                    version,
+                    pid,
+                    started_at_unix,
+                    under_helper,
+                };
+                vec![CoreEffect::ConnectStreams]
+            }
             (_, CoreEvent::StopRequested) => {
                 if self.status == CoreStatus::Stopped {
                     Vec::new()
                 } else {
+                    self.pre_upgrade_running = None;
                     self.status = CoreStatus::Stopped;
                     vec![CoreEffect::DisconnectStreams, CoreEffect::StopCore]
                 }
@@ -556,5 +601,57 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn supervision_transfer_updates_under_helper_and_upgrade_abort_preserves_it() {
+        let mut m = CoreMachine::new();
+        m.step(CoreEvent::StartRequested);
+        m.step(CoreEvent::HealthCheckPassed {
+            version: "0.30.0".into(),
+            pid: Some(42),
+            started_at_unix: 100,
+            under_helper: false,
+        });
+        assert!(!m.status.is_under_helper());
+
+        // Transfer from user-mode ManagedCore -> privileged helper
+        let fx = m.step(CoreEvent::SupervisionTransferred {
+            version: "0.30.0".into(),
+            pid: Some(88),
+            started_at_unix: 200,
+            under_helper: true,
+        });
+        assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
+        assert!(m.status.is_under_helper());
+        assert_eq!(m.status.running_pid(), Some(88));
+
+        // Pre-swap upgrade abort must preserve under_helper == true
+        m.step(CoreEvent::UpgradeRequested {
+            target_version: "0.31.0".into(),
+        });
+        m.step(CoreEvent::UpgradeAborted {
+            reason: "network error".into(),
+        });
+        assert_eq!(
+            m.status,
+            CoreStatus::Running {
+                version: "0.30.0".into(),
+                pid: Some(88),
+                started_at_unix: 200,
+                under_helper: true,
+            }
+        );
+
+        // Migrate back to user-mode ManagedCore on helper uninstall
+        let fx = m.step(CoreEvent::SupervisionTransferred {
+            version: "0.30.0".into(),
+            pid: Some(99),
+            started_at_unix: 300,
+            under_helper: false,
+        });
+        assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
+        assert!(!m.status.is_under_helper());
+        assert_eq!(m.status.running_pid(), Some(99));
     }
 }

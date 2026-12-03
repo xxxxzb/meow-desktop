@@ -68,6 +68,30 @@ mod lifecycle_tests {
         assert!(!dirs.pid_file.exists());
     }
 
+    #[tokio::test]
+    async fn generated_tun_config_passes_real_meow_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping tun config validation test: no meow binary installed");
+            return;
+        };
+
+        let settings = AppSettings {
+            mixed_port: free_port(),
+            ..AppSettings::default()
+        };
+        let tun_yaml = build_runtime_config(&settings, OutboundMode::Rule, true, None).unwrap();
+        atomic_write_private(&dirs.config_yaml, tun_yaml.as_bytes()).unwrap();
+
+        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
+            .await
+            .expect("generated TUN config must pass real `meow -t` validation");
+    }
+
     #[test]
     fn bundled_binary_resolution_prefers_current_pointer_over_bundled() {
         let tmp = tempfile::tempdir().unwrap();

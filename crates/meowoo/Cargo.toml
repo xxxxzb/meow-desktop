@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 meowoo-model = { workspace = true }
+meowoo-helper-proto = { workspace = true }
 meowoo-core-client = { workspace = true }
 meowoo-core-manager = { workspace = true }
 meowoo-platform = { workspace = true }

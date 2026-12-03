@@ -27,7 +27,7 @@ pub use app_update_machine::{
 };
 pub use core_machine::{CoreEffect, CoreEvent, CoreMachine, CoreStatus, UpgradeStage};
 pub use settings::{
-    AppSettings, PAC_AUTO_CONFIG_ENDPOINT, SubscriptionKind, SubscriptionMeta,
+    AppSettings, HelperServiceState, PAC_AUTO_CONFIG_ENDPOINT, SubscriptionKind, SubscriptionMeta,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
 };
 pub use types::{

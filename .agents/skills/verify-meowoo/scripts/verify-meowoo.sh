@@ -283,6 +283,12 @@ cmd_live_backend() {
     echo "=== cargo test -p meowoo-core-manager --test lifecycle -- --nocapture ==="
     cargo test -p meowoo-core-manager --test lifecycle -- --nocapture
     echo ""
+    echo "=== cargo test -p meowoo-platform helper:: -- --nocapture ==="
+    cargo test -p meowoo-platform helper:: -- --nocapture
+    echo ""
+    echo "=== cargo test -p meowoo-helper -- --nocapture ==="
+    cargo test -p meowoo-helper -- --nocapture
+    echo ""
     echo "=== cargo test -p meowoo backend::tests::live_backend_ -- --nocapture ==="
     cargo test -p meowoo backend::tests::live_backend_ -- --nocapture
     echo ""

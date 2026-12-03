@@ -25,8 +25,35 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
     vec![
         ("StartRequested", CoreEvent::StartRequested),
         (
-            "HealthCheckPassed(v1)",
+            "HealthCheckPassed(v1,user)",
             CoreEvent::HealthCheckPassed {
+                version: "0.30.0".into(),
+                pid: Some(100),
+                started_at_unix: 1,
+                under_helper: false,
+            },
+        ),
+        (
+            "HealthCheckPassed(v1,helper)",
+            CoreEvent::HealthCheckPassed {
+                version: "0.30.0".into(),
+                pid: Some(150),
+                started_at_unix: 1,
+                under_helper: true,
+            },
+        ),
+        (
+            "SupervisionTransferred(helper)",
+            CoreEvent::SupervisionTransferred {
+                version: "0.30.0".into(),
+                pid: Some(150),
+                started_at_unix: 1,
+                under_helper: true,
+            },
+        ),
+        (
+            "SupervisionTransferred(user)",
+            CoreEvent::SupervisionTransferred {
                 version: "0.30.0".into(),
                 pid: Some(100),
                 started_at_unix: 1,
@@ -64,12 +91,21 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
             CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting),
         ),
         (
-            "UpgradeSucceeded(v2)",
+            "UpgradeSucceeded(v2,user)",
             CoreEvent::UpgradeSucceeded {
                 version: "0.31.0".into(),
                 pid: Some(200),
                 started_at_unix: 2,
                 under_helper: false,
+            },
+        ),
+        (
+            "UpgradeSucceeded(v2,helper)",
+            CoreEvent::UpgradeSucceeded {
+                version: "0.31.0".into(),
+                pid: Some(250),
+                started_at_unix: 2,
+                under_helper: true,
             },
         ),
         (
@@ -85,12 +121,21 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
             },
         ),
         (
-            "RollbackSucceeded(v1)",
+            "RollbackSucceeded(v1,user)",
             CoreEvent::RollbackSucceeded {
                 version: "0.30.0".into(),
                 pid: Some(101),
                 started_at_unix: 3,
                 under_helper: false,
+            },
+        ),
+        (
+            "RollbackSucceeded(v1,helper)",
+            CoreEvent::RollbackSucceeded {
+                version: "0.30.0".into(),
+                pid: Some(151),
+                started_at_unix: 3,
+                under_helper: true,
             },
         ),
         (
@@ -139,6 +184,7 @@ fn check_state_invariants(m: &CoreMachine, trace: &[&'static str]) {
 
 fn check_transition_invariants(
     before: &CoreStatus,
+    pre_upgrade_under_helper: Option<bool>,
     ev_name: &'static str,
     event: &CoreEvent,
     after: &CoreStatus,
@@ -197,13 +243,21 @@ fn check_transition_invariants(
         }
     }
 
-    // I5: Pre-swap UpgradeAborted restores Running with the same version and never disconnects/stops/spawns.
+    // I5: Pre-swap UpgradeAborted restores Running with the exact pre-upgrade version and
+    // `under_helper` ownership, and never disconnects/stops/spawns.
     if let (CoreStatus::Upgrading { from_version, .. }, CoreEvent::UpgradeAborted { .. }) =
         (before, event)
     {
         assert!(
-            matches!(after, CoreStatus::Running { version, .. } if version == from_version),
-            "I5 violated: UpgradeAborted did not restore Running({from_version}), got {after:?}\nTrace: {}",
+            matches!(
+                after,
+                CoreStatus::Running {
+                    version,
+                    under_helper,
+                    ..
+                } if version == from_version && Some(*under_helper) == pre_upgrade_under_helper
+            ),
+            "I5 violated: UpgradeAborted did not restore Running({from_version}, under_helper={pre_upgrade_under_helper:?}), got {after:?}\nTrace: {}",
             format_trace(trace)
         );
         for forbidden in [
@@ -218,6 +272,36 @@ fn check_transition_invariants(
                 format_trace(trace)
             );
         }
+    }
+
+    // Helper supervision transfer updates Running in place without spawning or stopping.
+    if let (
+        CoreStatus::Running { .. },
+        CoreEvent::SupervisionTransferred {
+            version,
+            under_helper,
+            ..
+        },
+    ) = (before, event)
+    {
+        assert!(
+            matches!(
+                after,
+                CoreStatus::Running {
+                    version: after_ver,
+                    under_helper: after_uh,
+                    ..
+                } if after_ver == version && after_uh == under_helper
+            ),
+            "SupervisionTransferred did not update Running ownership cleanly: got {after:?}\nTrace: {}",
+            format_trace(trace)
+        );
+        assert_eq!(
+            effects,
+            &[CoreEffect::ConnectStreams],
+            "SupervisionTransferred must only emit ConnectStreams (no spawn/stop), got {effects:?}\nTrace: {}",
+            format_trace(trace)
+        );
     }
 
     // I6: Post-swap UpgradeFailed transitions to RollingBack(from_version) and spawns previous core.
@@ -269,18 +353,19 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
     let init = CoreMachine::new();
     let init_key = state_key(&init);
 
-    let mut visited: BTreeMap<StateKey, (CoreMachine, Vec<&'static str>)> = BTreeMap::new();
+    let mut visited: BTreeMap<StateKey, (CoreMachine, Vec<&'static str>, Option<bool>)> =
+        BTreeMap::new();
     let mut adj: BTreeMap<StateKey, Vec<StateKey>> = BTreeMap::new();
     let mut queue = VecDeque::new();
 
     check_state_invariants(&init, &[]);
-    visited.insert(init_key.clone(), (init, Vec::new()));
+    visited.insert(init_key.clone(), (init, Vec::new(), None));
     queue.push_back(init_key);
 
     let mut transitions_checked: usize = 0;
 
     while let Some(cur_key) = queue.pop_front() {
-        let (cur_machine, cur_trace) = visited
+        let (cur_machine, cur_trace, cur_pre_uh) = visited
             .get(&cur_key)
             .cloned()
             .expect("queued key exists in visited");
@@ -296,6 +381,7 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
 
             check_transition_invariants(
                 &cur_machine.status,
+                cur_pre_uh,
                 ev_name,
                 ev,
                 &next.status,
@@ -304,26 +390,38 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
             );
             check_state_invariants(&next, &next_trace);
 
+            let next_pre_uh = match (&cur_machine.status, &next.status) {
+                (CoreStatus::Running { under_helper, .. }, CoreStatus::Upgrading { .. }) => {
+                    Some(*under_helper)
+                }
+                (_, CoreStatus::Upgrading { .. }) => cur_pre_uh,
+                _ => None,
+            };
+
             let nk = state_key(&next);
             next_keys.push(nk.clone());
             if !visited.contains_key(&nk) {
-                visited.insert(nk.clone(), (next, next_trace));
+                visited.insert(nk.clone(), (next, next_trace, next_pre_uh));
                 queue.push_back(nk);
             }
         }
         adj.insert(cur_key, next_keys);
     }
 
-    // Sanity: confirm state space is finite and covers all 7 CoreStatus variants.
+    // Sanity: confirm state space is finite and covers all 7 CoreStatus variants (both user & helper).
     assert!(
-        visited.len() >= 10 && visited.len() <= 500,
+        visited.len() >= 10 && visited.len() <= 1500,
         "unexpected reachable state count: {}",
         visited.len()
+    );
+    assert!(
+        visited.values().any(|(m, _, _)| m.status.is_under_helper()),
+        "expected reachable Running state with under_helper == true"
     );
 
     // I4: Bounded crash loop — from every Starting/Backoff state, repeated failure + BackoffElapsed
     // reaches GaveUp within at most 2 * MAX_CONSECUTIVE_FAILURES steps.
-    for (m, trace) in visited.values() {
+    for (m, trace, _) in visited.values() {
         if matches!(
             m.status,
             CoreStatus::Starting { .. } | CoreStatus::Backoff { .. }
@@ -359,7 +457,7 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
     }
     let mut can_reach_running: BTreeSet<StateKey> = BTreeSet::new();
     let mut rev_q = VecDeque::new();
-    for (k, (m, _)) in &visited {
+    for (k, (m, _, _)) in &visited {
         if m.status.is_running() {
             can_reach_running.insert(k.clone());
             rev_q.push_back(k.clone());
@@ -374,7 +472,7 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
             }
         }
     }
-    for (k, (m, trace)) in &visited {
+    for (k, (m, trace, _)) in &visited {
         assert!(
             can_reach_running.contains(k),
             "I8 violated: wedged state {:?} cannot reach Running\nTrace: {}",

@@ -10,6 +10,7 @@ base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+meowoo-helper-proto = { workspace = true }
 meowoo-model = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

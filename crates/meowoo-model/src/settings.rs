@@ -203,6 +203,37 @@ impl TunStatus {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Running)
     }
+
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::InstallingHelper)
+    }
+}
+
+/// Lifecycle state of the privileged macOS `meowoo-helper` LaunchDaemon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperServiceState {
+    #[default]
+    NotInstalled,
+    Installing,
+    Installed,
+    Uninstalling,
+    VersionMismatch {
+        installed: u32,
+        expected: u32,
+    },
+}
+
+impl HelperServiceState {
+    #[must_use]
+    pub fn is_installed(&self) -> bool {
+        matches!(self, Self::Installed)
+    }
+
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Installing | Self::Uninstalling)
+    }
 }
 
 #[cfg(test)]

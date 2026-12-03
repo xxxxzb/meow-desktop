@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use meowoo_model::format::format_rate_compact;
-use meowoo_model::{AppState, AppUpdateStatus};
+use meowoo_model::{AppState, AppUpdateStatus, HelperServiceState, TunStatus};
 
 use crate::theme::FLYOUT_WIDTH;
 
@@ -349,6 +349,54 @@ impl TrayMenuChecks {
         Self {
             system_proxy: app.system_proxy.is_ours(),
             tun: app.tun_status.is_active(),
+        }
+    }
+}
+
+/// Dynamic title, checkmark, and enabled state for the native tray menu's TUN entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayTunItem {
+    pub title: String,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
+impl TrayTunItem {
+    #[must_use]
+    pub fn from_status(status: &TunStatus, helper: HelperServiceState) -> Self {
+        if helper == HelperServiceState::Uninstalling {
+            return Self {
+                title: "正在卸载特权助手…".into(),
+                checked: false,
+                enabled: false,
+            };
+        }
+        match status {
+            TunStatus::Off => Self {
+                title: "TUN 模式".into(),
+                checked: false,
+                enabled: true,
+            },
+            TunStatus::InstallingHelper => Self {
+                title: "正在安装特权助手…".into(),
+                checked: false,
+                enabled: false,
+            },
+            TunStatus::Running => Self {
+                title: "TUN 模式".into(),
+                checked: true,
+                enabled: true,
+            },
+            TunStatus::BlockedByOther { .. } => Self {
+                title: "TUN 模式（被占用）".into(),
+                checked: false,
+                enabled: true,
+            },
+            TunStatus::HelperVersionMismatch { .. } => Self {
+                title: "TUN 模式（助手需修复）".into(),
+                checked: false,
+                enabled: true,
+            },
         }
     }
 }
@@ -1202,5 +1250,68 @@ mod tests {
         });
         assert_eq!(failed.title, "检查应用更新…");
         assert!(failed.enabled);
+    }
+
+    #[test]
+    fn tray_tun_item_and_status_bar_sync_all_tun_and_helper_states() {
+        let off = TrayTunItem::from_status(&TunStatus::Off, HelperServiceState::NotInstalled);
+        assert_eq!(off.title, "TUN 模式");
+        assert!(!off.checked);
+        assert!(off.enabled);
+
+        let installing =
+            TrayTunItem::from_status(&TunStatus::InstallingHelper, HelperServiceState::Installing);
+        assert_eq!(installing.title, "正在安装特权助手…");
+        assert!(!installing.checked);
+        assert!(!installing.enabled);
+
+        let uninstalling =
+            TrayTunItem::from_status(&TunStatus::Off, HelperServiceState::Uninstalling);
+        assert_eq!(uninstalling.title, "正在卸载特权助手…");
+        assert!(!uninstalling.checked);
+        assert!(!uninstalling.enabled);
+
+        let running = TrayTunItem::from_status(&TunStatus::Running, HelperServiceState::Installed);
+        assert_eq!(running.title, "TUN 模式");
+        assert!(running.checked);
+        assert!(running.enabled);
+
+        let blocked = TrayTunItem::from_status(
+            &TunStatus::BlockedByOther {
+                reason: "utun busy".into(),
+            },
+            HelperServiceState::Installed,
+        );
+        assert_eq!(blocked.title, "TUN 模式（被占用）");
+        assert!(!blocked.checked);
+        assert!(blocked.enabled);
+
+        let mismatch = TrayTunItem::from_status(
+            &TunStatus::HelperVersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+            HelperServiceState::VersionMismatch {
+                installed: 1,
+                expected: 2,
+            },
+        );
+        assert_eq!(mismatch.title, "TUN 模式（助手需修复）");
+        assert!(!mismatch.checked);
+        assert!(mismatch.enabled);
+
+        // TUN running alone (with system proxy off) must activate the status-bar speed readout.
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.system_proxy = SystemProxyState::Off;
+        app.tun_status = TunStatus::Running;
+        app.current_up_bps = 2048;
+        app.current_down_bps = 4096;
+        assert!(matches!(
+            StatusBarPresentation::from_app(&app),
+            StatusBarPresentation::Active { .. }
+        ));
+        let checks = TrayMenuChecks::from_app(&app);
+        assert!(!checks.system_proxy);
+        assert!(checks.tun);
     }
 }

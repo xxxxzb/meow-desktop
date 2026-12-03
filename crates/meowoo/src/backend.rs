@@ -7171,18 +7171,22 @@ exit 1
                 cmd.env(k, v);
             }
             let out = cmd.output().expect("spawn sentinel child test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "sentinel child '{mode}' failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                "sentinel child '{mode}' failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
                 out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                stdout.contains("test backend::tests::sysproxy_isolation_sentinel_child ... ok"),
+                "sentinel child '{mode}' did not execute expected test (possible filter mismatch):\nstdout:\n{stdout}"
             );
             std::fs::read_to_string(log_path).unwrap_or_default()
         };
 
-        // 1. Positive control (macOS): proves our sentinel intercepts `scutil` and `networksetup`
-        // when the production backend runs `disable_if_ours` against a matching host proxy port.
+        // 1. Positive control (macOS): proves our sentinel intercepts `scutil`, `plutil`, and
+        // `networksetup` when the production backend runs `disable_if_ours` against a matching port.
         #[cfg(target_os = "macos")]
         {
             let (ctrl_port, _) = pick_two_free_ports();
@@ -7193,6 +7197,10 @@ exit 1
                 "positive control did not intercept scutil: {calls:?}"
             );
             assert!(
+                calls.contains("plutil "),
+                "positive control did not intercept plutil: {calls:?}"
+            );
+            assert!(
                 calls.contains("networksetup -listallnetworkservices")
                     && calls.contains("networksetup -setwebproxystate Wi-Fi off"),
                 "positive control did not intercept destructive networksetup clear: {calls:?}"
@@ -7201,7 +7209,8 @@ exit 1
 
         // 2. Live-headless isolation: startup inspect, toggle, mixed-port rebind, 4s periodic
         // inspect, and shutdown cleanup (`disable_sysproxy_if_ours`) must make zero OS calls even
-        // when the simulated host system proxy points at the exact same port.
+        // when the simulated host system proxy points at the exact same port (and even if
+        // MEOWOO_NO_SYSPROXY=0 is explicitly set).
         let (port_a, port_b) = pick_two_free_ports();
         let data_dir_1 = tempfile::Builder::new()
             .prefix("mw1-")
@@ -7214,6 +7223,7 @@ exit 1
             port_b.get(),
             &[
                 ("MEOWOO_LIVE_HEADLESS", "1".into()),
+                ("MEOWOO_NO_SYSPROXY", "0".into()),
                 (
                     "MEOWOO_DATA_DIR",
                     data_dir_1.path().to_string_lossy().into_owned(),
@@ -7295,6 +7305,15 @@ exit 1
         .expect("valid port b");
 
         let is_headless = mode == "live_headless";
+        if is_headless {
+            // Also exercise `headless = false` so env lookup of `MEOWOO_LIVE_HEADLESS` (and its
+            // precedence over `MEOWOO_NO_SYSPROXY=0`) is locked down without short-circuiting.
+            let env_only_policy = meowoo_platform::resolve_system_proxy_policy_from_env(false);
+            assert!(
+                !env_only_policy.uses_host_os(),
+                "MEOWOO_LIVE_HEADLESS=1 must isolate even when headless=false: {env_only_policy:?}"
+            );
+        }
         let sysproxy_policy = meowoo_platform::resolve_system_proxy_policy_from_env(is_headless);
         assert!(
             !sysproxy_policy.uses_host_os(),
@@ -7304,6 +7323,11 @@ exit 1
         let dirs = AppDirs::from_root(data_dir);
         dirs.ensure_layout().expect("layout");
         let has_real_core = CoreStore::new(dirs.clone(), None).resolve_binary().is_ok();
+        if !has_real_core {
+            eprintln!(
+                "skipping real meow port-rebind & periodic-poll check in '{mode}': no meow binary installed"
+            );
+        }
         let settings = AppSettings {
             mixed_port: port_a,
             ..AppSettings::default()
@@ -7399,7 +7423,7 @@ exit 1
                     .expect("send port rebind");
                 // Wait for port rebind (`settle_for_port_change` -> 1st Ours(port_b)) AND at least
                 // one 4s periodic inspect (`request_periodic_inspect` -> 2nd Ours(port_b)).
-                let poll_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+                let poll_dl = tokio::time::Instant::now() + Duration::from_secs(15);
                 let mut port_b_synced = false;
                 let mut ours_b_events: usize = 0;
                 while tokio::time::Instant::now() < poll_dl {

@@ -1781,6 +1781,15 @@ mod tests {
             );
             assert!(prod.uses_host_os());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let invalid_utf8 = OsStr::from_bytes(&[0xff]);
+            assert_eq!(
+                resolve_system_proxy_policy(false, Some(invalid_utf8)),
+                SystemProxyPolicy::Production
+            );
+        }
         assert!(PolicySystemProxy::from_policy(&SystemProxyPolicy::Production).uses_host_os());
     }
 
@@ -1793,6 +1802,25 @@ mod tests {
         assert!(
             !mem.is_loopback_endpoint_alive("127.0.0.1", alive_port),
             "InMemorySystemProxy must never probe real host loopback sockets"
+        );
+
+        // Even when seeded with an external loopback endpoint whose port is actively listening on
+        // the host, InMemorySystemProxy never probes host sockets and treats it as non-blocking.
+        let seeded_svc =
+            SystemProxyService::new(InMemorySystemProxy::with_snapshot(OsProxySnapshot {
+                http: ProxyEndpoint {
+                    enabled: true,
+                    host: "127.0.0.1".into(),
+                    port: alive_port,
+                },
+                ..OsProxySnapshot::default()
+            }));
+        assert_eq!(
+            seeded_svc.enable(17890).unwrap(),
+            EnableSystemProxyOutcome::ReplacedStale {
+                state: SystemProxyState::Ours { port: 17890 },
+                stale_endpoint: format!("127.0.0.1:{alive_port}"),
+            }
         );
 
         let policy = SystemProxyPolicy::DisabledForIsolation {

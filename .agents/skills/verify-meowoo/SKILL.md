@@ -25,7 +25,7 @@ cargo build -p meowoo
 2. **Full-stack headless GUI + live `meow` core (`live-e2e`)**: setting `MEOWOO_LIVE_HEADLESS=1` together with an explicit isolated `MEOWOO_DATA_DIR` and ephemeral `MEOWOO_MIXED_PORT` and running with Rune's `--realtime` executes `on_ready`, spawns a real `meow` core in the disposable directory, feeds live `BackendEvent`s into the real Rune UI (`内核运行中`), replays UI interactions, captures `.png` + `.tree.json`, and tears down `meow.pid` and `controller.sock` cleanly on exit. (`MEOWOO_LIVE_HEADLESS=1` is refused if `MEOWOO_DATA_DIR` is missing.)
 3. **Isolated live-core backend tests (`live-backend`)**: `cargo test -p meowoo backend::tests::live_backend_` and `cargo test -p meowoo-core-manager --test lifecycle` create a disposable `tempfile::tempdir()` (`AppDirs::from_root`), validate generated YAML with real `meow -t`, spawn a real `meow` process on ephemeral loopback ports, exercise the Unix control socket, and shut down cleanly.
 
-**Live interactive window tip**: `MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev-manual cargo run -p meowoo` isolates single-instance lock (`app.meowoo.dev`), default port (`Port::DEV_MIXED`), and data directory (`MEOWOO_DATA_DIR`) when manually inspecting native AppKit windowing.
+**Live interactive window tip**: `MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev-manual cargo run -p meowoo` isolates single-instance lock (`app.meowoo.dev`), default port (`Port::DEV_MIXED`), host system proxy (`MEOWOO_NO_SYSPROXY=1`), and data directory (`MEOWOO_DATA_DIR`) when manually inspecting native AppKit windowing (omit `MEOWOO_NO_SYSPROXY=1` only when intentionally testing real macOS system proxy changes).
 
 ## Doctor
 

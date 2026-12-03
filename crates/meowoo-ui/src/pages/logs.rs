@@ -6,10 +6,35 @@ use rune::{El, ScrollSpec, col, el, row, text};
 use crate::icons;
 use crate::state::UiState;
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
-use crate::widgets::{button_ghost, button_tonal, card, search_box, seg_container, seg_item};
+use crate::widgets::{
+    TableEmptyReason, button_ghost, button_tonal, card, quoted_search_filter, search_box,
+    seg_container, seg_item, table_empty_state,
+};
+
+fn log_level_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "调试",
+        LogLevel::Info => "信息",
+        LogLevel::Warning => "警告",
+        LogLevel::Error => "错误",
+        LogLevel::Silent => "静默",
+    }
+}
 
 pub fn view(s: &UiState, p: Palette) -> El {
     let lv = s.app.log_level_filter;
+    let total_logs = s.app.logs.len();
+    let trimmed_search = s.app.log_search.trim();
+    let q = trimmed_search.to_ascii_lowercase();
+    let mut filter_parts = Vec::new();
+    if let Some(level) = lv {
+        filter_parts.push(log_level_label(level).into());
+    }
+    if !trimmed_search.is_empty() {
+        filter_parts.push(quoted_search_filter(trimmed_search));
+    }
+    let is_filtered = !filter_parts.is_empty();
+
     let level_seg = seg_container(
         "logs:level-seg",
         p,
@@ -32,7 +57,6 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ],
     );
 
-    let q = s.app.log_search.trim().to_ascii_lowercase();
     let filtered: Vec<_> = s
         .app
         .logs
@@ -45,6 +69,13 @@ pub fn view(s: &UiState, p: Palette) -> El {
             lv_ok && q_ok
         })
         .collect();
+    let filtered_count = filtered.len();
+
+    let count_label = if is_filtered && total_logs > 0 {
+        format!("匹配 {filtered_count} / {total_logs} 条 · 最新在上")
+    } else {
+        format!("显示 {total_logs} 条 · 最新在上")
+    };
 
     let tools = row()
         .w_full()
@@ -59,7 +90,8 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 .gap(12.0)
                 .child(level_seg)
                 .child(
-                    text(format!("显示 {} 条 · 最新在上", filtered.len()))
+                    text(count_label)
+                        .key("log-count-summary")
                         .font(sans(11.0, 400.0))
                         .color(p.ink3),
                 ),
@@ -102,12 +134,21 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let visible: Vec<_> = filtered.into_iter().take(150).collect();
     let row_count = visible.len();
     let rows: Vec<El> = if visible.is_empty() {
-        vec![
-            el().w_full()
-                .py(36.0)
-                .center()
-                .child(text("暂无日志输出").font(sans(13.0, 400.0)).color(p.ink3)),
-        ]
+        let reason = if total_logs == 0 {
+            TableEmptyReason::NoData("暂无日志输出")
+        } else {
+            TableEmptyReason::NoMatch {
+                total: total_logs,
+                item_noun: "日志",
+                filter_parts: &filter_parts,
+                clear_btn_key: "log-clear-filter",
+            }
+        };
+        vec![table_empty_state("log-empty-state", reason, p, |st| {
+            st.app.log_level_filter = None;
+            st.app.log_search.clear();
+            st.log_search_edit.clear();
+        })]
     } else {
         visible
             .into_iter()

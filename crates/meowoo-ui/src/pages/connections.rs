@@ -8,10 +8,48 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{DRAWER_WIDTH, LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
-    app_avatar, button_ghost, button_tonal, card, search_box, seg_container, seg_item,
+    TableEmptyReason, app_avatar, button_ghost, button_tonal, card, quoted_search_filter,
+    search_box, seg_container, seg_item, table_empty_state,
 };
 
 pub fn view(s: &UiState, p: Palette) -> El {
+    let total_conns = s.app.connections.connections.len();
+    let trimmed_search = s.app.conn_search.trim();
+    let query = trimmed_search.to_ascii_lowercase();
+    let mut filter_parts = Vec::new();
+    match s.app.conn_filter {
+        ConnectionFilter::All => {}
+        ConnectionFilter::Proxy => filter_parts.push("经代理".into()),
+        ConnectionFilter::Direct => filter_parts.push("直连".into()),
+    }
+    if !trimmed_search.is_empty() {
+        filter_parts.push(quoted_search_filter(trimmed_search));
+    }
+    let is_filtered = !filter_parts.is_empty();
+
+    let filtered: Vec<&ConnectionEntry> = s
+        .app
+        .connections
+        .connections
+        .iter()
+        .filter(|c| {
+            let mode_ok = match s.app.conn_filter {
+                ConnectionFilter::All => true,
+                ConnectionFilter::Proxy => !c.is_direct(),
+                ConnectionFilter::Direct => c.is_direct(),
+            };
+            let q_ok = query.is_empty()
+                || c.metadata
+                    .display_host()
+                    .to_ascii_lowercase()
+                    .contains(&query)
+                || c.metadata.process.to_ascii_lowercase().contains(&query)
+                || c.display_rule().to_ascii_lowercase().contains(&query);
+            mode_ok && q_ok
+        })
+        .collect();
+    let filtered_count = filtered.len();
+
     let filter_seg = seg_container(
         "connections:filter-seg",
         p,
@@ -40,22 +78,37 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ],
     );
 
+    let mut active_summary = row()
+        .key("cx-active-summary")
+        .items_center()
+        .gap(6.0)
+        .child(text("活跃").font(sans(12.0, 400.0)).color(p.ink3))
+        .child(
+            text(total_conns.to_string())
+                .key("cx-active-count")
+                .font(mono(12.0, 500.0))
+                .color(p.ink),
+        );
+    if is_filtered && total_conns > 0 {
+        active_summary = active_summary
+            .child(text("·").font(sans(12.0, 400.0)).color(p.ink3))
+            .child(text("匹配").font(sans(12.0, 400.0)).color(p.ink3))
+            .child(
+                text(filtered_count.to_string())
+                    .key("cx-filtered-count")
+                    .font(mono(12.0, 500.0))
+                    .color(if filtered_count == 0 {
+                        p.ink3
+                    } else {
+                        p.accent_text
+                    }),
+            );
+    }
+
     let summary = row()
         .items_center()
         .gap(18.0)
-        .child(
-            row()
-                .key("cx-active-summary")
-                .items_center()
-                .gap(6.0)
-                .child(text("活跃").font(sans(12.0, 400.0)).color(p.ink3))
-                .child(
-                    text(s.app.connections.connections.len().to_string())
-                        .key("cx-active-count")
-                        .font(mono(12.0, 500.0))
-                        .color(p.ink),
-                ),
-        )
+        .child(active_summary)
         .child(
             row()
                 .items_center()
@@ -135,29 +188,6 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 )),
         );
 
-    let query = s.app.conn_search.trim().to_ascii_lowercase();
-    let filtered: Vec<&ConnectionEntry> = s
-        .app
-        .connections
-        .connections
-        .iter()
-        .filter(|c| {
-            let mode_ok = match s.app.conn_filter {
-                ConnectionFilter::All => true,
-                ConnectionFilter::Proxy => !c.is_direct(),
-                ConnectionFilter::Direct => c.is_direct(),
-            };
-            let q_ok = query.is_empty()
-                || c.metadata
-                    .display_host()
-                    .to_ascii_lowercase()
-                    .contains(&query)
-                || c.metadata.process.to_ascii_lowercase().contains(&query)
-                || c.display_rule().to_ascii_lowercase().contains(&query);
-            mode_ok && q_ok
-        })
-        .collect();
-
     let header = row()
         .key("conn-table-header")
         .w_full()
@@ -205,13 +235,21 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let visible: Vec<&ConnectionEntry> = filtered.into_iter().take(120).collect();
     let row_count = visible.len();
     let rows: Vec<El> = if visible.is_empty() {
-        vec![
-            el().key("conn-empty-state")
-                .w_full()
-                .py(36.0)
-                .center()
-                .child(text("暂无活跃连接").font(sans(13.0, 400.0)).color(p.ink3)),
-        ]
+        let reason = if total_conns == 0 {
+            TableEmptyReason::NoData("暂无活跃连接")
+        } else {
+            TableEmptyReason::NoMatch {
+                total: total_conns,
+                item_noun: "活跃连接",
+                filter_parts: &filter_parts,
+                clear_btn_key: "cx-clear-filter",
+            }
+        };
+        vec![table_empty_state("conn-empty-state", reason, p, |st| {
+            st.app.conn_filter = ConnectionFilter::All;
+            st.app.conn_search.clear();
+            st.conn_search_edit.clear();
+        })]
     } else {
         visible
             .into_iter()

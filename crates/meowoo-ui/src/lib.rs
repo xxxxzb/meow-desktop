@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meowoo_model::{
-    AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, CoreStatus, HelperServiceState,
-    ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProxiesSnapshot, ProxyNode,
-    RegionCode, RegionFilter, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
-    ThemePreference, TunStatus, UiCommand,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, ConnectionFilter, CoreStatus,
+    HelperServiceState, LogLevel, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
+    ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyConflictKind,
+    SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TunStatus, UiCommand,
 };
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker,
@@ -149,6 +149,16 @@ static SCENES: &[SceneSpec] = &[
     ("connections-light", |s| {
         load_scene(s, Page::Connections, ThemePreference::Light, false)
     }),
+    ("connections-empty", |s| {
+        load_scene(s, Page::Connections, ThemePreference::Dark, false);
+        s.app.connections.connections.clear();
+    }),
+    ("connections-nomatch", |s| {
+        load_nomatch_connections_scene(s, ThemePreference::Dark)
+    }),
+    ("connections-nomatch-light", |s| {
+        load_nomatch_connections_scene(s, ThemePreference::Light)
+    }),
     ("drawer", |s| {
         load_scene(s, Page::Connections, ThemePreference::Dark, false);
         s.app.selected_conn_id = Some("c2".into());
@@ -162,6 +172,9 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("rules-light", |s| {
         load_scene(s, Page::Rules, ThemePreference::Light, false)
+    }),
+    ("rules-nomatch", |s| {
+        load_nomatch_rules_scene(s, ThemePreference::Dark)
     }),
     ("dns", |s| {
         load_scene(s, Page::Dns, ThemePreference::Dark, false)
@@ -177,6 +190,9 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("logs-light", |s| {
         load_scene(s, Page::Logs, ThemePreference::Light, false)
+    }),
+    ("logs-nomatch", |s| {
+        load_nomatch_logs_scene(s, ThemePreference::Dark)
     }),
     ("settings", |s| {
         load_scene(s, Page::Settings, ThemePreference::Dark, false)
@@ -705,6 +721,27 @@ fn load_nomatch_proxies_scene(s: &mut UiState, theme: ThemePreference) {
     s.app.proxy_region = RegionFilter::Region(RegionCode::Us);
     s.app.proxy_search = "东京".into();
     s.proxy_search_edit.replace_text("东京");
+}
+
+fn load_nomatch_connections_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Connections, theme, false);
+    s.app.conn_filter = ConnectionFilter::Direct;
+    s.app.conn_search = "chatgpt".into();
+    s.conn_search_edit.replace_text("chatgpt");
+}
+
+fn load_nomatch_rules_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Rules, theme, false);
+    s.app.rule_policy_filter = Some("OpenAI".into());
+    s.app.rule_search = "bilibili".into();
+    s.rule_search_edit.replace_text("bilibili");
+}
+
+fn load_nomatch_logs_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Logs, theme, false);
+    s.app.log_level_filter = Some(LogLevel::Error);
+    s.app.log_search = "不存在的关键词".into();
+    s.log_search_edit.replace_text("不存在的关键词");
 }
 
 /// Returns whether the process was launched in Rune headless tooling mode (`--snap`, `--tree`, etc.).

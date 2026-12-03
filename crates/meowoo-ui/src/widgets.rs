@@ -2,7 +2,7 @@
 //! signal meters, search boxes, buttons, and error toasts.
 
 use meowoo_model::ToastLevel;
-use rune::{Color, Cursor, El, Icon, Shadow, TextEdit, col, el, icon, row, text, text_input};
+use rune::{Color, Cursor, El, Icon, Shadow, Span, TextEdit, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::state::UiState;
@@ -480,6 +480,90 @@ pub fn search_box(
                 .border(1.0, p.line2)
                 .child(text("⌘F").font(mono(10.0, 400.0)).color(p.ink3)),
         )
+}
+
+/// Formats a trimmed search keyword in CJK corner quotes, capping very long queries so
+/// centered empty-state copy cannot overflow narrow viewports.
+#[must_use]
+pub fn quoted_search_filter(trimmed: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 36;
+    let mut chars = trimmed.chars();
+    let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("「{preview}…」")
+    } else {
+        format!("「{trimmed}」")
+    }
+}
+
+/// Distinguishes a genuinely empty table from an active filter/search yielding zero matches.
+pub enum TableEmptyReason<'a> {
+    /// Underlying collection is genuinely empty.
+    NoData(&'a str),
+    /// Underlying collection has `total` items, none matching `filter_parts`.
+    NoMatch {
+        total: usize,
+        item_noun: &'a str,
+        filter_parts: &'a [String],
+        clear_btn_key: &'static str,
+    },
+}
+
+/// Centered table empty state shared by Connections, Rules, and Logs, aligned with
+/// `proxies::nodes_empty_box` copy and reset action conventions.
+pub fn table_empty_state(
+    key: &'static str,
+    reason: TableEmptyReason<'_>,
+    p: Palette,
+    on_clear: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let content = match reason {
+        TableEmptyReason::NoData(empty_label) => col()
+            .items_center()
+            .child(text(empty_label).font(sans(13.0, 400.0)).color(p.ink3)),
+        TableEmptyReason::NoMatch {
+            total,
+            item_noun,
+            filter_parts,
+            clear_btn_key,
+        } => {
+            let headline = if filter_parts.is_empty() {
+                text(format!("没有符合当前筛选条件的{item_noun}"))
+                    .font(sans(13.0, 400.0))
+                    .color(p.ink3)
+            } else {
+                let what = filter_parts.join(" · ");
+                let prefix = "没有符合 ";
+                let full = format!("{prefix}{what} 的{item_noun}");
+                let highlight = Span::new(prefix.len(), prefix.len() + what.len())
+                    .weight(500.0)
+                    .color(p.ink2);
+                text(full)
+                    .font(sans(13.0, 400.0))
+                    .color(p.ink3)
+                    .spans(vec![highlight])
+            };
+
+            col()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    col().items_center().gap(4.0).child(headline).child(
+                        text(format!("当前共有 {total} 条{item_noun}"))
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3),
+                    ),
+                )
+                .child(button_tonal(clear_btn_key, None, "清除筛选", p, on_clear))
+        }
+    };
+
+    el().key(key)
+        .w_full()
+        .py(40.0)
+        .px(24.0)
+        .center()
+        .child(content)
 }
 
 /// Four-bar signal strength meter + colored latency readout (`<100ms` good, `<180ms` warn, else bad).

@@ -295,6 +295,7 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
     };
 
     card(p)
+        .key("dns-query-card")
         .grow(1.5)
         .min_w(0.0)
         .padding(20.0)
@@ -348,6 +349,7 @@ fn build_cache_card(s: &UiState, p: Palette) -> El {
     let val_color = if stats.is_some() { p.ink } else { p.ink3 };
 
     let mut content = card(p)
+        .key("dns-cache-card")
         .grow(1.0)
         .min_w(0.0)
         .padding(20.0)

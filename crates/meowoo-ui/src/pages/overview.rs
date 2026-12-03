@@ -217,6 +217,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .child(memory_stat_cell(s, p));
 
     let traffic_card = card(p)
+        .key("ov-traffic-card")
         .w_full()
         .child(
             row()
@@ -519,6 +520,7 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
     };
 
     card(p)
+        .key("ov-rule-hits-card")
         .grow(1.0)
         .min_w(0.0)
         .padding(20.0)
@@ -582,6 +584,7 @@ fn top_hosts_card(s: &UiState, p: Palette) -> El {
     };
 
     card(p)
+        .key("ov-top-hosts-card")
         .grow(1.0)
         .min_w(0.0)
         .padding(20.0)

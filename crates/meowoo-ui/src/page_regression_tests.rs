@@ -3679,3 +3679,429 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         "sub-ref-local-linked must stay visible at 960x640"
     );
 }
+
+fn assert_card_bounds_invariant(
+    rt: &Runtime<UiState>,
+    card_key: &str,
+    label: &str,
+) -> ([f32; 4], [f32; 4]) {
+    let elements = rt.elements();
+    let outer_idx = elements
+        .iter()
+        .position(|e| !e.exiting && e.key.as_deref() == Some(card_key))
+        .unwrap_or_else(|| panic!("{label}: missing card outer key '{card_key}'"));
+    let [ox, oy, ow, oh] = elements[outer_idx].rect;
+    assert!(
+        ow > 2.0 && oh > 2.0,
+        "{label}: card '{card_key}' outer collapsed to [{ox}, {oy}, {ow}, {oh}]"
+    );
+
+    let direct_children: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.exiting && e.parent == Some(outer_idx))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        direct_children.len(),
+        1,
+        "{label}: card '{card_key}' must have exactly 1 inner clip container, got {}",
+        direct_children.len()
+    );
+    let inner_idx = direct_children[0];
+    let [ix, iy, iw, ih] = elements[inner_idx].rect;
+
+    assert!(
+        (ix - (ox + 1.0)).abs() <= 0.5 && (iy - (oy + 1.0)).abs() <= 0.5,
+        "{label}: card '{card_key}' inner origin [{ix}, {iy}] must sit 1pt inside outer [{ox}, {oy}]"
+    );
+    assert!(
+        (iw - (ow - 2.0)).abs() <= 0.5 && (ih - (oh - 2.0)).abs() <= 0.5,
+        "{label}: card '{card_key}' inner size [{iw}, {ih}] must match outer [{ow}, {oh}] minus 1pt border on all sides"
+    );
+
+    let inner_children: Vec<&rune::ElementInfo> = elements
+        .iter()
+        .filter(|e| !e.exiting && e.parent == Some(inner_idx))
+        .collect();
+    assert!(
+        !inner_children.is_empty(),
+        "{label}: card '{card_key}' inner container should contain rendered children"
+    );
+
+    let mut max_child_bottom = iy;
+    for child in &inner_children {
+        let [cx, cy, cw, ch] = child.rect;
+        assert!(
+            cx >= ix - 0.5 && cy >= iy - 0.5,
+            "{label}: card '{card_key}' child {:?} origin [{cx}, {cy}] overflows inner top-left [{ix}, {iy}]",
+            child.path
+        );
+        assert!(
+            cx + cw <= ix + iw + 0.5 && cy + ch <= iy + ih + 0.5,
+            "{label}: card '{card_key}' child {:?} bounds [{cx}, {cy}, {cw}, {ch}] overflow inner [{ix}, {iy}, {iw}, {ih}] (outer [{ox}, {oy}, {ow}, {oh}])",
+            child.path
+        );
+        max_child_bottom = max_child_bottom.max(cy + ch);
+    }
+
+    assert!(
+        oh >= (max_child_bottom - iy) + 2.0 - 0.5,
+        "{label}: card '{card_key}' outer height ({oh}) collapsed below inner content extent ({})",
+        max_child_bottom - iy
+    );
+
+    ([ox, oy, ow, oh], [ix, iy, iw, ih])
+}
+
+#[test]
+fn proxies_groups_card_wraps_all_group_rows_across_sizes_themes_and_counts() {
+    let sizes = [(960.0, 640.0), (1280.0, 820.0)];
+    let themes = [ThemePreference::Dark, ThemePreference::Light];
+
+    for theme in themes {
+        for size in sizes {
+            let label = format!("proxies-{theme:?}-{}x{}", size.0 as u32, size.1 as u32);
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Proxies;
+            let expected_groups: Vec<String> = app
+                .proxies
+                .visible_groups()
+                .into_iter()
+                .map(|g| g.name.clone())
+                .collect();
+            assert!(
+                expected_groups.len() >= 5,
+                "{label}: demo fixture must contain multiple strategy groups"
+            );
+
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(theme == ThemePreference::Dark, 2.0),
+            );
+            rt.frame(0.0);
+
+            let ([ox, oy, ow, oh], [ix, iy, iw, ih]) =
+                assert_card_bounds_invariant(&rt, "px-groups-card", &label);
+            let expected_w = if size.0 < 1084.0 { 196.0 } else { 248.0 };
+            assert!(
+                (ow - expected_w).abs() <= 0.5,
+                "{label}: px-groups-card width ({ow}) expected {expected_w}"
+            );
+            assert!(
+                oh >= 300.0,
+                "{label}: px-groups-card outer height ({oh}) must wrap all group rows instead of collapsing"
+            );
+
+            for grp_name in &expected_groups {
+                let row_key = format!("grp-{grp_name}");
+                let ([rx, ry, rw, rh], _) = rt
+                    .presented(&row_key)
+                    .unwrap_or_else(|| panic!("{label}: missing group row '{row_key}'"));
+                assert!(
+                    rx >= ix + 7.5
+                        && rx + rw <= ix + iw - 7.5
+                        && ry >= iy + 7.5
+                        && ry + rh <= iy + ih - 7.5,
+                    "{label}: group row '{row_key}' [{rx}, {ry}, {rw}, {rh}] must sit inside px-groups-card 8pt padding + 1pt border (outer [{ox}, {oy}, {ow}, {oh}])"
+                );
+            }
+
+            if theme == ThemePreference::Light {
+                let pose = rt
+                    .presented_pose("px-groups-card")
+                    .expect("px-groups-card pose");
+                assert!(
+                    pose.shadows().iter().any(|sh| !sh.inset),
+                    "{label}: light px-groups-card must keep its outer drop shadow"
+                );
+            }
+        }
+    }
+
+    // Edge cases: single group and overflowingly many groups (16) both stay cleanly wrapped.
+    for count in [1usize, 16usize] {
+        let label = format!("proxies-groups-count-{count}");
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.page = Page::Proxies;
+        let template = app
+            .proxies
+            .proxies
+            .get("节点选择")
+            .cloned()
+            .expect("demo fixture has 节点选择");
+        app.proxies
+            .proxies
+            .retain(|k, p| k == "GLOBAL" || !p.is_group());
+        for i in 0..count {
+            let mut g = template.clone();
+            g.name = format!("策略组-{i:02}");
+            app.proxies.proxies.insert(g.name.clone(), g);
+        }
+        app.selected_group = Some("策略组-00".into());
+
+        let mut rt = Runtime::new(
+            UiState::new(app, None),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        let ([_ox, oy, _ow, oh], _) = assert_card_bounds_invariant(&rt, "px-groups-card", &label);
+        let last_key = format!("grp-策略组-{:02}", count - 1);
+        let ([_rx, ry, _rw, rh], _) = rt
+            .presented(&last_key)
+            .unwrap_or_else(|| panic!("{label}: missing {last_key}"));
+        assert!(
+            ry + rh <= oy + oh - 8.5,
+            "{label}: last group '{last_key}' bottom ({}) overflows px-groups-card bottom ({})",
+            ry + rh,
+            oy + oh
+        );
+    }
+}
+
+#[test]
+fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
+    let size = (960.0, 640.0);
+    let max_right = size.0 - 24.0 + 0.5;
+    let max_bottom = size.1 - 24.0 + 0.5;
+
+    for theme in [ThemePreference::Dark, ThemePreference::Light] {
+        let dark = theme == ThemePreference::Dark;
+
+        // 1. Overview: traffic card + equal-height 3-card bottom row (both populated & asymmetric empty).
+        for empty_connections in [false, true] {
+            let label = format!("overview-{theme:?}-emptyconn-{empty_connections}");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Overview;
+            if empty_connections {
+                app.connections.connections.clear();
+            }
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+
+            let (traffic, _) = assert_card_bounds_invariant(&rt, "ov-traffic-card", &label);
+            let (exit, _) = assert_card_bounds_invariant(&rt, "ov-exit-card", &label);
+            let (hits, _) = assert_card_bounds_invariant(&rt, "ov-rule-hits-card", &label);
+            let (hosts, _) = assert_card_bounds_invariant(&rt, "ov-top-hosts-card", &label);
+            for (k, r) in [
+                ("ov-traffic-card", traffic),
+                ("ov-exit-card", exit),
+                ("ov-rule-hits-card", hits),
+                ("ov-top-hosts-card", hosts),
+            ] {
+                assert!(
+                    r[0] + r[2] <= max_right,
+                    "{label}: {k} right ({}) exceeds 960pt content margin ({max_right})",
+                    r[0] + r[2]
+                );
+            }
+            assert!(
+                (exit[3] - hits[3]).abs() <= 0.5 && (exit[3] - hosts[3]).abs() <= 0.5,
+                "{label}: overview bottom 3 cards must remain equal height (exit={}, hits={}, hosts={})",
+                exit[3],
+                hits[3],
+                hosts[3]
+            );
+        }
+
+        // 2. Proxies: strategy groups card.
+        {
+            let label = format!("proxies-{theme:?}-960x640");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Proxies;
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            let (groups, _) = assert_card_bounds_invariant(&rt, "px-groups-card", &label);
+            assert!(groups[0] + groups[2] <= max_right);
+        }
+
+        // 3. Connections: stretched scrollable table card remains bounded even with many rows.
+        {
+            let label = format!("connections-{theme:?}-960x640");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Connections;
+            let sample = app.connections.connections[0].clone();
+            for i in 0..35 {
+                let mut c = sample.clone();
+                c.id = format!("extra-{i}");
+                app.connections.connections.push(c);
+            }
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            let (table, inner) = assert_card_bounds_invariant(&rt, "conn-table-card", &label);
+            assert!(table[0] + table[2] <= max_right);
+            assert!(
+                table[1] + table[3] <= max_bottom,
+                "{label}: conn-table-card bottom ({}) must stay bounded inside 640pt window",
+                table[1] + table[3]
+            );
+            let ([sx, sy, sw, sh], _) = rt
+                .presented("conn-list-scroll")
+                .expect("conn-list-scroll presented");
+            assert!(sh > 150.0, "{label}: conn-list-scroll collapsed to {sh}");
+            assert!(
+                ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5,
+                "{label}: conn-list-scroll bottom ({}) must align with inner bottom ({})",
+                sy + sh,
+                inner[1] + inner[3]
+            );
+            let first_before = rt.presented("conn-c1").expect("conn-c1 before scroll").0[1];
+            rt.wheel(sx + sw * 0.5, sy + sh * 0.5, -240.0);
+            rt.frame(0.05);
+            let first_after = rt.presented("conn-c1").expect("conn-c1 after scroll").0[1];
+            assert!(
+                first_after < first_before - 10.0,
+                "{label}: conn-list-scroll failed to scroll (before={first_before}, after={first_after})"
+            );
+        }
+
+        // 4. Rules: equal-height provider cards + expanded add-rule card + bounded scrollable table card.
+        {
+            let label = format!("rules-{theme:?}-960x640");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Rules;
+            app.add_rule_open = true;
+            let prov_keys: Vec<String> = app
+                .rule_providers
+                .providers
+                .keys()
+                .map(|name| format!("rp-card-{name}"))
+                .collect();
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+
+            let mut first_prov_h: Option<f32> = None;
+            for key in &prov_keys {
+                let (rect, _) = assert_card_bounds_invariant(&rt, key, &label);
+                assert!(rect[0] + rect[2] <= max_right);
+                if let Some(h0) = first_prov_h {
+                    assert!(
+                        (rect[3] - h0).abs() <= 0.5,
+                        "{label}: rule provider card '{key}' height ({}) != {h0}",
+                        rect[3]
+                    );
+                } else {
+                    first_prov_h = Some(rect[3]);
+                }
+            }
+            let (form, _) = assert_card_bounds_invariant(&rt, "rule-add-form", &label);
+            assert!(form[0] + form[2] <= max_right);
+
+            let (table, inner) = assert_card_bounds_invariant(&rt, "rule-table-card", &label);
+            assert!(table[0] + table[2] <= max_right);
+            assert!(table[1] + table[3] <= max_bottom);
+            let ([_, sy, _, sh], _) = rt
+                .presented("rule-list-scroll")
+                .expect("rule-list-scroll presented");
+            assert!(sh > 100.0, "{label}: rule-list-scroll collapsed to {sh}");
+            assert!(((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
+        }
+
+        // 5. DNS: equal-height top 2 cards + auto-height records table card.
+        {
+            let label = format!("dns-{theme:?}-960x640");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Dns;
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            let (query, _) = assert_card_bounds_invariant(&rt, "dns-query-card", &label);
+            let (cache, _) = assert_card_bounds_invariant(&rt, "dns-cache-card", &label);
+            let (table, _) = assert_card_bounds_invariant(&rt, "dns-table-card", &label);
+            for rect in [query, cache, table] {
+                assert!(rect[0] + rect[2] <= max_right);
+            }
+            assert!(
+                (query[3] - cache[3]).abs() <= 0.5,
+                "{label}: dns top cards must stay equal height (query={}, cache={})",
+                query[3],
+                cache[3]
+            );
+        }
+
+        // 6. Logs: stretched scrollable log card.
+        {
+            let label = format!("logs-{theme:?}-960x640");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Logs;
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            let (table, inner) = assert_card_bounds_invariant(&rt, "log-table-card", &label);
+            assert!(table[0] + table[2] <= max_right);
+            assert!(table[1] + table[3] <= max_bottom);
+            let ([_, sy, _, sh], _) = rt
+                .presented("log-list-scroll")
+                .expect("log-list-scroll presented");
+            assert!(sh > 150.0 && ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
+        }
+
+        // 7. Settings: all 8 section cards (including expanded subscription form & core GaveUp banner).
+        {
+            let label = format!("settings-{theme:?}-960x640");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Settings;
+            app.add_sub_open = true;
+            app.core_status = CoreStatus::GaveUp {
+                reason: "mock crash limit reached".into(),
+            };
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            for key in [
+                "set-appearance-card",
+                "set-subscriptions-card",
+                "set-network-card",
+                "set-dns-card",
+                "set-app-update-card",
+                "set-core-card",
+                "set-general-card",
+                "set-core-gaveup-card",
+            ] {
+                let (rect, _) = assert_card_bounds_invariant(&rt, key, &label);
+                assert!(
+                    rect[0] + rect[2] <= max_right,
+                    "{label}: {key} right ({}) exceeds 960pt content margin ({max_right})",
+                    rect[0] + rect[2]
+                );
+            }
+        }
+    }
+}

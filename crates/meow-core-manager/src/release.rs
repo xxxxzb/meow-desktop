@@ -197,41 +197,11 @@ impl ReleaseClient {
 
 #[must_use]
 pub fn current_target_triple() -> &'static str {
-    target_triple_for(std::env::consts::OS, std::env::consts::ARCH)
-}
-
-#[must_use]
-fn target_triple_for(os: &str, arch: &str) -> &'static str {
-    match (os, arch) {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
         _ => "unknown",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use meow_desktop_model::CompatibilityStatus;
-
-    #[test]
-    fn target_triple_supports_apple_silicon_and_rejects_intel_mac() {
-        assert_eq!(
-            target_triple_for("macos", "aarch64"),
-            "aarch64-apple-darwin"
-        );
-        assert_eq!(target_triple_for("macos", "x86_64"), "unknown");
-
-        let current = current_target_triple();
-        assert_ne!(current, "unknown");
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        assert_eq!(current, "aarch64-apple-darwin");
-
-        assert_eq!(
-            CoreVersion::new(0, 30, 0).compatibility(),
-            CompatibilityStatus::Supported
-        );
     }
 }

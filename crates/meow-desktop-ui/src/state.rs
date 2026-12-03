@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meow_desktop_model::{
-    AppState, BackendEvent, OutboundMode, Page, SystemProxyState, ThemePreference, ToastLevel,
-    ToastNotice, UiCommand,
+    AppState, AppUpdateStatus, BackendEvent, OutboundMode, Page, SystemProxyState, ThemePreference,
+    ToastLevel, ToastNotice, UiCommand,
 };
 use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit};
 
@@ -53,6 +53,8 @@ pub struct UiState {
     /// Tracks an in-flight `ToggleSystemProxy` triggered from the native macOS tray context menu
     /// so a conflict prompt still activates a minimized or occluded main window.
     pending_tray_sysproxy_toggle: bool,
+    /// Set when the backend has spawned the detached updater helper and requests clean app exit.
+    pub(crate) pending_quit_for_update: bool,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
@@ -106,6 +108,7 @@ pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
         UiCommand::SetDnsUpstream(u) => app.settings.dns_upstream = u.clone(),
         UiCommand::SetLogLevel(l) => app.settings.log_level = *l,
         UiCommand::SetLaunchAtLogin(v) => app.settings.launch_at_login = *v,
+        UiCommand::SetAutoCheckAppUpdate(v) => app.settings.auto_check_app_update = *v,
         UiCommand::SetUpdateChannel(ch) => app.settings.update_channel = *ch,
         UiCommand::SwitchSubscription(id) => {
             app.settings.active_subscription_id = Some(id.clone());
@@ -133,6 +136,7 @@ impl UiState {
             menubar_only: false,
             toast_shown_at: None,
             pending_tray_sysproxy_toggle: false,
+            pending_quit_for_update: false,
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -318,6 +322,21 @@ impl UiState {
             .is_some_and(|t| t.level != ToastLevel::Error && !self.app.toast_details_open)
     }
 
+    pub(crate) fn handle_tray_app_update_action(&mut self) {
+        match self.app.app_update.clone() {
+            AppUpdateStatus::ReadyToRestart { .. } => {
+                self.dispatch(UiCommand::RestartToApplyAppUpdate);
+            }
+            AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
+                self.dispatch(UiCommand::OpenAppReleasePage(release_url));
+            }
+            _ => {
+                self.show_main_window(Some(Page::Settings));
+                self.dispatch(UiCommand::CheckAppUpdate);
+            }
+        }
+    }
+
     pub fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
         let mut takeover_required = false;
@@ -351,6 +370,9 @@ impl UiState {
                         && matches!(t.title.as_str(), "切换系统代理失败" | "接管系统代理失败") =>
                 {
                     self.pending_tray_sysproxy_toggle = false;
+                }
+                BackendEvent::RequestAppQuitForUpdate => {
+                    self.pending_quit_for_update = true;
                 }
                 _ => {}
             }

@@ -45,6 +45,10 @@ impl Default for SubscriptionMeta {
     }
 }
 
+fn default_auto_check_app_update() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -55,6 +59,8 @@ pub struct AppSettings {
     pub dns_upstream: String,
     pub log_level: LogLevel,
     pub launch_at_login: bool,
+    #[serde(default = "default_auto_check_app_update")]
+    pub auto_check_app_update: bool,
     pub update_channel: UpdateChannel,
     pub active_subscription_id: Option<String>,
     pub subscriptions: Vec<SubscriptionMeta>,
@@ -70,6 +76,7 @@ impl Default for AppSettings {
             dns_upstream: "https://1.1.1.1/dns-query".into(),
             log_level: LogLevel::Info,
             launch_at_login: false,
+            auto_check_app_update: default_auto_check_app_update(),
             update_channel: UpdateChannel::Stable,
             active_subscription_id: None,
             subscriptions: Vec::new(),
@@ -248,5 +255,11 @@ mod tests {
         assert!(pac_msg.contains("自动代理配置 (PAC)"));
         assert!(pac_msg.contains("17890"));
         assert!(!pac_msg.contains("Auto-Config"));
+    }
+
+    #[test]
+    fn settings_auto_check_app_update_defaults_to_true() {
+        assert!(AppSettings::default().auto_check_app_update);
+        assert!(default_auto_check_app_update());
     }
 }

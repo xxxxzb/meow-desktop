@@ -76,6 +76,7 @@ hex = "0.4"
 flate2 = "1"
 tar = "0.4"
 base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 # Errors & logging
 thiserror = "2"

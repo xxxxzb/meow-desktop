@@ -11,6 +11,7 @@ pub enum NativeTrayEvent {
     RightClickDown,
     ToggleSystemProxy,
     ToggleTun,
+    AppUpdateAction,
     OpenMain,
     Quit,
 }
@@ -31,12 +32,14 @@ mod imp {
     use super::NativeTrayEvent;
     use crate::tray_logic::{
         AppKitScreenFrame, DisplayBounds, RawTrayRect, STATUS_ICON_SCALE, StatusBarPresentation,
-        TrayMenuChecks, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
+        TrayAppUpdateItem, TrayMenuChecks, display_bounds_from_appkit_screens,
+        rasterize_status_bar_icon,
     };
 
     const TRAY_ID: &str = "app.meow.desktop.status-item";
     const MENU_SYSPROXY_ID: &str = "meow.tray.sysproxy";
     const MENU_TUN_ID: &str = "meow.tray.tun";
+    const MENU_APP_UPDATE_ID: &str = "meow.tray.app_update";
     const MENU_OPEN_ID: &str = "meow.tray.open";
     const MENU_QUIT_ID: &str = "meow.tray.quit";
 
@@ -49,8 +52,10 @@ mod imp {
         tray: TrayIcon,
         sysproxy_item: CheckMenuItem,
         tun_item: CheckMenuItem,
+        app_update_item: MenuItem,
         last_presentation: StatusBarPresentation,
         last_checks: Option<TrayMenuChecks>,
+        last_app_update: Option<TrayAppUpdateItem>,
     }
 
     thread_local! {
@@ -97,6 +102,8 @@ mod imp {
                     emit(NativeTrayEvent::ToggleSystemProxy);
                 } else if *id == MenuId::new(MENU_TUN_ID) {
                     emit(NativeTrayEvent::ToggleTun);
+                } else if *id == MenuId::new(MENU_APP_UPDATE_ID) {
+                    emit(NativeTrayEvent::AppUpdateAction);
                 } else if *id == MenuId::new(MENU_OPEN_ID) {
                     emit(NativeTrayEvent::OpenMain);
                 } else if *id == MenuId::new(MENU_QUIT_ID) {
@@ -127,6 +134,7 @@ mod imp {
             }
 
             let checks = TrayMenuChecks::from_app(initial_app);
+            let app_update_meta = TrayAppUpdateItem::from_status(&initial_app.app_update);
             let sysproxy_item = CheckMenuItem::with_id(
                 MENU_SYSPROXY_ID,
                 "系统代理",
@@ -136,11 +144,24 @@ mod imp {
             );
             let tun_item = CheckMenuItem::with_id(MENU_TUN_ID, "TUN 模式", true, checks.tun, None);
             let sep = PredefinedMenuItem::separator();
+            let app_update_item = MenuItem::with_id(
+                MENU_APP_UPDATE_ID,
+                &app_update_meta.title,
+                app_update_meta.enabled,
+                None,
+            );
             let open_item = MenuItem::with_id(MENU_OPEN_ID, "打开 Meow", true, None);
             let quit_item = MenuItem::with_id(MENU_QUIT_ID, "退出 Meow", true, None);
 
             let menu = Menu::new();
-            let _ = menu.append_items(&[&sysproxy_item, &tun_item, &sep, &open_item, &quit_item]);
+            let _ = menu.append_items(&[
+                &sysproxy_item,
+                &tun_item,
+                &sep,
+                &app_update_item,
+                &open_item,
+                &quit_item,
+            ]);
 
             let presentation = StatusBarPresentation::from_app(initial_app);
             let Some(icon) = build_template_icon(&presentation) else {
@@ -162,8 +183,10 @@ mod imp {
                     tray,
                     sysproxy_item,
                     tun_item,
+                    app_update_item,
                     last_presentation: presentation,
                     last_checks: Some(checks),
+                    last_app_update: Some(app_update_meta),
                 });
             }
         });
@@ -189,6 +212,13 @@ mod imp {
                 native.sysproxy_item.set_checked(checks.system_proxy);
                 native.tun_item.set_checked(checks.tun);
                 native.last_checks = Some(checks);
+            }
+
+            let app_update_meta = TrayAppUpdateItem::from_status(&app.app_update);
+            if native.last_app_update.as_ref() != Some(&app_update_meta) {
+                native.app_update_item.set_text(&app_update_meta.title);
+                native.app_update_item.set_enabled(app_update_meta.enabled);
+                native.last_app_update = Some(app_update_meta);
             }
         });
     }

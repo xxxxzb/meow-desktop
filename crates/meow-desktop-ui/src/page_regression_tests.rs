@@ -7,9 +7,10 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use meow_desktop_model::{
-    AppState, BackendEvent, ConnectionFilter, CoreStatus, DnsMode, LogLevel, OutboundMode,
-    PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot, SystemProxyConflictKind,
-    SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, UiCommand, UpdateChannel,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ConnectionFilter, CoreStatus,
+    DnsMode, LogLevel, ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
+    ProcessMemorySnapshot, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
+    ThemePreference, UiCommand, UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -807,6 +808,284 @@ fn menubar_popover_displays_other_app_conflict_and_handles_takeover_confirm_and_
         vec![
             PopoverEvent::DismissSysproxyTakeover,
             PopoverEvent::Command(UiCommand::ForceTakeoverSystemProxy),
+        ]
+    );
+}
+
+#[test]
+fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_light_sizes() {
+    let release_url = "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0";
+
+    for (theme, size, label) in [
+        (ThemePreference::Dark, (1280.0, 820.0), "dark-1280x820"),
+        (ThemePreference::Light, (960.0, 640.0), "light-960x640"),
+    ] {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Settings;
+        let mut rt = Runtime::new(
+            UiState::new(app, Some(bridge)),
+            shell::view,
+            size,
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Scroll down to bring the Application & Core sections cleanly into view.
+        rt.wheel(size.0 * 0.6, size.1 * 0.5, -520.0);
+        rt.frame(0.05);
+
+        // 1. Idle state -> app-check-update dispatches CheckAppUpdate, toggle dispatches SetAutoCheckAppUpdate.
+        assert!(
+            rt.find("app-update-row").is_some(),
+            "{label}: app-update-row missing"
+        );
+        assert!(
+            rt.find("sb-app-update-pill").is_none(),
+            "{label}: sidebar pill must stay hidden when Idle"
+        );
+        let ([rx, _ry, rw, _rh], _) = rt
+            .presented("app-update-row")
+            .expect("app-update-row presented");
+        let ([bx, _by, bw, _bh], _) = rt
+            .presented("app-check-update")
+            .expect("app-check-update presented");
+        assert!(
+            bx + bw <= rx + rw + 0.5,
+            "{label}: app-check-update overflows app-update-row"
+        );
+
+        click_key(&mut rt, "app-check-update", 0.10);
+        assert_eq!(
+            cmd_rx.try_recv().expect("CheckAppUpdate dispatched"),
+            UiCommand::CheckAppUpdate
+        );
+
+        click_key(&mut rt, "set-auto-app-update", 0.15);
+        assert_eq!(
+            cmd_rx.try_recv().expect("SetAutoCheckAppUpdate dispatched"),
+            UiCommand::SetAutoCheckAppUpdate(false)
+        );
+        assert!(!rt.state.app.settings.auto_check_app_update);
+
+        // 2. Checking -> app-update-busy
+        rt.update(|s, _| s.app.app_update = AppUpdateStatus::Checking { manual: true });
+        rt.frame(0.20);
+        assert!(rt.find("app-update-busy").is_some());
+        assert!(rt.find("sb-app-update-pill").is_none());
+
+        // 3. Downloading -> app-update-busy + app-update-progress
+        rt.update(|s, _| {
+            s.app.app_update = AppUpdateStatus::Downloading {
+                version: "0.3.0".into(),
+                received_bytes: 8_000_000,
+                total_bytes: 16_000_000,
+            };
+        });
+        rt.frame(0.25);
+        assert!(rt.find("app-update-busy").is_some());
+        assert!(rt.find("app-update-progress").is_some());
+
+        // 4. Verifying -> app-update-busy
+        rt.update(|s, _| {
+            s.app.app_update = AppUpdateStatus::Verifying {
+                version: "0.3.0".into(),
+            };
+        });
+        rt.frame(0.30);
+        assert!(rt.find("app-update-busy").is_some());
+
+        // 5. ReadyToRestart -> app-restart-update + sidebar pill visible
+        rt.update(|s, _| {
+            s.app.app_update = AppUpdateStatus::ReadyToRestart {
+                version: "0.3.0".into(),
+                release_url: release_url.into(),
+                notes: Some("改进稳定性".into()),
+            };
+        });
+        rt.frame(0.35);
+        let ([rx, _ry, rw, _rh], _) = rt
+            .presented("app-update-row")
+            .expect("app-update-row ready");
+        let ([bx, _by, bw, _bh], _) = rt
+            .presented("app-restart-update")
+            .expect("app-restart-update presented");
+        assert!(
+            bx + bw <= rx + rw + 0.5,
+            "{label}: app-restart-update overflows app-update-row"
+        );
+        assert!(rt.find("sb-app-update-pill").is_some());
+        click_key(&mut rt, "app-restart-update", 0.40);
+        assert_eq!(
+            cmd_rx
+                .try_recv()
+                .expect("RestartToApplyAppUpdate dispatched"),
+            UiCommand::RestartToApplyAppUpdate
+        );
+
+        // 6. ManualDownloadRequired -> app-manual-download + sidebar pill visible
+        rt.update(|s, _| {
+            s.app.app_update = AppUpdateStatus::ManualDownloadRequired {
+                version: "0.3.0".into(),
+                release_url: release_url.into(),
+                reason: ManualUpdateReason::AppTranslocation,
+                notes: None,
+            };
+        });
+        rt.frame(0.45);
+        assert!(rt.find("sb-app-update-pill").is_some());
+        click_key(&mut rt, "app-manual-download", 0.50);
+        assert_eq!(
+            cmd_rx.try_recv().expect("OpenAppReleasePage dispatched"),
+            UiCommand::OpenAppReleasePage(release_url.into())
+        );
+
+        // 7. Failed -> app-retry-update dispatches CheckAppUpdate, sidebar pill hidden
+        rt.update(|s, _| {
+            s.app.app_update = AppUpdateStatus::Failed {
+                stage: AppUpdateFailureStage::Verify,
+                reason: "签名校验失败".into(),
+                retryable: true,
+            };
+        });
+        rt.frame(0.55);
+        assert!(rt.find("sb-app-update-pill").is_none());
+        click_key(&mut rt, "app-retry-update", 0.60);
+        assert_eq!(
+            cmd_rx.try_recv().expect("CheckAppUpdate retry dispatched"),
+            UiCommand::CheckAppUpdate
+        );
+    }
+}
+
+#[test]
+fn sidebar_app_update_pill_fits_960x640_and_navigates_to_settings() {
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Overview;
+    app.app_update = AppUpdateStatus::ReadyToRestart {
+        version: "0.3.0".into(),
+        release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+        notes: None,
+    };
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let ([px, py, pw, ph], _) = rt
+        .presented("sb-app-update-pill")
+        .expect("sb-app-update-pill rendered");
+    assert!(
+        px >= 0.0 && px + pw <= 224.0 && py + ph <= 640.0,
+        "sb-app-update-pill out of sidebar bounds at 960x640: [{px}, {py}, {pw}, {ph}]"
+    );
+
+    click_key(&mut rt, "sb-app-update-pill", 0.05);
+    assert_eq!(rt.state.app.page, Page::Settings);
+
+    // Backend RequestAppQuitForUpdate sets pending_quit_for_update cleanly.
+    ev_tx
+        .send(BackendEvent::RequestAppQuitForUpdate)
+        .expect("send quit for update");
+    rt.state.drain_backend_events();
+    assert!(rt.state.pending_quit_for_update);
+}
+
+#[test]
+fn menubar_popover_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
+    let release_url = "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0";
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.app_update = AppUpdateStatus::Idle;
+    let mut rt = Runtime::new(
+        PopoverState::new(app, Some(sink)),
+        menubar::popover_view,
+        (340.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("mb-app-update").is_none(),
+        "mb-app-update must be hidden when Idle"
+    );
+
+    // ReadyToRestart -> renders mb-app-update within 340pt card and dispatches RestartToApplyAppUpdate.
+    rt.update(|s, _| {
+        s.app.app_update = AppUpdateStatus::ReadyToRestart {
+            version: "0.3.0".into(),
+            release_url: release_url.into(),
+            notes: None,
+        };
+    });
+    rt.frame(0.05);
+    rt.frame(0.60);
+    let ([x, _y, w, _h], _) = rt
+        .presented("mb-app-update")
+        .expect("mb-app-update presented in ready state");
+    assert!(
+        x + w <= 326.5,
+        "mb-app-update overflows 340pt popover inner margin: x={x}, w={w}"
+    );
+    let (cx, cy) = rt.find("mb-app-update").expect("mb-app-update hit target");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.65);
+
+    // ManualDownloadRequired -> dispatches OpenAppReleasePage.
+    rt.update(|s, _| {
+        s.app.app_update = AppUpdateStatus::ManualDownloadRequired {
+            version: "0.3.0".into(),
+            release_url: release_url.into(),
+            reason: ManualUpdateReason::ReadOnlyDirectory,
+            notes: None,
+        };
+    });
+    rt.frame(0.70);
+    rt.frame(1.25);
+    let ([x, _y, w, _h], _) = rt
+        .presented("mb-app-update")
+        .expect("mb-app-update presented in manual state");
+    assert!(
+        x + w <= 326.5,
+        "mb-app-update overflows 340pt popover in manual state: x={x}, w={w}"
+    );
+    let (cx, cy) = rt.find("mb-app-update").expect("mb-app-update hit target");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.30);
+
+    assert_eq!(
+        *events.lock().expect("lock popover events"),
+        vec![
+            PopoverEvent::Command(UiCommand::RestartToApplyAppUpdate),
+            PopoverEvent::Command(UiCommand::OpenAppReleasePage(release_url.into())),
         ]
     );
 }

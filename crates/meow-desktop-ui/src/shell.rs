@@ -1,7 +1,9 @@
 //! Main window shell: 224pt sidebar + 52pt toolbar + scrollable content + drawer + toast.
 
 use meow_desktop_model::format::{format_count, format_rate_inline, format_uptime};
-use meow_desktop_model::{CompatibilityStatus, CoreStatus, OutboundMode, Page, UiCommand};
+use meow_desktop_model::{
+    AppUpdateStatus, CompatibilityStatus, CoreStatus, OutboundMode, Page, UiCommand,
+};
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
@@ -275,7 +277,63 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                 ),
         );
 
-    col()
+    let update_pill = match &s.app.app_update {
+        AppUpdateStatus::ReadyToRestart { version, .. } => Some(
+            row()
+                .key("sb-app-update-pill")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .mb(8.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_center()
+                .fill(p.accent_soft)
+                .border(1.0, p.accent_line)
+                .hover(p.nav_active)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut UiState| st.go(Page::Settings))
+                .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_fill))
+                .child(
+                    text(format!("v{version} 更新就绪"))
+                        .font(sans(12.0, 500.0))
+                        .color(p.accent)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.accent)),
+        ),
+        AppUpdateStatus::ManualDownloadRequired { version, .. } => Some(
+            row()
+                .key("sb-app-update-pill")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .mb(8.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_center()
+                .fill(p.warn_soft)
+                .border(1.0, p.warn.alpha(0.45))
+                .hover(p.nav_active)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut UiState| st.go(Page::Settings))
+                .child(el().size(6.0, 6.0).radius(3.0).fill(p.warn))
+                .child(
+                    text(format!("发现新版本 v{version}"))
+                        .font(sans(12.0, 500.0))
+                        .color(p.warn)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.warn)),
+        ),
+        _ => None,
+    };
+
+    let mut side = col()
         .w(SIDEBAR_WIDTH)
         .h_full()
         .px(12.0)
@@ -300,8 +358,11 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                 ),
         )
         .child(nav_group)
-        .child(el().grow(1.0))
-        .child(core_card)
+        .child(el().grow(1.0));
+    if let Some(pill_el) = update_pill {
+        side = side.child(pill_el);
+    }
+    side.child(core_card)
 }
 
 fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {

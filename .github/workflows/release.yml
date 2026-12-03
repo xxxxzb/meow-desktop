@@ -14,6 +14,11 @@ on:
         description: 'meow-rs release tag to bundle (e.g. v0.30.0)'
         required: false
         default: 'v0.30.0'
+      allow_skip_update_signing:
+        description: 'Allow publishing without MEOW_APP_UPDATE_PRIVATE_KEY (debug/manual override only)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -87,6 +92,9 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Build and package DMG + ZIP
+        env:
+          MEOW_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
+          MEOW_CODESIGN_REQUIREMENT: ${{ vars.MEOW_CODESIGN_REQUIREMENT }}
         run: |
           ./scripts/package-macos.sh \
             --no-install \
@@ -116,6 +124,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout signing tooling
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/generate-app-update-manifest.py
+
       - name: Download built artifacts
         uses: actions/download-artifact@v8
         with:
@@ -128,15 +142,44 @@ jobs:
           cat *.sha256 | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate and verify signed update manifest
+        env:
+          MEOW_APP_UPDATE_PRIVATE_KEY: ${{ secrets.MEOW_APP_UPDATE_PRIVATE_KEY }}
+          MEOW_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
+          ALLOW_SKIP_UPDATE_SIGNING: ${{ inputs.allow_skip_update_signing || 'false' }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ -n "${MEOW_APP_UPDATE_PRIVATE_KEY}" ]]; then
+            python3 scripts/generate-app-update-manifest.py \
+              --version "$VERSION" \
+              --assets-dir release-assets \
+              --repo "$GITHUB_REPOSITORY" \
+              --arches arm64 \
+              --require-all-arches \
+              --output release-assets/meow-desktop-update-manifest.json
+          elif [[ "${ALLOW_SKIP_UPDATE_SIGNING}" == "true" ]]; then
+            echo "::warning::MEOW_APP_UPDATE_PRIVATE_KEY is unset and allow_skip_update_signing=true; publishing release without meow-desktop-update-manifest.json"
+          else
+            echo "::error::MEOW_APP_UPDATE_PRIVATE_KEY secret is required to sign meow-desktop-update-manifest.json. Configure the Ed25519 signing secret or dispatch with allow_skip_update_signing=true."
+            exit 1
+          fi
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          ASSETS=(
+            release-assets/Meow-*.dmg
+            release-assets/Meow-*.zip
+            release-assets/SHA256SUMS.txt
+          )
+          if [[ -f release-assets/meow-desktop-update-manifest.json ]]; then
+            ASSETS+=(release-assets/meow-desktop-update-manifest.json)
+          fi
           gh release create "$TAG" \
-            release-assets/Meow-*.dmg \
-            release-assets/Meow-*.zip \
-            release-assets/SHA256SUMS.txt \
+            "${ASSETS[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Meow Desktop ${TAG}" \
             --generate-notes

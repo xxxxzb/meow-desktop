@@ -25,6 +25,11 @@ const APP_ID: &str = "app.meow.desktop";
 const DEV_APP_ID: &str = "app.meow.desktop.dev";
 
 fn main() {
+    // Detached `--apply-app-update` helper mode must run before single-instance locking or GUI init.
+    if let Some(exit_code) = meow_platform::app_update::run_apply_helper_if_requested() {
+        std::process::exit(exit_code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -83,7 +88,8 @@ fn main() {
         return;
     }
 
-    let (bridge, shutdown) = build_live_bridge(dirs, initial_state.settings.clone());
+    let (bridge, shutdown) =
+        build_live_bridge(dirs, initial_state.settings.clone(), !live_headless);
     run_app(initial_state, Some(bridge), launch_mode);
     // Always run idempotent shutdown when `run_app` returns (covers non-AppKit exits, `--native --frames`, and `--realtime`).
     shutdown.shutdown();
@@ -112,7 +118,11 @@ impl ShutdownHandle {
     }
 }
 
-fn build_live_bridge(dirs: AppDirs, actor_settings: AppSettings) -> (UiBridge, ShutdownHandle) {
+fn build_live_bridge(
+    dirs: AppDirs,
+    actor_settings: AppSettings,
+    allow_auto_app_update: bool,
+) -> (UiBridge, ShutdownHandle) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(128);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
@@ -143,6 +153,9 @@ fn build_live_bridge(dirs: AppDirs, actor_settings: AppSettings) -> (UiBridge, S
         })),
         // Start Tokio runtime and `meow` core after the first frame paints so window launch stays instant.
         on_ready: Some(Box::new(move || {
+            if let Err(err) = meow_platform::app_update::acknowledge_update_ready_from_env() {
+                warn!(error = %err, "failed to acknowledge app update readiness");
+            }
             if ready_quitting.load(Ordering::Acquire) {
                 return;
             }
@@ -162,6 +175,7 @@ fn build_live_bridge(dirs: AppDirs, actor_settings: AppSettings) -> (UiBridge, S
                             rt.block_on(backend::run_backend(
                                 dirs,
                                 actor_settings,
+                                allow_auto_app_update,
                                 cmd_rx,
                                 ev_tx,
                                 ready_waker,
@@ -327,7 +341,7 @@ mod tests {
             ..AppSettings::default()
         };
 
-        let (mut bridge, shutdown) = build_live_bridge(dirs.clone(), settings);
+        let (mut bridge, shutdown) = build_live_bridge(dirs.clone(), settings, false);
         // Simulate Rune launching backend in `on_ready` on the main thread (no Tokio context).
         bridge.on_ready.take().expect("on_ready")();
 
@@ -364,7 +378,7 @@ mod tests {
     fn on_quit_before_on_ready_returns_immediately() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::from_root(tmp.path().to_path_buf());
-        let (mut bridge, shutdown) = build_live_bridge(dirs, AppSettings::default());
+        let (mut bridge, shutdown) = build_live_bridge(dirs, AppSettings::default(), false);
 
         let start = std::time::Instant::now();
         bridge.on_quit.take().expect("on_quit")();

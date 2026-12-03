@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod app_state;
+pub mod app_update_machine;
 pub mod core_machine;
 pub mod format;
 pub mod settings;
@@ -19,6 +20,10 @@ pub use api::{
 pub use app_state::{
     AppState, BackendEvent, CoreUpdateInfo, ExitInfo, HostTrafficSummary, QuickSwitchNode,
     RuleHitSummary, ToastLevel, ToastNotice, UiCommand,
+};
+pub use app_update_machine::{
+    AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine, AppUpdateOffer,
+    AppUpdateStatus, AppVersion, ManualUpdateReason, UpdateCapability,
 };
 pub use core_machine::{CoreEffect, CoreEvent, CoreMachine, CoreStatus, UpgradeStage};
 pub use settings::{

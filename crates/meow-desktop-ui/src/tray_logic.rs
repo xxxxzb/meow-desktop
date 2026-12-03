@@ -4,8 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use meow_desktop_model::AppState;
 use meow_desktop_model::format::format_rate_compact;
+use meow_desktop_model::{AppState, AppUpdateStatus};
 
 use crate::theme::FLYOUT_WIDTH;
 
@@ -349,6 +349,51 @@ impl TrayMenuChecks {
         Self {
             system_proxy: app.system_proxy.is_ours(),
             tun: app.tun_status.is_active(),
+        }
+    }
+}
+
+/// Dynamic title and enabled state for the native tray menu's application update entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayAppUpdateItem {
+    pub title: String,
+    pub enabled: bool,
+}
+
+impl TrayAppUpdateItem {
+    #[must_use]
+    pub fn from_status(status: &AppUpdateStatus) -> Self {
+        match status {
+            AppUpdateStatus::ReadyToRestart { version, .. } => Self {
+                title: format!("重启更新 Meow v{version}"),
+                enabled: true,
+            },
+            AppUpdateStatus::ManualDownloadRequired { version, .. } => Self {
+                title: format!("下载新版本 v{version}…"),
+                enabled: true,
+            },
+            AppUpdateStatus::Checking { .. } => Self {
+                title: "正在检查应用更新…".into(),
+                enabled: false,
+            },
+            AppUpdateStatus::Downloading { version, .. } => Self {
+                title: format!("正在下载 Meow v{version}…"),
+                enabled: false,
+            },
+            AppUpdateStatus::Verifying { version } => Self {
+                title: format!("正在校验 Meow v{version}…"),
+                enabled: false,
+            },
+            AppUpdateStatus::Installing { version } => Self {
+                title: format!("正在安装 Meow v{version}…"),
+                enabled: false,
+            },
+            AppUpdateStatus::Idle
+            | AppUpdateStatus::UpToDate { .. }
+            | AppUpdateStatus::Failed { .. } => Self {
+                title: "检查应用更新…".into(),
+                enabled: true,
+            },
         }
     }
 }
@@ -1120,5 +1165,42 @@ mod tests {
             rate_pixels > 100,
             "active icon must draw visible speed glyphs (got {rate_pixels})"
         );
+    }
+
+    #[test]
+    fn tray_app_update_menu_item_tracks_all_update_states() {
+        use meow_desktop_model::{AppUpdateFailureStage, ManualUpdateReason};
+
+        let idle = TrayAppUpdateItem::from_status(&AppUpdateStatus::Idle);
+        assert_eq!(idle.title, "检查应用更新…");
+        assert!(idle.enabled);
+
+        let checking = TrayAppUpdateItem::from_status(&AppUpdateStatus::Checking { manual: true });
+        assert!(!checking.enabled);
+
+        let ready = TrayAppUpdateItem::from_status(&AppUpdateStatus::ReadyToRestart {
+            version: "0.3.0".into(),
+            release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+            notes: None,
+        });
+        assert_eq!(ready.title, "重启更新 Meow v0.3.0");
+        assert!(ready.enabled);
+
+        let manual = TrayAppUpdateItem::from_status(&AppUpdateStatus::ManualDownloadRequired {
+            version: "0.3.0".into(),
+            release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+            reason: ManualUpdateReason::AppTranslocation,
+            notes: None,
+        });
+        assert_eq!(manual.title, "下载新版本 v0.3.0…");
+        assert!(manual.enabled);
+
+        let failed = TrayAppUpdateItem::from_status(&AppUpdateStatus::Failed {
+            stage: AppUpdateFailureStage::Verify,
+            reason: "err".into(),
+            retryable: true,
+        });
+        assert_eq!(failed.title, "检查应用更新…");
+        assert!(failed.enabled);
     }
 }

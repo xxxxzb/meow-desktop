@@ -6,11 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::{format_count, format_relative_time, format_updated_at};
 use meowoo_model::{RuleEntry, UiCommand};
-use rune::{Cursor, El, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, mono, sans};
+use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
 use crate::widgets::{
     button_ghost, button_primary, button_tonal, card, chip, progress_bar, search_box,
     switch_control, tag,
@@ -80,7 +80,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         })
         .collect();
 
-    let mut page = col().w_full().gap(16.0);
+    let mut page = col().w_full().h_full().min_h(0.0).gap(16.0);
     if !provider_cards.is_empty() {
         page = page.child(
             col()
@@ -304,18 +304,47 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         narrow,
         is_filtered,
     };
-    let rows: Vec<El> = visible
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| rule_row(r, row_ctx, i + 1 == row_count, p))
-        .collect();
+    let rows: Vec<El> = if visible.is_empty() {
+        vec![
+            el().key("rule-empty-state")
+                .w_full()
+                .py(36.0)
+                .center()
+                .child(text("暂无匹配规则").font(sans(13.0, 400.0)).color(p.ink3)),
+        ]
+    } else {
+        visible
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| rule_row(r, row_ctx, i + 1 == row_count, p))
+            .collect()
+    };
+
+    let rows_scroll = col()
+        .key("rule-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .clip_fade(0.0, LIST_FADE_TOP, 0.0, LIST_FADE_BOTTOM)
+        .child(
+            col()
+                .w_full()
+                .pt(LIST_FADE_TOP)
+                .pb(LIST_FADE_BOTTOM)
+                .children(rows),
+        );
 
     page.child(
         card(p)
             .key("rule-table-card")
             .w_full()
+            .grow(1.0)
+            .min_h(0.0)
             .child(header)
-            .children(rows)
+            .child(rows_scroll)
             .into_el(),
     )
 }

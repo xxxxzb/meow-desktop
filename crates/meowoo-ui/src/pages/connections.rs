@@ -6,13 +6,14 @@ use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{DRAWER_WIDTH, Palette, mono, sans};
+use crate::theme::{DRAWER_WIDTH, LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
     app_avatar, button_ghost, button_tonal, card, search_box, seg_container, seg_item,
 };
 
 pub fn view(s: &UiState, p: Palette) -> El {
     let filter_seg = seg_container(
+        "connections:filter-seg",
         p,
         vec![
             seg_item(
@@ -226,14 +227,39 @@ pub fn view(s: &UiState, p: Palette) -> El {
             .collect()
     };
 
+    let rows_scroll = col()
+        .key("conn-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .clip_fade(0.0, LIST_FADE_TOP, 0.0, LIST_FADE_BOTTOM)
+        .child(
+            col()
+                .w_full()
+                .pt(LIST_FADE_TOP)
+                .pb(LIST_FADE_BOTTOM)
+                .children(rows),
+        );
+
     let table = card(p)
         .key("conn-table-card")
         .w_full()
+        .grow(1.0)
+        .min_h(0.0)
         .child(header)
-        .children(rows)
+        .child(rows_scroll)
         .into_el();
 
-    col().w_full().gap(14.0).child(tools).child(table)
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(14.0)
+        .child(tools)
+        .child(table)
 }
 
 fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette) -> El {
@@ -527,6 +553,7 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
             .fill(p.pop)
             .border_sides([0.0, 0.0, 0.0, 1.0], p.line2)
             .shadow(0.0, 40.0, p.shadow_color(if p.dark { 0.6 } else { 0.20 }))
+            .motion(motion::SURFACE)
             .child(
                 row()
                     .w_full()
@@ -563,12 +590,14 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
             )
             .child(
                 col()
+                    .key("drawer-body-scroll")
                     .grow(1.0)
                     .min_h(0.0)
                     .w_full()
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .clip_fade(0.0, LIST_FADE_TOP, 0.0, LIST_FADE_BOTTOM)
                     .child(body),
             )
             .child(

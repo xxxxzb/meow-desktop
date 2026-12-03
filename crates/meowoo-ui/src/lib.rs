@@ -549,6 +549,11 @@ pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mod
             main_app = main_app.windowless();
         }
 
+        // `WindowOptions::launcher_panel()` gives a retained non-activating NSPanel with
+        // `fit_content_height()`, continuous `corner_radius(14.0)`, native window shadow, and
+        // `Reveal::Cached` (revealing without `settle_all()`). In Rune 3993b5c, `animate_reveal()`
+        // exists only on `ConfiguredOverlay`, which lacks `fit_content_height()` and native panel
+        // corners/shadows, so the menubar popover stays on `launcher_panel()`.
         popover_app = popover_app
             .configured_options(
                 WindowOptions::launcher_panel()

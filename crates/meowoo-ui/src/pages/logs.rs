@@ -1,16 +1,17 @@
 //! Logs page: level filter + search + pause + open log folder + newest-first monospace stream.
 
 use meowoo_model::{LogLevel, UiCommand};
-use rune::{El, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, row, text};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, mono, sans};
+use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
 use crate::widgets::{button_ghost, button_tonal, card, search_box, seg_container, seg_item};
 
 pub fn view(s: &UiState, p: Palette) -> El {
     let lv = s.app.log_level_filter;
     let level_seg = seg_container(
+        "logs:level-seg",
         p,
         vec![
             seg_item("lv-all", "全部", lv.is_none(), p, |st| {
@@ -169,11 +170,36 @@ pub fn view(s: &UiState, p: Palette) -> El {
             .collect()
     };
 
-    col().w_full().gap(14.0).child(tools).child(
-        card(p)
-            .key("log-table-card")
-            .w_full()
-            .children(rows)
-            .into_el(),
-    )
+    let rows_scroll = col()
+        .key("log-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .clip_fade(0.0, LIST_FADE_TOP, 0.0, LIST_FADE_BOTTOM)
+        .child(
+            col()
+                .w_full()
+                .pt(LIST_FADE_TOP)
+                .pb(LIST_FADE_BOTTOM)
+                .children(rows),
+        );
+
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(14.0)
+        .child(tools)
+        .child(
+            card(p)
+                .key("log-table-card")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(rows_scroll)
+                .into_el(),
+        )
 }

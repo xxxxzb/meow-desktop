@@ -10,7 +10,7 @@ use crate::icons;
 use crate::menubar;
 use crate::pages;
 use crate::state::UiState;
-use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, mono, sans};
+use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, mono, motion, sans};
 use crate::widgets::{
     brand_mark, seg_container, seg_item, switch_control, sysproxy_takeover_card, toast_card,
 };
@@ -47,28 +47,48 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         Page::Settings => pages::settings::view(s, p),
     };
 
+    // Pages that manage their own bounded `El::clip_fade` list viewport sit inside a non-scrolling
+    // flex container so Rune never nests two vertical scroll viewports (avoiding wheel trapping).
+    let self_scrolling_list_page =
+        matches!(s.app.page, Page::Connections | Page::Logs | Page::Rules);
+    let content_area = if self_scrolling_list_page {
+        col()
+            .key("content-scroll")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .child(
+                el().key(format!("page-{:?}", s.app.page))
+                    .w_full()
+                    .h_full()
+                    .min_h(0.0)
+                    .padding(24.0)
+                    .child(page_body),
+            )
+    } else {
+        col()
+            .key("content-scroll")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                el().key(format!("page-{:?}", s.app.page))
+                    .w_full()
+                    .padding(24.0)
+                    .child(page_body),
+            )
+    };
+
     let main_col = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .child(toolbar(s, p, dark))
-        .child(
-            col()
-                .key("content-scroll")
-                .grow(1.0)
-                .w_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    el().key(format!("page-{:?}", s.app.page))
-                        .w_full()
-                        .padding(24.0)
-                        .child(page_body),
-                ),
-        );
+        .child(content_area);
 
     let mut root = row()
         .key("window-root")
@@ -144,6 +164,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
             .radius(6.0)
             .items_center()
             .gap(10.0)
+            .motion(motion::CONTROL)
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| st.go(page))
             .child(icon(ic, 16.0).color(if active { p.accent } else { p.ink2 }))
@@ -158,10 +179,14 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         }
         if active {
             r = r.fill(p.nav_active).child(
-                el().size(2.5, 16.0)
+                el().key("nav-active-indicator")
+                    .matched("main:sidebar-indicator")
+                    .motion(motion::INDICATOR)
+                    .size(2.5, 16.0)
                     .radius(1.25)
                     .fill(p.accent_fill)
-                    .absolute(0.0, 9.0),
+                    .absolute(0.0, 9.0)
+                    .a11y_hidden(),
             );
         } else {
             r = r.hover(p.nav_hover);
@@ -400,6 +425,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
     };
 
     let mode_seg = seg_container(
+        "main:mode-seg",
         p,
         vec![
             seg_item(

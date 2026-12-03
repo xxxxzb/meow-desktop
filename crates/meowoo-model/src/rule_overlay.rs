@@ -323,6 +323,9 @@ fn strip_outer_parens(s: &str) -> &str {
             _ => {}
         }
     }
+    if depth != 0 {
+        return trimmed;
+    }
     &trimmed[1..trimmed.len() - 1]
 }
 
@@ -364,7 +367,7 @@ fn split_top_level_logic_terms<'a>(raw: &'a str, op_sep: &str) -> Vec<&'a str> {
                 depth = depth.saturating_sub(1);
                 idx += 1;
             }
-            _ if depth == 0 && raw[idx..].starts_with(op_sep) => {
+            _ if depth == 0 && bytes[idx..].starts_with(sep_bytes) => {
                 parts.push(raw[start..idx].trim());
                 idx += sep_bytes.len();
                 start = idx;
@@ -718,5 +721,38 @@ mod tests {
                 Some(RuleRef::new(raw.clone(), 0))
             );
         }
+    }
+
+    #[test]
+    fn malformed_utf8_and_unbalanced_logic_rules_never_panic_during_alignment() {
+        let base = strs(&[
+            "AND,中文,DIRECT",
+            "OR,((中文,DIRECT",
+            "AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT",
+            "MATCH,节点选择",
+        ]);
+        let mut ov = RuleOverlay::default();
+        ov.set_disabled(
+            RuleRef::new("AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT", 0),
+            true,
+        );
+        let resolved = apply_rule_overlay(&base, Some(&ov));
+        let live = vec![
+            entry(
+                0,
+                "AND",
+                "((DomainSuffix,google.com) && (DstPort,443))",
+                "DIRECT",
+            ),
+            entry(1, "Match", "", "节点选择"),
+        ];
+        assert_eq!(resolved.live_disabled_indices(&live), vec![0]);
+        assert_eq!(
+            resolved.rule_ref_at(Some(&live), 0),
+            Some(RuleRef::new(
+                "AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT",
+                0
+            ))
+        );
     }
 }

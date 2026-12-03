@@ -287,7 +287,7 @@ impl Palette {
             accent_2: rgb_tuple(mocha::LAVENDER),
             accent_text: rgb_tuple(mocha::MAUVE),
             accent_ink: rgb_tuple(mocha::CRUST),
-            accent_soft: tint_dark(mocha::MAUVE, 0.16),
+            accent_soft: tint_dark(mocha::MAUVE, 0.12),
             accent_line: rgba(mocha::MAUVE.0, mocha::MAUVE.1, mocha::MAUVE.2, 0.42),
 
             up: rgb_tuple(mocha::SAPPHIRE),
@@ -300,7 +300,7 @@ impl Palette {
             warn_soft: tint_dark(mocha::YELLOW, 0.14),
             bad: rgb_tuple(mocha::RED),
             bad_ink: rgb_tuple(mocha::RED),
-            bad_soft: tint_dark(mocha::RED, 0.14),
+            bad_soft: tint_dark(mocha::RED, 0.09),
             bad_row: tint_dark(mocha::RED, 0.06),
             info: rgb_tuple(mocha::BLUE),
             info_ink: rgb_tuple(mocha::BLUE),
@@ -569,11 +569,25 @@ mod tests {
         }
         check_blend("latte bad_soft@card_top", light.bad_soft, light.card_top);
         check_blend("mocha accent_soft@win", dark.accent_soft, dark.win);
+        check_blend(
+            "mocha accent_soft@pop_tile",
+            dark.accent_soft,
+            dark.pop_tile,
+        );
+        check_blend("mocha bad_soft@pop_tile", dark.bad_soft, dark.pop_tile);
 
-        // Lock exact 8-bit GPU pixel RGB values for key sidebar/drawer/error composites.
+        // Lock exact 8-bit GPU pixel RGB values for key sidebar/drawer/error/menubar composites.
         assert_eq!(
             to_srgb_u8(composite_over(dark.nav_active, dark.side_bot)),
             (34, 35, 47)
+        );
+        assert_eq!(
+            to_srgb_u8(composite_over(dark.accent_soft, dark.pop_tile)),
+            (67, 64, 89)
+        );
+        assert_eq!(
+            to_srgb_u8(composite_over(dark.bad_soft, dark.pop_tile)),
+            (66, 58, 77)
         );
         assert_eq!(
             to_srgb_u8(composite_over(light.nav_active, light.side_bot)),
@@ -683,6 +697,12 @@ mod tests {
             4.5,
         );
         assert_contrast(
+            &format!("{theme_name} accent_text on accent_soft@pop_tile"),
+            p.accent_text,
+            composite_over(p.accent_soft, p.pop_tile),
+            4.5,
+        );
+        assert_contrast(
             &format!("{theme_name} accent_text on pop"),
             p.accent_text,
             p.pop,
@@ -739,6 +759,7 @@ mod tests {
         let warn_on_card_top = composite_over(p.warn_soft, p.card_top);
         let warn_on_card_bot = composite_over(p.warn_soft, p.card_bot);
         let warn_on_pop = composite_over(p.warn_soft, p.pop);
+        let warn_on_pop_tile = composite_over(p.warn_soft, p.pop_tile);
         let warn_on_side_bot = composite_over(p.warn_soft, p.side_bot);
         assert_contrast(
             &format!("{theme_name} warn_ink on warn_soft@card_top"),
@@ -756,6 +777,12 @@ mod tests {
             &format!("{theme_name} warn_ink on warn_soft@pop"),
             p.warn_ink,
             warn_on_pop,
+            4.5,
+        );
+        assert_contrast(
+            &format!("{theme_name} warn_ink on warn_soft@pop_tile"),
+            p.warn_ink,
+            warn_on_pop_tile,
             4.5,
         );
         assert_contrast(
@@ -809,6 +836,7 @@ mod tests {
         let bad_on_bad_row_top = composite_over(p.bad_soft, bad_row_top);
         let bad_on_bad_row_bot = composite_over(p.bad_soft, bad_row_bot);
         let bad_on_pop = composite_over(p.bad_soft, p.pop);
+        let bad_on_pop_tile = composite_over(p.bad_soft, p.pop_tile);
         assert_contrast(
             &format!("{theme_name} bad_ink on win"),
             p.bad_ink,
@@ -861,6 +889,12 @@ mod tests {
             &format!("{theme_name} bad_ink on bad_soft@pop"),
             p.bad_ink,
             bad_on_pop,
+            4.5,
+        );
+        assert_contrast(
+            &format!("{theme_name} bad_ink on bad_soft@pop_tile"),
+            p.bad_ink,
+            bad_on_pop_tile,
             4.5,
         );
         assert_contrast(

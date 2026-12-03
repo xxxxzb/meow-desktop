@@ -724,7 +724,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                         text("已就绪")
                             .font(sans(11.0, 500.0))
                             .color(p.good_ink)
-                            .group_color(p.accent_ink.alpha(0.85)),
+                            .group_color(p.accent_ink),
                     ),
             );
         }
@@ -771,7 +771,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                         text("前往下载")
                             .font(sans(11.0, 400.0))
                             .color(p.ink3)
-                            .group_color(p.accent_ink.alpha(0.85)),
+                            .group_color(p.accent_ink),
                     ),
             );
         }
@@ -788,7 +788,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     text(compact_quota(u, t))
                         .font(mono(11.0, 400.0))
                         .color(p.ink3)
-                        .group_color(p.accent_ink.alpha(0.75)),
+                        .group_color(p.accent_ink),
                 )
         } else {
             el()
@@ -848,7 +848,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     text("⌘O")
                         .font(sans(12.0, 400.0))
                         .color(p.ink3)
-                        .group_color(p.accent_ink.alpha(0.75)),
+                        .group_color(p.accent_ink),
                 ),
         )
         .child(
@@ -876,7 +876,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     text("⌘Q")
                         .font(sans(12.0, 400.0))
                         .color(p.ink3)
-                        .group_color(p.accent_ink.alpha(0.75)),
+                        .group_color(p.accent_ink),
                 ),
         );
 

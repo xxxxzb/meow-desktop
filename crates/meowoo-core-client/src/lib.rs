@@ -161,8 +161,17 @@ impl CoreClient {
     }
 
     pub async fn set_rule_disabled(&self, index: usize, disabled: bool) -> Result<(), ClientError> {
-        let mut map = serde_json::Map::new();
-        map.insert(index.to_string(), serde_json::Value::Bool(disabled));
+        self.set_rules_disabled(&[(index, disabled)]).await
+    }
+
+    pub async fn set_rules_disabled(&self, states: &[(usize, bool)]) -> Result<(), ClientError> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let mut map = serde_json::Map::with_capacity(states.len());
+        for &(index, disabled) in states {
+            map.insert(index.to_string(), serde_json::Value::Bool(disabled));
+        }
         let body = serde_json::to_vec(&serde_json::Value::Object(map))?;
         let _ = self
             .request(Method::PATCH, "/rules/disable", Some(body), self.timeout)

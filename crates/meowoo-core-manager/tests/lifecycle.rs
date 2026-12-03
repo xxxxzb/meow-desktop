@@ -92,6 +92,102 @@ mod lifecycle_tests {
             .expect("generated TUN config must pass real `meow -t` validation");
     }
 
+    #[tokio::test]
+    async fn rule_overlay_config_validates_spawns_and_replays_disabled_on_real_meow() {
+        use meowoo_core_manager::{extract_base_rules, resolve_runtime_rules};
+        use meowoo_model::{RulePlacement, RuleRef};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping rule overlay lifecycle test: no meow binary installed");
+            return;
+        };
+
+        let sub_yaml = r#"
+proxies: []
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,alpha.test,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - MATCH,节点选择
+"#;
+        let base_rules = extract_base_rules(Some(sub_yaml)).unwrap();
+        let mixed_port = free_port();
+        let mut settings = AppSettings {
+            mixed_port,
+            active_subscription_id: Some("sub-overlay".into()),
+            ..AppSettings::default()
+        };
+        {
+            let ov = settings.active_rule_overlay_mut();
+            ov.record_append("DOMAIN-SUFFIX,pinned.test,节点选择");
+            ov.record_move(
+                RuleRef::new("DOMAIN-SUFFIX,pinned.test,节点选择", 0),
+                RulePlacement::Top,
+                &base_rules,
+            );
+            ov.set_disabled(RuleRef::new("DOMAIN-SUFFIX,pinned.test,节点选择", 0), true);
+            ov.set_disabled(
+                RuleRef::new("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", 0),
+                true,
+            );
+        }
+
+        let yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
+        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
+            .await
+            .expect("rule overlay config must pass real `meow -t`");
+
+        let secret = ensure_secret_file(&dirs).unwrap();
+        let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        health_check(&client, mixed_port.get(), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let live_before = client.rules().await.unwrap();
+        let resolved =
+            resolve_runtime_rules(Some(sub_yaml), settings.active_rule_overlay()).unwrap();
+        let disabled_indices: Vec<(usize, bool)> = resolved
+            .live_disabled_indices(&live_before.rules)
+            .into_iter()
+            .map(|idx| (idx, true))
+            .collect();
+        assert_eq!(disabled_indices, vec![(0, true), (2, true)]);
+        client.set_rules_disabled(&disabled_indices).await.unwrap();
+
+        let live_after = client.rules().await.unwrap();
+        let summary: Vec<(&str, &str, bool)> = live_after
+            .rules
+            .iter()
+            .map(|r| (r.payload.as_str(), r.proxy.as_str(), r.extra.disabled))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("pinned.test", "节点选择", true),
+                ("alpha.test", "DIRECT", false),
+                ("10.0.0.0/8", "DIRECT", true),
+                ("", "节点选择", false),
+            ]
+        );
+
+        core.stop_gracefully().await;
+    }
+
     #[test]
     fn bundled_binary_resolution_prefers_current_pointer_over_bundled() {
         let tmp = tempfile::tempdir().unwrap();

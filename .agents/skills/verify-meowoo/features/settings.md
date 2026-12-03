@@ -4,7 +4,7 @@ Settings let a user configure appearance (`跟随系统` / `深色` / `浅色`),
 
 ## Sub-features
 
-- `settings-theme` switches theme preference via `theme-跟随系统`, `theme-深色`, and `theme-浅色`.
+- `settings-theme` switches appearance mode via `theme-跟随系统`, `theme-深色`, and `theme-浅色`, and orthogonally selects color-theme presets via `set-color-theme-catppuccin`, `set-color-theme-aurora-mist`, `set-color-theme-cloud-iris`, and `set-color-theme-pastel-porcelain` (synced live with the topbar palette popover and menubar flyout).
 - `settings-subscriptions` manages subscription rows (`sub-add-btn`, `sub-row-*`, `sub-use-*`, `sub-ref-*`, `sub-del-*`).
 - `settings-network` toggles `set-sysproxy` (synchronized within 1 frame with toolbar `tb-sysproxy`, menubar flyout, and native tray via optimistic update), `set-tun`, `set-lan`, edits `set-port-in`, and toggles DNS mode (`dns-mode-fakeip`, `dns-mode-redir`).
 - `settings-sysproxy-takeover` surfaces `OtherApp` system proxy state proactively (`set-sysproxy-other-badge`, `set-sysproxy-other-status`, `tb-sysproxy-conflict-dot`), rolls optimistic toggles cleanly back to the backend's authoritative `SystemProxyState` on conflict or OS failure, and drives the Chinese takeover confirmation card (`sysproxy-takeover-card`, `sysproxy-takeover-confirm`, `sysproxy-takeover-cancel`, `sysproxy-takeover-close`) for active local proxies, remote proxies, and PAC Auto-Config.
@@ -27,7 +27,7 @@ Preconditions:
 - **Capture baseline Settings page.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature settings --scene settings --label before-settings --chrome`. Assert `page-Settings`, `theme-深色`, `theme-浅色`, `sub-add-btn`, `set-port-in`, `app-update-row`, `app-check-update`, `set-auto-app-update`, and `ch-stable` are present.
 - **Switch to Light theme and Alpha channel.** Write `/tmp/meowoo-verify-$RUN_ID/settings-toggle.json` containing `[{"t": 0.1, "type": "tap", "key": "theme-浅色"}, {"t": 0.3, "type": "tap", "key": "ch-alpha"}, {"t": 0.9, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature settings --scene settings --label after-light-alpha --script "/tmp/meowoo-verify-$RUN_ID/settings-toggle.json" --at mark:end`. Inspect `after-light-alpha.png` to confirm the light palette settled completely and `Alpha` is selected.
 - **Verify Application Self-Update scenes (dark/light, 960x640 & 1280x820, all states & sidebar pill).**
-  - Write `/tmp/meowoo-verify-$RUN_ID/scroll-settings.json` containing `[{"t": 0.05, "type": "wheel", "x": 640, "y": 400, "dy": -520}, {"t": 0.35, "type": "mark", "name": "end"}]` to scroll the Application and Core sections into the viewport.
+  - Write `/tmp/meowoo-verify-$RUN_ID/scroll-settings.json` containing `[{"t": 0.05, "type": "wheel", "x": 640, "y": 400, "dy": -720}, {"t": 0.35, "type": "mark", "name": "end"}]` to scroll the Application and Core sections into the viewport.
   - Drive `--scene settings-update-checking`, `--scene settings-update-downloading`, `--scene settings-update-ready` (`1280x820` & `960x640`), `--scene settings-update-ready-light` (`960x640`), `--scene settings-update-manual`, and `--scene settings-update-failed` with `--script "/tmp/meowoo-verify-$RUN_ID/scroll-settings.json" --at mark:end --chrome`.
   - Assert `app-update-busy` in checking/downloading, `app-update-progress` in downloading, `app-restart-update` and `sb-app-update-pill` in ready, `app-manual-download` and `sb-app-update-pill` in manual, and `app-retry-update` (with `sb-app-update-pill` absent) in failed. Visually inspect every PNG to confirm clear separation of `应用（Meowoo）` vs `代理内核（meow-rs）` with zero overlap or clipping.
 - **Verify OtherApp conflict & takeover confirmation (dark/light, 960x640 & 1280x820, PAC).**
@@ -43,5 +43,5 @@ Preconditions:
 ## Gotchas
 
 - Theme transitions crossfade smoothly over ~0.4s; leave at least `0.6s` between clicking `theme-浅色` / `theme-深色` and `mark:end` so screenshots capture the settled palette instead of mid-fade gray.
-- Because `应用（Meowoo）` sits directly above `代理内核（meow-rs）` below the DNS section, scroll the Settings pane (`wheel dy: -520`) before capturing cropped or visual screenshots of `app-update-row`.
+- Because `应用（Meowoo）` sits directly above `代理内核（meow-rs）` below the DNS section, scroll the Settings pane (`wheel dy: -720`) before capturing cropped or visual screenshots of `app-update-row`.
 - Never toggle `set-sysproxy` or `set-tun` against a live non-isolated user session; keep live system-proxy tests inside unit tests or disposable environments.

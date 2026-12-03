@@ -1,5 +1,7 @@
-//! Catppuccin Mocha (dark) and Latte (light) design tokens with Mauve as the primary accent.
+//! Multi-theme dual-mode design tokens (Catppuccin Mocha/Latte default + Aurora Mist,
+//! Cloud & Iris, and Pastel Porcelain) with mathematical WCAG 2.1 contrast gates.
 
+use meowoo_model::ColorTheme;
 use rune::{Color, Family, Shadow, TextStyle};
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
@@ -93,6 +95,9 @@ mod latte {
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
+    /// Enables multi-pastel ambient glows, segmented 3-stop chart curves, and gradient accents.
+    pub multi_pastel: bool,
+
     pub win: Color,
     pub side_top: Color,
     pub side_bot: Color,
@@ -134,6 +139,8 @@ pub struct Palette {
     pub accent_ink: Color,
     pub accent_soft: Color,
     pub accent_line: Color,
+    pub accent_grad_start: Color,
+    pub accent_grad_end: Color,
 
     pub up: Color,
     pub up_ink: Color,
@@ -151,6 +158,20 @@ pub struct Palette {
     pub info_ink: Color,
     pub info_soft: Color,
 
+    /// 3-stop horizontal gradient colors for download traffic curves and filled areas.
+    pub chart_stops: [Color; 3],
+    /// 3-stop ambient glow colors for sidebar, topbar, and menubar header auras.
+    pub aura_stops: [Color; 3],
+    /// Semantic rule-hit progress bar colors: [proxy/default, direct, ai, media/group, reject].
+    pub rule_bar_colors: [Color; 5],
+    /// Signature 4-dot swatch preview colors (3 primary gradient stops + upload/mint tone).
+    pub preview_dots: [Color; 4],
+
+    brand_top_color: Color,
+    brand_bot_color: Color,
+    brand_stroke_color: Color,
+    shadow_base: (u8, u8, u8),
+
     pub card_shadow: Option<Shadow>,
 }
 
@@ -166,13 +187,39 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-#[cfg(test)]
-fn linear_to_srgb(c: f32) -> f32 {
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.003_130_8 {
         12.92 * c
     } else {
         1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Interpolates between two `rune::Color`s in perceptual sRGB space so pastel gradients stay vibrant.
+#[must_use]
+pub(crate) fn lerp_srgb(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: f32, cb: f32| {
+        let s = linear_to_srgb(ca) * (1.0 - t) + linear_to_srgb(cb) * t;
+        srgb_to_linear(s)
+    };
+    Color {
+        r: mix(a.r, b.r),
+        g: mix(a.g, b.g),
+        b: mix(a.b, b.b),
+        a: a.a * (1.0 - t) + b.a * t,
+    }
+}
+
+/// Evaluates a smooth 3-stop horizontal gradient at normalized `t` in `0.0..=1.0`.
+#[must_use]
+pub(crate) fn sample_tri_gradient(stops: [Color; 3], t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.5 {
+        lerp_srgb(stops[0], stops[1], t * 2.0)
+    } else {
+        lerp_srgb(stops[1], stops[2], (t - 0.5) * 2.0)
     }
 }
 
@@ -210,47 +257,56 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     }
 }
 
+fn overlay((r, g, b): (u8, u8, u8), css_alpha: f32) -> Color {
+    rgba(r, g, b, css_alpha.clamp(0.0, 1.0))
+}
+
 /// Neutral translucent Mocha Text (`#cdd6f4`) overlay for Rune's default `srgb_blend = true`.
 fn white_on_dark(css_alpha: f32) -> Color {
-    rgba(
-        mocha::TEXT.0,
-        mocha::TEXT.1,
-        mocha::TEXT.2,
-        css_alpha.clamp(0.0, 1.0),
-    )
+    overlay(mocha::TEXT, css_alpha)
 }
 
 /// Neutral translucent Latte Text (`#4c4f69`) overlay for Rune's default `srgb_blend = true`.
 fn black_on_light(css_alpha: f32) -> Color {
-    rgba(
-        latte::TEXT.0,
-        latte::TEXT.1,
-        latte::TEXT.2,
-        css_alpha.clamp(0.0, 1.0),
-    )
+    overlay(latte::TEXT, css_alpha)
 }
 
-/// Colored soft-tint overlay for Mocha dark surfaces under Rune's default `srgb_blend = true`.
-fn tint_dark((r, g, b): (u8, u8, u8), css_alpha: f32) -> Color {
-    rgba(r, g, b, css_alpha.clamp(0.0, 1.0))
+/// Colored soft-tint overlay for dark surfaces under Rune's default `srgb_blend = true`.
+fn tint_dark(c: (u8, u8, u8), css_alpha: f32) -> Color {
+    overlay(c, css_alpha)
 }
 
-/// Colored soft-tint overlay for Latte light surfaces under Rune's default `srgb_blend = true`.
-fn tint_light((r, g, b): (u8, u8, u8), css_alpha: f32) -> Color {
-    rgba(r, g, b, css_alpha.clamp(0.0, 1.0))
+/// Colored soft-tint overlay for light surfaces under Rune's default `srgb_blend = true`.
+fn tint_light(c: (u8, u8, u8), css_alpha: f32) -> Color {
+    overlay(c, css_alpha)
 }
 
 impl Palette {
+    /// Resolves any of the 4 orthogonal [`ColorTheme`] presets in dark or light mode.
     #[must_use]
-    pub fn of(dark: bool) -> Self {
-        if dark { Self::dark() } else { Self::light() }
+    pub fn resolve(preset: ColorTheme, dark: bool) -> Self {
+        match (preset, dark) {
+            (ColorTheme::Catppuccin, true) => Self::dark(),
+            (ColorTheme::Catppuccin, false) => Self::light(),
+            (ColorTheme::AuroraMist, true) => Self::aurora_mist_dark(),
+            (ColorTheme::AuroraMist, false) => Self::aurora_mist_light(),
+            (ColorTheme::CloudIris, true) => Self::cloud_iris_dark(),
+            (ColorTheme::CloudIris, false) => Self::cloud_iris_light(),
+            (ColorTheme::PastelPorcelain, true) => Self::pastel_porcelain_dark(),
+            (ColorTheme::PastelPorcelain, false) => Self::pastel_porcelain_light(),
+        }
     }
 
     /// Catppuccin Mocha (dark) palette with Mauve (`#cba6f7`) primary accent.
     #[must_use]
     pub fn dark() -> Self {
+        let mauve = rgb_tuple(mocha::MAUVE);
+        let lavender = rgb_tuple(mocha::LAVENDER);
+        let pink = rgb_tuple(mocha::PINK);
+        let sapphire = rgb_tuple(mocha::SAPPHIRE);
         Self {
             dark: true,
+            multi_pastel: false,
             win: rgb_tuple(mocha::MANTLE),
             side_top: rgb_tuple(mocha::CRUST),
             side_bot: rgb_tuple(mocha::CRUST),
@@ -270,24 +326,9 @@ impl Palette {
             line: white_on_dark(0.08),
             line2: white_on_dark(0.13),
             line3: white_on_dark(0.20),
-            dashed_line: rgba(
-                mocha::OVERLAY0.0,
-                mocha::OVERLAY0.1,
-                mocha::OVERLAY0.2,
-                0.32,
-            ),
-            field_line: rgba(
-                mocha::SURFACE2.0,
-                mocha::SURFACE2.1,
-                mocha::SURFACE2.2,
-                0.55,
-            ),
-            step_line: rgba(
-                mocha::OVERLAY0.0,
-                mocha::OVERLAY0.1,
-                mocha::OVERLAY0.2,
-                0.45,
-            ),
+            dashed_line: overlay(mocha::OVERLAY0, 0.32),
+            field_line: overlay(mocha::SURFACE2, 0.55),
+            step_line: overlay(mocha::OVERLAY0, 0.45),
             nav_hover: white_on_dark(0.05),
             nav_active: white_on_dark(0.09),
             row_hover: white_on_dark(0.04),
@@ -299,15 +340,17 @@ impl Palette {
             ink2: rgb_tuple(mocha::SUBTEXT1),
             ink3: rgb_tuple(mocha::SUBTEXT0),
 
-            accent: rgb_tuple(mocha::MAUVE),
-            accent_fill: rgb_tuple(mocha::MAUVE),
-            accent_2: rgb_tuple(mocha::LAVENDER),
-            accent_text: rgb_tuple(mocha::MAUVE),
+            accent: mauve,
+            accent_fill: mauve,
+            accent_2: lavender,
+            accent_text: mauve,
             accent_ink: rgb_tuple(mocha::CRUST),
             accent_soft: tint_dark(mocha::MAUVE, 0.12),
-            accent_line: rgba(mocha::MAUVE.0, mocha::MAUVE.1, mocha::MAUVE.2, 0.42),
+            accent_line: overlay(mocha::MAUVE, 0.42),
+            accent_grad_start: mauve,
+            accent_grad_end: mauve,
 
-            up: rgb_tuple(mocha::SAPPHIRE),
+            up: sapphire,
             up_ink: rgb_tuple(mocha::SUBTEXT1),
             good: rgb_tuple(mocha::GREEN),
             good_ink: rgb_tuple(mocha::GREEN),
@@ -323,6 +366,21 @@ impl Palette {
             info_ink: rgb_tuple(mocha::BLUE),
             info_soft: tint_dark(mocha::BLUE, 0.15),
 
+            chart_stops: [mauve, mauve, mauve],
+            aura_stops: [lavender, mauve, pink],
+            rule_bar_colors: [
+                mauve,
+                rgb_tuple(mocha::SUBTEXT0).alpha(0.55),
+                mauve,
+                mauve,
+                mauve,
+            ],
+            preview_dots: [lavender, mauve, pink, sapphire],
+            brand_top_color: lavender,
+            brand_bot_color: mauve,
+            brand_stroke_color: rgb_tuple(mocha::CRUST),
+            shadow_base: mocha::CRUST,
+
             card_shadow: None,
         }
     }
@@ -330,8 +388,13 @@ impl Palette {
     /// Catppuccin Latte (light) palette with Mauve (`#8839ef`) primary accent.
     #[must_use]
     pub fn light() -> Self {
+        let mauve = rgb_tuple(latte::MAUVE);
+        let lavender = rgb_tuple(latte::LAVENDER);
+        let pink = rgb_tuple(latte::PINK);
+        let sapphire = rgb_tuple(latte::SAPPHIRE);
         Self {
             dark: false,
+            multi_pastel: false,
             win: rgb_tuple(latte::BASE),
             side_top: rgb_tuple(latte::MANTLE),
             side_bot: rgb_tuple(latte::MANTLE),
@@ -351,24 +414,9 @@ impl Palette {
             line: black_on_light(0.08),
             line2: black_on_light(0.13),
             line3: black_on_light(0.20),
-            dashed_line: rgba(
-                latte::SURFACE2.0,
-                latte::SURFACE2.1,
-                latte::SURFACE2.2,
-                0.50,
-            ),
-            field_line: rgba(
-                latte::SURFACE1.0,
-                latte::SURFACE1.1,
-                latte::SURFACE1.2,
-                0.85,
-            ),
-            step_line: rgba(
-                latte::OVERLAY0.0,
-                latte::OVERLAY0.1,
-                latte::OVERLAY0.2,
-                0.55,
-            ),
+            dashed_line: overlay(latte::SURFACE2, 0.50),
+            field_line: overlay(latte::SURFACE1, 0.85),
+            step_line: overlay(latte::OVERLAY0, 0.55),
             nav_hover: black_on_light(0.045),
             nav_active: black_on_light(0.08),
             row_hover: black_on_light(0.035),
@@ -380,15 +428,17 @@ impl Palette {
             ink2: rgb_tuple(latte::SUBTEXT1),
             ink3: rgb_tuple(latte::SUBTEXT1),
 
-            accent: rgb_tuple(latte::MAUVE),
-            accent_fill: rgb_tuple(latte::MAUVE),
+            accent: mauve,
+            accent_fill: mauve,
             accent_2: rgb(0x74, 0x29, 0xdc),
             accent_text: rgb(0x74, 0x29, 0xdc),
             accent_ink: rgb(0xff, 0xff, 0xff),
             accent_soft: tint_light(latte::MAUVE, 0.09),
-            accent_line: rgba(latte::MAUVE.0, latte::MAUVE.1, latte::MAUVE.2, 0.38),
+            accent_line: overlay(latte::MAUVE, 0.38),
+            accent_grad_start: mauve,
+            accent_grad_end: mauve,
 
-            up: rgb_tuple(latte::SAPPHIRE),
+            up: sapphire,
             up_ink: rgb_tuple(latte::SUBTEXT1),
             good: rgb_tuple(latte::GREEN),
             good_ink: rgb_tuple(latte::TEXT),
@@ -404,40 +454,694 @@ impl Palette {
             info_ink: rgb_tuple(latte::TEXT),
             info_soft: tint_light(latte::BLUE, 0.10),
 
+            chart_stops: [mauve, mauve, mauve],
+            aura_stops: [lavender, mauve, pink],
+            rule_bar_colors: [
+                mauve,
+                rgb_tuple(latte::SUBTEXT1).alpha(0.55),
+                mauve,
+                mauve,
+                mauve,
+            ],
+            preview_dots: [lavender, mauve, pink, sapphire],
+            brand_top_color: rgb_tuple(mocha::LAVENDER),
+            brand_bot_color: rgb_tuple(mocha::MAUVE),
+            brand_stroke_color: rgb_tuple(mocha::CRUST),
+            shadow_base: latte::TEXT,
+
             card_shadow: Some(Shadow {
                 x: 0.0,
                 y: 2.0,
                 blur: 8.0,
                 spread: -3.0,
-                color: rgba(latte::TEXT.0, latte::TEXT.1, latte::TEXT.2, 0.12),
+                color: overlay(latte::TEXT, 0.12),
                 inset: false,
             }),
         }
     }
 
-    /// Neutral shadow tint matching Catppuccin Crust (Mocha) or Text (Latte).
+    /// 晨曦极光 · Light: porcelain white + lavender blue (`#789BF8`) -> soft lilac (`#A78BFA`)
+    /// -> dawn pink (`#E792C4`) + mint teal (`#5BC5B8`).
+    #[must_use]
+    pub fn aurora_mist_light() -> Self {
+        let ink_base = (0x26, 0x29, 0x42);
+        let sky = (0x78, 0x9b, 0xf8);
+        let lilac = (0xa7, 0x8b, 0xfa);
+        let pink = (0xe7, 0x92, 0xc4);
+        let mint = (0x5b, 0xc5, 0xb8);
+        let accent_fill_rgb = (0x67, 0x56, 0xe3);
+
+        Self {
+            dark: false,
+            multi_pastel: true,
+            win: rgb(0xf4, 0xf5, 0xfb),
+            side_top: rgb(0xeb, 0xf0, 0xfc),
+            side_bot: rgb(0xf4, 0xec, 0xf6),
+            card_top: rgb(0xff, 0xff, 0xff),
+            card_bot: rgb(0xfb, 0xfa, 0xfe),
+            card_hover: rgb(0xf5, 0xf4, 0xfc),
+            pop: rgb(0xf6, 0xf5, 0xfc),
+            pop_tile: rgb(0xff, 0xff, 0xff),
+            pop_tile_hover: rgb(0xf9, 0xf7, 0xfe),
+            field_bg: rgb(0xff, 0xff, 0xff),
+            seg_bg: overlay(ink_base, 0.055),
+            seg_on: rgb(0xff, 0xff, 0xff),
+            switch_off: rgb(0xc2, 0xc6, 0xd8),
+            knob: rgb(0xff, 0xff, 0xff),
+            knob_on: rgb(0xff, 0xff, 0xff),
+            hl: rgba(255, 255, 255, 0.92),
+            line: overlay(ink_base, 0.08),
+            line2: overlay(ink_base, 0.13),
+            line3: overlay(ink_base, 0.21),
+            dashed_line: overlay((0x96, 0x9b, 0xb8), 0.55),
+            field_line: overlay((0xb4, 0xb8, 0xd1), 0.85),
+            step_line: overlay((0x8e, 0x93, 0xb0), 0.55),
+            nav_hover: overlay(ink_base, 0.045),
+            nav_active: overlay(sky, 0.14),
+            row_hover: overlay(ink_base, 0.035),
+            chip_bg: overlay(ink_base, 0.075),
+            tag_bg: overlay(ink_base, 0.05),
+            bar_track: overlay(ink_base, 0.075),
+
+            ink: rgb_tuple(ink_base),
+            ink2: rgb(0x46, 0x4b, 0x6b),
+            ink3: rgb(0x55, 0x5a, 0x7a),
+
+            accent: rgb(0x58, 0x46, 0xd2),
+            accent_fill: rgb_tuple(accent_fill_rgb),
+            accent_2: rgb(0x52, 0x41, 0xc8),
+            accent_text: rgb(0x4f, 0x3e, 0xc4),
+            accent_ink: rgb(0xff, 0xff, 0xff),
+            accent_soft: tint_light(lilac, 0.13),
+            accent_line: overlay(sky, 0.48),
+            accent_grad_start: rgb(0x5e, 0x7b, 0xee),
+            accent_grad_end: rgb(0x88, 0x65, 0xec),
+
+            up: rgb(0x28, 0x97, 0x8a),
+            up_ink: rgb(0x46, 0x4b, 0x6b),
+            good: rgb(0x26, 0x94, 0x7a),
+            good_ink: rgb(0x16, 0x62, 0x51),
+            good_soft: tint_light(mint, 0.17),
+            warn: rgb(0xc4, 0x79, 0x1c),
+            warn_ink: rgb(0x7c, 0x49, 0x09),
+            warn_soft: tint_light((0xf2, 0xb8, 0x68), 0.21),
+            bad: rgb(0xcf, 0x45, 0x75),
+            bad_ink: rgb(0x9b, 0x1e, 0x4c),
+            bad_soft: tint_light(pink, 0.18),
+            bad_row: tint_light(pink, 0.08),
+            info: rgb(0x47, 0x72, 0xe0),
+            info_ink: rgb(0x24, 0x49, 0xad),
+            info_soft: tint_light(sky, 0.15),
+
+            chart_stops: [
+                rgb(0x59, 0x7c, 0xeb),
+                rgb(0x8b, 0x6b, 0xf0),
+                rgb(0xcf, 0x5b, 0x9e),
+            ],
+            aura_stops: [rgb_tuple(sky), rgb_tuple(lilac), rgb_tuple(pink)],
+            rule_bar_colors: [
+                rgb(0x7b, 0x68, 0xee),
+                rgb(0x46, 0x80, 0xdc),
+                rgb(0xcc, 0x58, 0x9b),
+                rgb(0x8e, 0x6c, 0xe6),
+                rgb(0xd4, 0x65, 0x60),
+            ],
+            preview_dots: [
+                rgb_tuple(sky),
+                rgb_tuple(lilac),
+                rgb_tuple(pink),
+                rgb_tuple(mint),
+            ],
+            brand_top_color: rgb_tuple(sky),
+            brand_bot_color: rgb_tuple(lilac),
+            brand_stroke_color: rgb(0x17, 0x1a, 0x2e),
+            shadow_base: ink_base,
+
+            card_shadow: Some(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 10.0,
+                spread: -3.0,
+                color: overlay(ink_base, 0.11),
+                inset: false,
+            }),
+        }
+    }
+
+    /// 晨曦极光 · Dark: deep indigo-violet grey (`#131420`) + sky blue (`#89B4FA`)
+    /// -> lilac (`#CBA6F7`) -> rose pink (`#F5B8DA`) + mint teal (`#94E2D5`).
+    #[must_use]
+    pub fn aurora_mist_dark() -> Self {
+        let ink_base = (0xe6, 0xe8, 0xfa);
+        let sky = (0x89, 0xb4, 0xfa);
+        let lilac = (0xcb, 0xa6, 0xf7);
+        let pink = (0xf5, 0xb8, 0xda);
+        let mint = (0x94, 0xe2, 0xd5);
+        let crust = (0x0e, 0x0f, 0x1a);
+
+        Self {
+            dark: true,
+            multi_pastel: true,
+            win: rgb(0x13, 0x14, 0x20),
+            side_top: rgb(0x16, 0x18, 0x29),
+            side_bot: rgb(0x12, 0x13, 0x1f),
+            card_top: rgb(0x1b, 0x1d, 0x2f),
+            card_bot: rgb(0x18, 0x1a, 0x2a),
+            card_hover: rgb(0x25, 0x28, 0x40),
+            pop: rgb(0x19, 0x1b, 0x2c),
+            pop_tile: rgb(0x22, 0x25, 0x3b),
+            pop_tile_hover: rgb(0x2c, 0x30, 0x4b),
+            field_bg: rgb(0x10, 0x11, 0x1c),
+            seg_bg: overlay(ink_base, 0.055),
+            seg_on: rgb(0x2a, 0x2e, 0x47),
+            switch_off: rgb(0x3a, 0x3f, 0x5c),
+            knob: rgb(0xc4, 0xc9, 0xe4),
+            knob_on: rgb_tuple(crust),
+            hl: overlay(ink_base, 0.045),
+            line: overlay(ink_base, 0.085),
+            line2: overlay(ink_base, 0.14),
+            line3: overlay(ink_base, 0.22),
+            dashed_line: overlay((0x74, 0x7a, 0x99), 0.36),
+            field_line: overlay((0x5b, 0x60, 0x7e), 0.58),
+            step_line: overlay((0x74, 0x7a, 0x99), 0.48),
+            nav_hover: overlay(ink_base, 0.055),
+            nav_active: overlay(sky, 0.15),
+            row_hover: overlay(ink_base, 0.04),
+            chip_bg: overlay(ink_base, 0.095),
+            tag_bg: overlay(ink_base, 0.065),
+            bar_track: overlay(ink_base, 0.095),
+
+            ink: rgb_tuple(ink_base),
+            ink2: rgb(0xbd, 0xc2, 0xe0),
+            ink3: rgb(0xa3, 0xa9, 0xcb),
+
+            accent: rgb_tuple(lilac),
+            accent_fill: rgb_tuple(lilac),
+            accent_2: rgb_tuple(sky),
+            accent_text: rgb(0xd8, 0xbc, 0xfa),
+            accent_ink: rgb_tuple(crust),
+            accent_soft: tint_dark(lilac, 0.14),
+            accent_line: overlay(lilac, 0.44),
+            accent_grad_start: rgb_tuple(sky),
+            accent_grad_end: rgb_tuple(lilac),
+
+            up: rgb_tuple(mint),
+            up_ink: rgb(0xc7, 0xd0, 0xec),
+            good: rgb_tuple(mint),
+            good_ink: rgb_tuple(mint),
+            good_soft: tint_dark(mint, 0.14),
+            warn: rgb(0xf8, 0xd8, 0x9c),
+            warn_ink: rgb(0xf8, 0xd8, 0x9c),
+            warn_soft: tint_dark((0xf8, 0xd8, 0x9c), 0.14),
+            bad: rgb(0xf5, 0x9a, 0xb8),
+            bad_ink: rgb(0xf8, 0xab, 0xc5),
+            bad_soft: tint_dark((0xf5, 0x9a, 0xb8), 0.12),
+            bad_row: tint_dark((0xf5, 0x9a, 0xb8), 0.06),
+            info: rgb_tuple(sky),
+            info_ink: rgb(0x9d, 0xc2, 0xfc),
+            info_soft: tint_dark(sky, 0.15),
+
+            chart_stops: [rgb_tuple(sky), rgb_tuple(lilac), rgb_tuple(pink)],
+            aura_stops: [rgb_tuple(sky), rgb_tuple(lilac), rgb_tuple(pink)],
+            rule_bar_colors: [
+                rgb_tuple(lilac),
+                rgb_tuple(sky),
+                rgb_tuple(pink),
+                rgb(0xb4, 0xbe, 0xfe),
+                rgb(0xf6, 0xb5, 0x9e),
+            ],
+            preview_dots: [
+                rgb_tuple(sky),
+                rgb_tuple(lilac),
+                rgb_tuple(pink),
+                rgb_tuple(mint),
+            ],
+            brand_top_color: rgb_tuple(sky),
+            brand_bot_color: rgb_tuple(lilac),
+            brand_stroke_color: rgb_tuple(crust),
+            shadow_base: crust,
+
+            card_shadow: None,
+        }
+    }
+
+    /// 晴空薄雾 · Light: cool cloud white + glacier sky (`#4AA8E8`) -> iris blue (`#788BF6`)
+    /// -> soft lilac (`#AC92F8`) + sea-salt mint (`#45C4A0`).
+    #[must_use]
+    pub fn cloud_iris_light() -> Self {
+        let ink_base = (0x1e, 0x2b, 0x3e);
+        let glacier = (0x4a, 0xa8, 0xe8);
+        let iris = (0x78, 0x8b, 0xf6);
+        let lilac = (0xac, 0x92, 0xf8);
+        let mint = (0x45, 0xc4, 0xa0);
+
+        Self {
+            dark: false,
+            multi_pastel: true,
+            win: rgb(0xf1, 0xf6, 0xfc),
+            side_top: rgb(0xe3, 0xee, 0xfa),
+            side_bot: rgb(0xed, 0xf4, 0xfb),
+            card_top: rgb(0xff, 0xff, 0xff),
+            card_bot: rgb(0xf8, 0xfb, 0xff),
+            card_hover: rgb(0xf2, 0xf7, 0xfd),
+            pop: rgb(0xf2, 0xf7, 0xfc),
+            pop_tile: rgb(0xff, 0xff, 0xff),
+            pop_tile_hover: rgb(0xf5, 0xfa, 0xff),
+            field_bg: rgb(0xff, 0xff, 0xff),
+            seg_bg: overlay(ink_base, 0.055),
+            seg_on: rgb(0xff, 0xff, 0xff),
+            switch_off: rgb(0xbd, 0xcb, 0xdc),
+            knob: rgb(0xff, 0xff, 0xff),
+            knob_on: rgb(0xff, 0xff, 0xff),
+            hl: rgba(255, 255, 255, 0.92),
+            line: overlay(ink_base, 0.08),
+            line2: overlay(ink_base, 0.13),
+            line3: overlay(ink_base, 0.21),
+            dashed_line: overlay((0x8e, 0xa1, 0xb8), 0.55),
+            field_line: overlay((0xac, 0xbe, 0xd4), 0.85),
+            step_line: overlay((0x84, 0x98, 0xb0), 0.55),
+            nav_hover: overlay(ink_base, 0.045),
+            nav_active: overlay(glacier, 0.14),
+            row_hover: overlay(ink_base, 0.035),
+            chip_bg: overlay(ink_base, 0.075),
+            tag_bg: overlay(ink_base, 0.05),
+            bar_track: overlay(ink_base, 0.075),
+
+            ink: rgb_tuple(ink_base),
+            ink2: rgb(0x3e, 0x50, 0x68),
+            ink3: rgb(0x4d, 0x60, 0x78),
+
+            accent: rgb(0x28, 0x60, 0xc8),
+            accent_fill: rgb(0x33, 0x70, 0xdc),
+            accent_2: rgb(0x25, 0x5c, 0xc2),
+            accent_text: rgb(0x21, 0x57, 0xbd),
+            accent_ink: rgb(0xff, 0xff, 0xff),
+            accent_soft: tint_light(glacier, 0.13),
+            accent_line: overlay(glacier, 0.46),
+            accent_grad_start: rgb(0x2b, 0x8b, 0xd1),
+            accent_grad_end: rgb(0x62, 0x77, 0xec),
+
+            up: rgb(0x20, 0x96, 0x76),
+            up_ink: rgb(0x3e, 0x50, 0x68),
+            good: rgb(0x20, 0x96, 0x76),
+            good_ink: rgb(0x11, 0x5f, 0x4a),
+            good_soft: tint_light(mint, 0.18),
+            warn: rgb(0xc2, 0x78, 0x19),
+            warn_ink: rgb(0x78, 0x48, 0x06),
+            warn_soft: tint_light((0xf0, 0xb9, 0x60), 0.22),
+            bad: rgb(0xd0, 0x42, 0x64),
+            bad_ink: rgb(0x9b, 0x19, 0x3b),
+            bad_soft: tint_light((0xe5, 0x6e, 0x8a), 0.16),
+            bad_row: tint_light((0xe5, 0x6e, 0x8a), 0.07),
+            info: rgb(0x29, 0x76, 0xc7),
+            info_ink: rgb(0x18, 0x4e, 0x8c),
+            info_soft: tint_light(glacier, 0.16),
+
+            chart_stops: [
+                rgb(0x29, 0x8a, 0xd1),
+                rgb(0x61, 0x76, 0xeb),
+                rgb(0x8e, 0x6e, 0xeb),
+            ],
+            aura_stops: [rgb_tuple(glacier), rgb_tuple(mint), rgb_tuple(lilac)],
+            rule_bar_colors: [
+                rgb(0x61, 0x76, 0xeb),
+                rgb(0x29, 0x8a, 0xd1),
+                rgb(0x20, 0x96, 0x76),
+                rgb(0x8e, 0x6e, 0xeb),
+                rgb(0xcf, 0x5b, 0x7b),
+            ],
+            preview_dots: [
+                rgb_tuple(glacier),
+                rgb_tuple(iris),
+                rgb_tuple(lilac),
+                rgb_tuple(mint),
+            ],
+            brand_top_color: rgb_tuple(glacier),
+            brand_bot_color: rgb_tuple(iris),
+            brand_stroke_color: rgb(0x10, 0x18, 0x28),
+            shadow_base: ink_base,
+
+            card_shadow: Some(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 10.0,
+                spread: -3.0,
+                color: overlay(ink_base, 0.11),
+                inset: false,
+            }),
+        }
+    }
+
+    /// 晴空薄雾 · Dark: deep sea graphite blue (`#101624`) + glacier cyan (`#74C7EC`)
+    /// -> iris blue (`#89B4FA`) -> pale lilac (`#BEB2FF`) + sea-salt mint (`#7ADBC0`).
+    #[must_use]
+    pub fn cloud_iris_dark() -> Self {
+        let ink_base = (0xe2, 0xec, 0xf8);
+        let cyan = (0x74, 0xc7, 0xec);
+        let iris = (0x89, 0xb4, 0xfa);
+        let lilac = (0xbe, 0xb2, 0xff);
+        let mint = (0x7a, 0xdb, 0xc0);
+        let crust = (0x0b, 0x10, 0x1c);
+
+        Self {
+            dark: true,
+            multi_pastel: true,
+            win: rgb(0x10, 0x16, 0x24),
+            side_top: rgb(0x14, 0x1d, 0x30),
+            side_bot: rgb(0x0f, 0x15, 0x22),
+            card_top: rgb(0x17, 0x20, 0x33),
+            card_bot: rgb(0x14, 0x1c, 0x2d),
+            card_hover: rgb(0x20, 0x2c, 0x45),
+            pop: rgb(0x15, 0x1e, 0x30),
+            pop_tile: rgb(0x1e, 0x2a, 0x42),
+            pop_tile_hover: rgb(0x27, 0x35, 0x52),
+            field_bg: rgb(0x0c, 0x11, 0x1d),
+            seg_bg: overlay(ink_base, 0.055),
+            seg_on: rgb(0x24, 0x32, 0x4e),
+            switch_off: rgb(0x32, 0x41, 0x5e),
+            knob: rgb(0xbb, 0xcc, 0xe2),
+            knob_on: rgb_tuple(crust),
+            hl: overlay(ink_base, 0.045),
+            line: overlay(ink_base, 0.085),
+            line2: overlay(ink_base, 0.14),
+            line3: overlay(ink_base, 0.22),
+            dashed_line: overlay((0x68, 0x7e, 0x9c), 0.36),
+            field_line: overlay((0x50, 0x65, 0x85), 0.58),
+            step_line: overlay((0x68, 0x7e, 0x9c), 0.48),
+            nav_hover: overlay(ink_base, 0.055),
+            nav_active: overlay(cyan, 0.14),
+            row_hover: overlay(ink_base, 0.04),
+            chip_bg: overlay(ink_base, 0.095),
+            tag_bg: overlay(ink_base, 0.065),
+            bar_track: overlay(ink_base, 0.095),
+
+            ink: rgb_tuple(ink_base),
+            ink2: rgb(0xb4, 0xc6, 0xde),
+            ink3: rgb(0x9a, 0xaf, 0xcc),
+
+            accent: rgb_tuple(cyan),
+            accent_fill: rgb_tuple(cyan),
+            accent_2: rgb_tuple(iris),
+            accent_text: rgb(0x92, 0xd4, 0xf2),
+            accent_ink: rgb_tuple(crust),
+            accent_soft: tint_dark(cyan, 0.14),
+            accent_line: overlay(cyan, 0.44),
+            accent_grad_start: rgb_tuple(cyan),
+            accent_grad_end: rgb_tuple(iris),
+
+            up: rgb_tuple(mint),
+            up_ink: rgb(0xc0, 0xd4, 0xea),
+            good: rgb_tuple(mint),
+            good_ink: rgb_tuple(mint),
+            good_soft: tint_dark(mint, 0.14),
+            warn: rgb(0xf5, 0xd6, 0x93),
+            warn_ink: rgb(0xf5, 0xd6, 0x93),
+            warn_soft: tint_dark((0xf5, 0xd6, 0x93), 0.14),
+            bad: rgb(0xf2, 0x99, 0xb0),
+            bad_ink: rgb(0xf7, 0xaa, 0xbe),
+            bad_soft: tint_dark((0xf2, 0x99, 0xb0), 0.12),
+            bad_row: tint_dark((0xf2, 0x99, 0xb0), 0.06),
+            info: rgb_tuple(iris),
+            info_ink: rgb(0x9d, 0xc2, 0xfb),
+            info_soft: tint_dark(iris, 0.15),
+
+            chart_stops: [rgb_tuple(cyan), rgb_tuple(iris), rgb_tuple(lilac)],
+            aura_stops: [rgb_tuple(cyan), rgb_tuple(mint), rgb_tuple(lilac)],
+            rule_bar_colors: [
+                rgb_tuple(iris),
+                rgb_tuple(cyan),
+                rgb_tuple(mint),
+                rgb_tuple(lilac),
+                rgb(0xf2, 0x99, 0xb0),
+            ],
+            preview_dots: [
+                rgb_tuple(cyan),
+                rgb_tuple(iris),
+                rgb_tuple(lilac),
+                rgb_tuple(mint),
+            ],
+            brand_top_color: rgb_tuple(cyan),
+            brand_bot_color: rgb_tuple(iris),
+            brand_stroke_color: rgb_tuple(crust),
+            shadow_base: crust,
+
+            card_shadow: None,
+        }
+    }
+
+    /// 拿铁柔彩 · Light: cream porcelain (`#FAF8F6`) + dusty lilac (`#A28BE5`)
+    /// -> rose pink (`#DF93B8`) -> peach apricot (`#EFA98E`) + sage green (`#68B49A`).
+    #[must_use]
+    pub fn pastel_porcelain_light() -> Self {
+        let ink_base = (0x2e, 0x27, 0x33);
+        let lilac = (0xa2, 0x8b, 0xe5);
+        let rose = (0xdf, 0x93, 0xb8);
+        let peach = (0xef, 0xa9, 0x8e);
+        let sage = (0x68, 0xb4, 0x9a);
+
+        Self {
+            dark: false,
+            multi_pastel: true,
+            win: rgb(0xfa, 0xf8, 0xf6),
+            side_top: rgb(0xf1, 0xec, 0xf6),
+            side_bot: rgb(0xf7, 0xef, 0xea),
+            card_top: rgb(0xff, 0xff, 0xff),
+            card_bot: rgb(0xfc, 0xf9, 0xf7),
+            card_hover: rgb(0xf8, 0xf4, 0xf3),
+            pop: rgb(0xf8, 0xf4, 0xf2),
+            pop_tile: rgb(0xff, 0xff, 0xff),
+            pop_tile_hover: rgb(0xfb, 0xf7, 0xf5),
+            field_bg: rgb(0xff, 0xff, 0xff),
+            seg_bg: overlay(ink_base, 0.055),
+            seg_on: rgb(0xff, 0xff, 0xff),
+            switch_off: rgb(0xcf, 0xc7, 0xcc),
+            knob: rgb(0xff, 0xff, 0xff),
+            knob_on: rgb(0xff, 0xff, 0xff),
+            hl: rgba(255, 255, 255, 0.92),
+            line: overlay(ink_base, 0.08),
+            line2: overlay(ink_base, 0.13),
+            line3: overlay(ink_base, 0.21),
+            dashed_line: overlay((0xa6, 0x9b, 0xaa), 0.55),
+            field_line: overlay((0xc2, 0xb8, 0xc6), 0.85),
+            step_line: overlay((0x9b, 0x90, 0xa0), 0.55),
+            nav_hover: overlay(ink_base, 0.045),
+            nav_active: overlay(lilac, 0.14),
+            row_hover: overlay(ink_base, 0.035),
+            chip_bg: overlay(ink_base, 0.075),
+            tag_bg: overlay(ink_base, 0.05),
+            bar_track: overlay(ink_base, 0.075),
+
+            ink: rgb_tuple(ink_base),
+            ink2: rgb(0x52, 0x47, 0x59),
+            ink3: rgb(0x61, 0x55, 0x68),
+
+            accent: rgb(0x6c, 0x4c, 0xb8),
+            accent_fill: rgb(0x7c, 0x5c, 0xc7),
+            accent_2: rgb(0x68, 0x48, 0xb3),
+            accent_text: rgb(0x65, 0x45, 0xb0),
+            accent_ink: rgb(0xff, 0xff, 0xff),
+            accent_soft: tint_light(lilac, 0.13),
+            accent_line: overlay(lilac, 0.45),
+            accent_grad_start: rgb(0x84, 0x69, 0xd6),
+            accent_grad_end: rgb(0xc4, 0x65, 0x95),
+
+            up: rgb(0x36, 0x8f, 0x74),
+            up_ink: rgb(0x52, 0x47, 0x59),
+            good: rgb(0x36, 0x8f, 0x74),
+            good_ink: rgb(0x1d, 0x5d, 0x4a),
+            good_soft: tint_light(sage, 0.19),
+            warn: rgb(0xbf, 0x72, 0x26),
+            warn_ink: rgb(0x7a, 0x42, 0x0e),
+            warn_soft: tint_light(peach, 0.24),
+            bad: rgb(0xc4, 0x47, 0x6e),
+            bad_ink: rgb(0x91, 0x1f, 0x44),
+            bad_soft: tint_light(rose, 0.20),
+            bad_row: tint_light(rose, 0.09),
+            info: rgb(0x57, 0x73, 0xcf),
+            info_ink: rgb(0x2d, 0x48, 0x9c),
+            info_soft: tint_light(lilac, 0.15),
+
+            chart_stops: [
+                rgb(0x85, 0x6a, 0xd7),
+                rgb(0xc7, 0x68, 0x98),
+                rgb(0xd1, 0x74, 0x52),
+            ],
+            aura_stops: [rgb_tuple(lilac), rgb_tuple(rose), rgb_tuple(peach)],
+            rule_bar_colors: [
+                rgb(0x85, 0x6a, 0xd7),
+                rgb(0x36, 0x8f, 0x74),
+                rgb(0xc7, 0x68, 0x98),
+                rgb(0xd1, 0x74, 0x52),
+                rgb(0xc4, 0x59, 0x72),
+            ],
+            preview_dots: [
+                rgb_tuple(lilac),
+                rgb_tuple(rose),
+                rgb_tuple(peach),
+                rgb_tuple(sage),
+            ],
+            brand_top_color: rgb_tuple(lilac),
+            brand_bot_color: rgb_tuple(rose),
+            brand_stroke_color: rgb(0x1e, 0x19, 0x24),
+            shadow_base: ink_base,
+
+            card_shadow: Some(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 10.0,
+                spread: -3.0,
+                color: overlay(ink_base, 0.10),
+                inset: false,
+            }),
+        }
+    }
+
+    /// 拿铁柔彩 · Dark: warm charcoal cocoa (`#18161D`) + dusty lilac (`#BCA6F2`)
+    /// -> rose pink (`#EDAAC9`) -> peach apricot (`#F6BFA5`) + sage green (`#94D3BA`).
+    #[must_use]
+    pub fn pastel_porcelain_dark() -> Self {
+        let ink_base = (0xf2, 0xea, 0xef);
+        let lilac = (0xbc, 0xa6, 0xf2);
+        let rose = (0xed, 0xaa, 0xc9);
+        let peach = (0xf6, 0xbf, 0xa5);
+        let sage = (0x94, 0xd3, 0xba);
+        let crust = (0x12, 0x10, 0x16);
+
+        Self {
+            dark: true,
+            multi_pastel: true,
+            win: rgb(0x18, 0x16, 0x1d),
+            side_top: rgb(0x1f, 0x1b, 0x27),
+            side_bot: rgb(0x19, 0x16, 0x1e),
+            card_top: rgb(0x23, 0x1f, 0x2b),
+            card_bot: rgb(0x1e, 0x1b, 0x25),
+            card_hover: rgb(0x2e, 0x29, 0x39),
+            pop: rgb(0x20, 0x1d, 0x28),
+            pop_tile: rgb(0x2a, 0x26, 0x35),
+            pop_tile_hover: rgb(0x36, 0x30, 0x43),
+            field_bg: rgb(0x13, 0x11, 0x18),
+            seg_bg: overlay(ink_base, 0.055),
+            seg_on: rgb(0x32, 0x2d, 0x3f),
+            switch_off: rgb(0x43, 0x3c, 0x51),
+            knob: rgb(0xd4, 0xc8, 0xd6),
+            knob_on: rgb_tuple(crust),
+            hl: overlay(ink_base, 0.045),
+            line: overlay(ink_base, 0.085),
+            line2: overlay(ink_base, 0.14),
+            line3: overlay(ink_base, 0.22),
+            dashed_line: overlay((0x83, 0x77, 0x8a), 0.36),
+            field_line: overlay((0x68, 0x5d, 0x70), 0.58),
+            step_line: overlay((0x83, 0x77, 0x8a), 0.48),
+            nav_hover: overlay(ink_base, 0.055),
+            nav_active: overlay(lilac, 0.15),
+            row_hover: overlay(ink_base, 0.04),
+            chip_bg: overlay(ink_base, 0.095),
+            tag_bg: overlay(ink_base, 0.065),
+            bar_track: overlay(ink_base, 0.095),
+
+            ink: rgb_tuple(ink_base),
+            ink2: rgb(0xcc, 0xc1, 0xce),
+            ink3: rgb(0xb3, 0xa7, 0xb8),
+
+            accent: rgb_tuple(lilac),
+            accent_fill: rgb_tuple(lilac),
+            accent_2: rgb_tuple(rose),
+            accent_text: rgb(0xd0, 0xbf, 0xf8),
+            accent_ink: rgb_tuple(crust),
+            accent_soft: tint_dark(lilac, 0.14),
+            accent_line: overlay(lilac, 0.44),
+            accent_grad_start: rgb_tuple(lilac),
+            accent_grad_end: rgb_tuple(rose),
+
+            up: rgb_tuple(sage),
+            up_ink: rgb(0xd4, 0xc8, 0xd6),
+            good: rgb_tuple(sage),
+            good_ink: rgb_tuple(sage),
+            good_soft: tint_dark(sage, 0.14),
+            warn: rgb_tuple(peach),
+            warn_ink: rgb(0xf8, 0xcb, 0xb5),
+            warn_soft: tint_dark(peach, 0.14),
+            bad: rgb_tuple(rose),
+            bad_ink: rgb(0xf4, 0xba, 0xd5),
+            bad_soft: tint_dark(rose, 0.13),
+            bad_row: tint_dark(rose, 0.06),
+            info: rgb(0xa8, 0xb9, 0xf6),
+            info_ink: rgb(0xb8, 0xc7, 0xf9),
+            info_soft: tint_dark((0xa8, 0xb9, 0xf6), 0.15),
+
+            chart_stops: [rgb_tuple(lilac), rgb_tuple(rose), rgb_tuple(peach)],
+            aura_stops: [rgb_tuple(lilac), rgb_tuple(rose), rgb_tuple(peach)],
+            rule_bar_colors: [
+                rgb_tuple(lilac),
+                rgb_tuple(sage),
+                rgb_tuple(rose),
+                rgb_tuple(peach),
+                rgb(0xe0, 0x9c, 0xa8),
+            ],
+            preview_dots: [
+                rgb_tuple(lilac),
+                rgb_tuple(rose),
+                rgb_tuple(peach),
+                rgb_tuple(sage),
+            ],
+            brand_top_color: rgb_tuple(lilac),
+            brand_bot_color: rgb_tuple(rose),
+            brand_stroke_color: rgb_tuple(crust),
+            shadow_base: crust,
+
+            card_shadow: None,
+        }
+    }
+
+    /// Selects a semantic rule-hit bar color based on policy name and row rank.
+    #[must_use]
+    pub fn rule_hit_bar_color(&self, policy: &str, muted: bool, row_idx: usize) -> Color {
+        if !self.multi_pastel {
+            return if muted {
+                self.ink3.alpha(0.55)
+            } else {
+                self.accent_fill
+            };
+        }
+        let upper = policy.to_ascii_uppercase();
+        if muted || upper == "DIRECT" {
+            self.rule_bar_colors[1]
+        } else if upper.contains("REJECT") || upper.contains("BLOCK") {
+            self.rule_bar_colors[4]
+        } else if upper.contains("OPENAI") || upper.contains("AI") || upper.contains("CLAUDE") {
+            self.rule_bar_colors[2]
+        } else if policy.contains("流媒体") || upper.contains("MEDIA") || upper.contains("STREAM")
+        {
+            self.rule_bar_colors[3]
+        } else {
+            self.rule_bar_colors[row_idx % self.rule_bar_colors.len()]
+        }
+    }
+
+    /// Neutral shadow tint matching the active theme's darkest ink/crust base.
     #[must_use]
     pub fn shadow_color(&self, alpha: f32) -> Color {
-        if self.dark {
-            rgba(mocha::CRUST.0, mocha::CRUST.1, mocha::CRUST.2, alpha)
-        } else {
-            rgba(latte::TEXT.0, latte::TEXT.1, latte::TEXT.2, alpha)
-        }
+        rgba(
+            self.shadow_base.0,
+            self.shadow_base.1,
+            self.shadow_base.2,
+            alpha,
+        )
     }
 
     #[must_use]
     pub fn brand_top(&self) -> Color {
-        rgb_tuple(mocha::LAVENDER)
+        self.brand_top_color
     }
 
     #[must_use]
     pub fn brand_bot(&self) -> Color {
-        rgb_tuple(mocha::MAUVE)
+        self.brand_bot_color
     }
 
     #[must_use]
     pub fn brand_stroke(&self) -> Color {
-        rgb_tuple(mocha::CRUST)
+        self.brand_stroke_color
     }
 
     #[must_use]
@@ -634,6 +1338,8 @@ mod tests {
         let tag_on_pop = composite_over(p.tag_bg, p.pop);
         let chip_on_win = composite_over(p.chip_bg, p.win);
         let selected_node_top = composite_over(p.accent_soft, p.win);
+        let selected_on_card_top = composite_over(p.accent_soft, p.card_top);
+        let selected_on_pop = composite_over(p.accent_soft, p.pop);
         let tag_on_selected_node = composite_over(p.tag_bg, selected_node_top);
 
         let surfaces = [
@@ -656,6 +1362,8 @@ mod tests {
             ("tag_bg@selected_node", tag_on_selected_node),
             ("chip_bg@win", chip_on_win),
             ("selected_node@win", selected_node_top),
+            ("accent_soft@card_top", selected_on_card_top),
+            ("accent_soft@pop", selected_on_pop),
         ];
 
         for (ink_label, fg) in [("ink", p.ink), ("ink2", p.ink2), ("ink3", p.ink3)] {
@@ -717,6 +1425,12 @@ mod tests {
             &format!("{theme_name} accent_text on accent_soft@pop_tile"),
             p.accent_text,
             composite_over(p.accent_soft, p.pop_tile),
+            4.5,
+        );
+        assert_contrast(
+            &format!("{theme_name} accent_text on accent_soft@pop"),
+            p.accent_text,
+            selected_on_pop,
             4.5,
         );
         assert_contrast(
@@ -921,6 +1635,71 @@ mod tests {
             4.5,
         );
 
+        // Graphical UI components, gradient controls, traffic curves, and rule bars (>= 3.0:1).
+        for (gfx_label, fg) in [
+            ("good", p.good),
+            ("bad", p.bad),
+            ("info", p.info),
+            ("up", p.up),
+            ("accent_fill", p.accent_fill),
+            ("accent_grad_start", p.accent_grad_start),
+            ("accent_grad_end", p.accent_grad_end),
+        ] {
+            assert_contrast(
+                &format!("{theme_name} {gfx_label} graphical on card_top"),
+                fg,
+                p.card_top,
+                3.0,
+            );
+        }
+        for (grad_label, bg) in [
+            ("accent_grad_start", p.accent_grad_start),
+            ("accent_grad_end", p.accent_grad_end),
+        ] {
+            assert_contrast(
+                &format!("{theme_name} accent_ink on {grad_label}"),
+                p.accent_ink,
+                bg,
+                3.0,
+            );
+            assert_contrast(
+                &format!("{theme_name} knob_on on {grad_label}"),
+                p.knob_on,
+                bg,
+                3.0,
+            );
+        }
+        for (idx, &stop) in p.chart_stops.iter().enumerate() {
+            assert_contrast(
+                &format!("{theme_name} chart_stops[{idx}] on card_top"),
+                stop,
+                p.card_top,
+                3.0,
+            );
+        }
+        if p.multi_pastel {
+            for (idx, &bar) in p.rule_bar_colors.iter().enumerate() {
+                assert_contrast(
+                    &format!("{theme_name} rule_bar_colors[{idx}] on card_top"),
+                    bar,
+                    p.card_top,
+                    3.0,
+                );
+            }
+        }
+        assert_contrast(
+            &format!("{theme_name} brand_stroke on brand_top"),
+            p.brand_stroke(),
+            p.brand_top(),
+            4.5,
+        );
+        assert_contrast(
+            &format!("{theme_name} brand_stroke on brand_bot"),
+            p.brand_stroke(),
+            p.brand_bot(),
+            4.5,
+        );
+
         for app in APP_BADGE_SAMPLES {
             assert_contrast(
                 &format!("{theme_name} app_badge_ink({app}) on app_badge_color({app})"),
@@ -928,6 +1707,20 @@ mod tests {
                 p.app_badge_color(app),
                 4.5,
             );
+        }
+    }
+
+    #[test]
+    fn all_eight_theme_palettes_meet_wcag_aa_contrast() {
+        for preset in ColorTheme::ALL {
+            for dark in [true, false] {
+                let mode = if dark { "dark" } else { "light" };
+                let label = format!("{}-{mode}", preset.slug());
+                let p = Palette::resolve(preset, dark);
+                assert_eq!(p.dark, dark);
+                assert_eq!(p.multi_pastel, preset != ColorTheme::Catppuccin);
+                assert_full_palette_wcag_aa(&label, p);
+            }
         }
     }
 

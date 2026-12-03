@@ -1778,6 +1778,7 @@ async fn handle_command<B: SystemProxyBackend + 'static>(
         UiCommand::RevealConfigFile => reveal_in_file_manager(&dirs.config_yaml),
         UiCommand::SaveSettings(next) => {
             settings.theme = next.theme;
+            settings.color_theme = next.color_theme;
             save_settings(dirs, settings);
         }
         UiCommand::Quit => {}
@@ -4546,5 +4547,47 @@ mod tests {
             e,
             BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("0.3.0") && t.title.contains("回滚")
         )));
+    }
+
+    #[test]
+    fn settings_json_legacy_fallback_and_color_theme_roundtrip() {
+        use meowoo_model::{ColorTheme, ThemePreference};
+
+        // Legacy JSON missing `color_theme` must deserialize cleanly and default to Catppuccin.
+        let legacy_json = r#"{
+            "theme": "light",
+            "mixed_port": 7890,
+            "allow_lan": false,
+            "dns_mode": "fake-ip",
+            "dns_upstream": "https://1.1.1.1/dns-query",
+            "log_level": "info"
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
+        assert_eq!(parsed.theme, ThemePreference::Light);
+        assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
+
+        // Orthogonal round-trip across disk save/load for all 3 ThemePreferences x 4 ColorThemes.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+        for theme in [
+            ThemePreference::System,
+            ThemePreference::Dark,
+            ThemePreference::Light,
+        ] {
+            for color_theme in ColorTheme::ALL {
+                let expected = AppSettings {
+                    theme,
+                    color_theme,
+                    ..AppSettings::default()
+                };
+                save_settings(&dirs, &expected);
+                let reloaded = crate::load_settings_with_env(&dirs, false, None);
+                assert_eq!(reloaded.theme, theme);
+                assert_eq!(reloaded.color_theme, color_theme);
+                assert_eq!(reloaded, expected);
+            }
+        }
     }
 }

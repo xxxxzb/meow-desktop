@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meowoo_model::{
-    AppState, AppUpdateStatus, BackendEvent, OutboundMode, Page, SystemProxyState, ThemePreference,
-    ToastLevel, ToastNotice, UiCommand,
+    AppState, AppUpdateStatus, BackendEvent, ColorTheme, OutboundMode, Page, SystemProxyState,
+    ThemePreference, ToastLevel, ToastNotice, UiCommand,
 };
 use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit};
 
@@ -48,6 +48,8 @@ pub struct UiState {
     pub(crate) desktop: Option<DesktopShell>,
     /// Renders the standalone macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
     pub menubar_only: bool,
+    /// Whether the lightweight toolbar color-theme preset popover is currently open.
+    pub theme_popover_open: bool,
     /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
     pub toast_shown_at: Option<Instant>,
     /// Tracks an in-flight `ToggleSystemProxy` triggered from the native macOS tray context menu
@@ -147,6 +149,7 @@ impl UiState {
             bridge,
             desktop: None,
             menubar_only: false,
+            theme_popover_open: false,
             toast_shown_at: None,
             pending_tray_sysproxy_toggle: false,
             pending_quit_for_update: false,
@@ -423,6 +426,7 @@ impl UiState {
 
     pub fn go(&mut self, page: Page) {
         self.app.page = page;
+        self.theme_popover_open = false;
         if page != Page::Connections {
             self.app.selected_conn_id = None;
         }
@@ -434,6 +438,13 @@ impl UiState {
         } else {
             ThemePreference::Dark
         };
+        let settings = self.app.settings.clone();
+        self.dispatch(UiCommand::SaveSettings(settings));
+    }
+
+    pub fn set_color_theme(&mut self, color_theme: ColorTheme) {
+        self.app.settings.color_theme = color_theme;
+        self.theme_popover_open = false;
         let settings = self.app.settings.clone();
         self.dispatch(UiCommand::SaveSettings(settings));
     }

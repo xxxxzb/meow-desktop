@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use meowoo_model::{
-    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ConnectionEntry,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ColorTheme, ConnectionEntry,
     ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DnsMode, LogLevel,
     ManualUpdateReason, OutboundMode, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
@@ -192,14 +192,18 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
         UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
     ));
 
+    // Scroll down to reach DNS, update channel, and log level sections below Appearance.
+    rt.wheel(640.0, 400.0, -320.0);
+    rt.frame(0.08);
+
     click_key(&mut rt, "dns-mode-redir", 0.10);
     assert_eq!(
         cmd_rx.try_recv().expect("SetDnsMode dispatched"),
         UiCommand::SetDnsMode(DnsMode::RedirHost)
     );
 
-    // Scroll down to reach lower settings sections (update channel & log level).
-    rt.wheel(640.0, 400.0, -500.0);
+    // Scroll further down to reach lower settings sections (update channel & log level).
+    rt.wheel(640.0, 400.0, -520.0);
     rt.frame(0.15);
 
     click_key(&mut rt, "ch-alpha", 0.20);
@@ -622,6 +626,10 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     rt.on_key = Some(on_key);
     rt.frame(0.0);
 
+    // Scroll Network section into the viewport below the expanded Appearance section.
+    rt.wheel(640.0, 400.0, -240.0);
+    rt.frame(0.005);
+
     // Invalid port input under a fallback active_port (17890 != saved 7890) must revert to 17890.
     click_key(&mut rt, "set-port-in", 0.01);
     rt.update(|s, _| {
@@ -844,7 +852,7 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         rt.frame(0.0);
 
         // Scroll down to bring the Application & Core sections cleanly into view.
-        rt.wheel(size.0 * 0.6, size.1 * 0.5, -520.0);
+        rt.wheel(size.0 * 0.6, size.1 * 0.5, -720.0);
         rt.frame(0.05);
 
         // 1. Idle state -> app-check-update dispatches CheckAppUpdate, toggle dispatches SetAutoCheckAppUpdate.
@@ -1517,6 +1525,9 @@ fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_s
 #[test]
 fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Settings);
+    // Scroll Network section into the viewport below the Appearance color-theme cards.
+    rt.wheel(640.0, 400.0, -320.0);
+    rt.frame(0.01);
     let (track, _) = rt.presented("set-lan").expect("set-lan switch rendered");
     let (initial_knob, _) =
         find_rect_by_suffix(&rt, "/set-lan/knob").expect("set-lan knob rendered");
@@ -2090,4 +2101,219 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
     assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "set-sysproxy"));
     assert!(TrayMenuChecks::from_app(&rt.state.app).system_proxy);
     assert!(rt.find("toast-card").is_some());
+}
+
+#[test]
+fn toolbar_theme_popover_opens_dismisses_and_syncs_with_settings_and_mode() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Overview);
+    rt.on_key = Some(on_key);
+
+    assert_eq!(rt.state.app.settings.theme, ThemePreference::Dark);
+    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::Catppuccin);
+    assert!(rt.find("tb-theme-preset").is_some());
+    assert!(rt.find("theme-popover").is_none());
+
+    // 1. Open popover via toolbar palette button; verify all 4 preset items render.
+    click_key(&mut rt, "tb-theme-preset", 0.05);
+    assert!(rt.state.theme_popover_open);
+    assert!(rt.find("theme-popover").is_some());
+    for preset in ColorTheme::ALL {
+        let key = format!("theme-preset-{}", preset.slug());
+        assert!(rt.find(&key).is_some(), "missing popover item {key}");
+    }
+
+    // 2. Click outside scrim to dismiss without changing settings.
+    rt.pointer_down(320.0, 260.0);
+    rt.pointer_up(320.0, 260.0);
+    rt.frame(0.10);
+    assert!(!rt.state.theme_popover_open);
+    assert!(rt.find("theme-popover").is_none());
+    assert!(cmd_rx.try_recv().is_err());
+
+    // 3. Re-open and dismiss with Escape key; also verify Cmd+2 and Cmd+F close popover,
+    // and Escape closes theme_popover_open before dismissing a lower takeover prompt.
+    click_key(&mut rt, "tb-theme-preset", 0.15);
+    assert!(rt.find("theme-popover").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.20);
+    assert!(!rt.state.theme_popover_open);
+    assert!(rt.find("theme-popover").is_none());
+
+    click_key(&mut rt, "tb-theme-preset", 0.21);
+    assert!(rt.state.theme_popover_open);
+    rt.key(KeyEvent {
+        key: Key::Command('2'),
+        mods: Mods::default(),
+    });
+    rt.frame(0.22);
+    assert_eq!(rt.state.app.page, Page::Proxies);
+    assert!(!rt.state.theme_popover_open);
+
+    click_key(&mut rt, "tb-theme-preset", 0.225);
+    assert!(rt.state.theme_popover_open);
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods::default(),
+    });
+    rt.frame(0.23);
+    assert!(!rt.state.theme_popover_open);
+
+    rt.update(|s, _| {
+        s.go(Page::Overview);
+        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        });
+        s.theme_popover_open = true;
+    });
+    rt.frame(0.235);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.24);
+    assert!(!rt.state.theme_popover_open);
+    assert!(
+        rt.state.app.sysproxy_takeover.is_some(),
+        "first Escape must close only theme popover before dismissing lower takeover prompt"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.245);
+    assert!(rt.state.app.sysproxy_takeover.is_none());
+
+    // 4. Select all 4 presets from the popover and confirm SaveSettings is dispatched each time.
+    let mut t = 0.25;
+    for preset in [
+        ColorTheme::AuroraMist,
+        ColorTheme::CloudIris,
+        ColorTheme::PastelPorcelain,
+        ColorTheme::Catppuccin,
+        ColorTheme::AuroraMist,
+    ] {
+        click_key(&mut rt, "tb-theme-preset", t);
+        t += 0.05;
+        let item_key = format!("theme-preset-{}", preset.slug());
+        click_key(&mut rt, &item_key, t);
+        t += 0.05;
+        assert!(
+            !rt.state.theme_popover_open,
+            "selecting preset closes popover"
+        );
+        assert_eq!(rt.state.app.settings.color_theme, preset);
+        assert!(matches!(
+            cmd_rx.try_recv().expect("SaveSettings dispatched for preset"),
+            UiCommand::SaveSettings(ref s) if s.color_theme == preset && s.theme == ThemePreference::Dark
+        ));
+    }
+
+    // 5. Orthogonal dark/light toggle preserves active color theme.
+    click_key(&mut rt, "tb-theme", t);
+    t += 0.05;
+    assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
+    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::AuroraMist);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("SaveSettings dispatched for light toggle"),
+        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light && s.color_theme == ColorTheme::AuroraMist
+    ));
+
+    // 6. Navigate to Settings and verify synced color-theme cards & orthogonal mode selection.
+    click_key(&mut rt, "nav-Settings", t);
+    t += 0.05;
+    assert!(rt.find("page-Settings").is_some());
+    for preset in ColorTheme::ALL {
+        let key = format!("set-color-theme-{}", preset.slug());
+        assert!(rt.find(&key).is_some(), "missing Settings color card {key}");
+    }
+
+    click_key(&mut rt, "set-color-theme-cloud-iris", t);
+    t += 0.05;
+    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::CloudIris);
+    assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("SaveSettings dispatched from Settings card"),
+        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light && s.color_theme == ColorTheme::CloudIris
+    ));
+
+    click_key(&mut rt, "theme-深色", t);
+    assert_eq!(rt.state.app.settings.theme, ThemePreference::Dark);
+    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::CloudIris);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("SaveSettings dispatched for dark mode"),
+        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Dark && s.color_theme == ColorTheme::CloudIris
+    ));
+}
+
+#[test]
+fn all_eight_palettes_render_all_seven_pages_and_menubar_without_overflow_or_panic() {
+    let win_sizes = [(1280.0, 820.0), (960.0, 640.0)];
+
+    for color_theme in ColorTheme::ALL {
+        for mode in [ThemePreference::Dark, ThemePreference::Light] {
+            let is_dark = mode == ThemePreference::Dark;
+
+            // Main window: all 7 pages at both default and minimum window dimensions.
+            for (w, h) in win_sizes {
+                let mut app = AppState::demo_fixture(mode, false);
+                app.settings.color_theme = color_theme;
+                let mut rt = Runtime::new(
+                    UiState::new(app, None),
+                    shell::view,
+                    (w, h),
+                    Env::new(is_dark, 2.0),
+                );
+                for (idx, page) in Page::ALL.into_iter().enumerate() {
+                    rt.update(|s, _| s.go(page));
+                    rt.frame(idx as f64 * 0.05);
+                    let page_key = format!("page-{page:?}");
+                    let ([px, _py, pw, _ph], _) = rt.presented(&page_key).unwrap_or_else(|| {
+                        panic!("{color_theme:?} {mode:?} {w}x{h} {page:?}: missing {page_key}")
+                    });
+                    assert!(
+                        px + pw <= w + 0.5,
+                        "{color_theme:?} {mode:?} {w}x{h} {page:?}: page right edge ({}) overflows window width ({w})",
+                        px + pw
+                    );
+                }
+
+                // Also verify open theme popover stays strictly inside window bounds and clear of traffic lights.
+                rt.update(|s, _| {
+                    s.go(Page::Overview);
+                    s.theme_popover_open = true;
+                });
+                rt.frame(0.5);
+                let ([ox, oy, ow, oh], _) = rt
+                    .presented("theme-popover")
+                    .expect("theme-popover presented");
+                assert!(
+                    ox >= 0.0 && oy >= 46.0 && ox + ow <= w + 0.5 && oy + oh <= h + 0.5,
+                    "{color_theme:?} {mode:?} {w}x{h}: popover bounds [{ox}, {oy}, {ow}, {oh}] out of window"
+                );
+            }
+
+            // Menubar flyout surface at 340pt width.
+            let mut mb_app = AppState::demo_fixture(mode, false);
+            mb_app.settings.color_theme = color_theme;
+            let mut mb_rt = Runtime::new(
+                PopoverState::new(mb_app, None),
+                menubar::popover_view,
+                (340.0, 800.0),
+                Env::new(is_dark, 2.0),
+            );
+            mb_rt.frame(0.0);
+            let ([mx, _my, mw, mh], _) = mb_rt
+                .presented("menubar-flyout")
+                .unwrap_or_else(|| panic!("{color_theme:?} {mode:?}: missing menubar-flyout"));
+            assert!(
+                mx >= -0.5 && mx + mw <= 340.5 && mh > 300.0,
+                "{color_theme:?} {mode:?}: menubar bounds [{mx}, {mw}, {mh}] invalid"
+            );
+        }
+    }
 }

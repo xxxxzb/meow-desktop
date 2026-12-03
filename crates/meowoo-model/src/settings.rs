@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
+use crate::types::{ColorTheme, DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +53,7 @@ fn default_auto_check_app_update() -> bool {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemePreference,
+    pub color_theme: ColorTheme,
     pub mixed_port: Port,
     pub allow_lan: bool,
     pub dns_mode: DnsMode,
@@ -70,6 +71,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::Dark,
+            color_theme: ColorTheme::Catppuccin,
             mixed_port: Port::DEFAULT_MIXED,
             allow_lan: false,
             dns_mode: DnsMode::FakeIp,
@@ -261,5 +263,25 @@ mod tests {
     fn settings_auto_check_app_update_defaults_to_true() {
         assert!(AppSettings::default().auto_check_app_update);
         assert!(default_auto_check_app_update());
+        assert_eq!(AppSettings::default().color_theme, ColorTheme::Catppuccin);
+    }
+
+    #[test]
+    fn legacy_settings_map_without_color_theme_defaults_to_catppuccin() {
+        use serde::de::value::{Error as DeError, MapDeserializer, StrDeserializer};
+        use serde::de::{Deserialize, IntoDeserializer};
+
+        let legacy_entries: Vec<(&str, &str)> = vec![("theme", "light")];
+        let de = MapDeserializer::<_, DeError>::new(legacy_entries.into_iter());
+        let parsed = AppSettings::deserialize(de).expect("legacy map must deserialize");
+        assert_eq!(parsed.theme, ThemePreference::Light);
+        assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
+
+        // Verify kebab-case serde names for all 4 presets.
+        for preset in ColorTheme::ALL {
+            let slug_de: StrDeserializer<'_, DeError> = preset.slug().into_deserializer();
+            let decoded = ColorTheme::deserialize(slug_de).expect("slug must deserialize");
+            assert_eq!(decoded, preset);
+        }
     }
 }

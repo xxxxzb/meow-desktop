@@ -4,10 +4,12 @@
 //! are taken from subscription YAML; Meowoo owns every other runtime key.
 
 use std::collections::BTreeMap;
+use std::error::Error as StdError;
+use std::io::ErrorKind as IoErrorKind;
 use std::time::Duration;
 
 use meowoo_helper_proto::ALLOWED_LAN_SOURCES;
-use meowoo_model::format::redact_subscription_url;
+use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
 use meowoo_model::{AppSettings, OutboundMode, ResolvedRules, RuleOverlay, apply_rule_overlay};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -23,6 +25,23 @@ const SUBSCRIPTION_WHITELIST: &[&str] = &[
     "sub-rules",
 ];
 
+/// Classified failure cause for subscription HTTP downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DownloadErrorKind {
+    ClientInit,
+    InvalidUrl,
+    Timeout,
+    DnsLookup,
+    ConnectionRefused,
+    Tls,
+    Connection,
+    HttpStatus(u16),
+    Redirect,
+    ResponseBody,
+    Other,
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigGenError {
     #[error("YAML parse error: {0}")]
@@ -31,8 +50,207 @@ pub enum ConfigGenError {
     YamlSerialize(String),
     #[error("subscription root must be a YAML mapping")]
     NotAMapping,
-    #[error("subscription download from {host} failed: {reason}")]
-    DownloadFailed { host: String, reason: String },
+    #[error("subscription download from {host} failed ({kind:?}): {reason}")]
+    DownloadFailed {
+        host: String,
+        kind: DownloadErrorKind,
+        reason: String,
+    },
+}
+
+impl ConfigGenError {
+    /// Returns a concise, user-facing Chinese explanation suitable for default display.
+    #[must_use]
+    pub fn user_summary_zh(&self) -> String {
+        match self {
+            Self::YamlParse(_) => "订阅配置 YAML 格式有误，请检查订阅内容是否正确。".into(),
+            Self::YamlSerialize(_) => "生成运行配置时发生序列化错误，请稍后重试。".into(),
+            Self::NotAMapping => {
+                "订阅内容格式不受支持，仅支持 Clash / mihomo YAML 或常见节点链接。".into()
+            }
+            Self::DownloadFailed { host, kind, .. } => format_download_kind_zh(host, *kind),
+        }
+    }
+
+    /// Returns a redacted technical diagnostic string suitable for expandable "详情" panels and clipboard copy.
+    #[must_use]
+    pub fn diagnostic_detail(&self) -> String {
+        match self {
+            Self::DownloadFailed { host, kind, reason } => format!(
+                "target: {host}\nkind: {kind:?}\nerror: {}",
+                redact_urls_in_text(reason)
+            ),
+            Self::YamlParse(_) | Self::YamlSerialize(_) | Self::NotAMapping => {
+                redact_urls_in_text(&self.to_string())
+            }
+        }
+    }
+}
+
+pub(crate) fn format_download_kind_zh(target: &str, kind: DownloadErrorKind) -> String {
+    match kind {
+        DownloadErrorKind::ClientInit => "初始化网络下载客户端失败，请稍后重试。".into(),
+        DownloadErrorKind::InvalidUrl => "订阅链接格式无效，请检查后重新输入。".into(),
+        DownloadErrorKind::Timeout => {
+            format!("连接订阅服务器（{target}）超时，请检查网络连接或稍后重试。")
+        }
+        DownloadErrorKind::DnsLookup => {
+            format!("无法解析订阅域名（{target}），请检查订阅链接是否正确以及当前 DNS 设置。")
+        }
+        DownloadErrorKind::ConnectionRefused => {
+            format!("无法连接到订阅服务器（{target}），目标地址拒绝连接，请检查链接或服务状态。")
+        }
+        DownloadErrorKind::Tls => {
+            format!("与订阅服务器（{target}）建立安全连接（TLS）失败，请检查系统时间或证书配置。")
+        }
+        DownloadErrorKind::Connection => {
+            format!("无法连接到订阅服务器（{target}），请检查网络连接后重试。")
+        }
+        DownloadErrorKind::HttpStatus(code @ (401 | 403)) => {
+            format!(
+                "订阅服务器（{target}）拒绝访问（HTTP {code}），请检查订阅链接是否有效或已过期。"
+            )
+        }
+        DownloadErrorKind::HttpStatus(404) => {
+            format!("订阅地址不存在（HTTP 404，{target}），请核对订阅链接是否正确。")
+        }
+        DownloadErrorKind::HttpStatus(429) => {
+            format!("订阅服务器（{target}）请求过于频繁（HTTP 429），请稍后再试。")
+        }
+        DownloadErrorKind::HttpStatus(code @ 400..=499) => {
+            format!("订阅请求被服务器拒绝（HTTP {code}，{target}），请检查订阅链接是否有效。")
+        }
+        DownloadErrorKind::HttpStatus(code @ 500..=599) => {
+            format!("订阅服务器暂时不可用（HTTP {code}，{target}），请稍后重试。")
+        }
+        DownloadErrorKind::HttpStatus(code) => {
+            format!("订阅服务器返回异常状态（HTTP {code}，{target}），请稍后重试。")
+        }
+        DownloadErrorKind::Redirect => {
+            format!("订阅地址（{target}）重定向异常，请检查订阅链接是否有效。")
+        }
+        DownloadErrorKind::ResponseBody => {
+            format!("读取订阅服务器（{target}）返回内容失败，请检查网络连接后重试。")
+        }
+        DownloadErrorKind::Other => {
+            format!("下载订阅失败（{target}），请检查链接或网络连接后重试。")
+        }
+    }
+}
+
+pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> DownloadErrorKind {
+    if err.is_timeout() {
+        return DownloadErrorKind::Timeout;
+    }
+    if err.is_redirect() {
+        return DownloadErrorKind::Redirect;
+    }
+    if err.is_builder() {
+        return DownloadErrorKind::InvalidUrl;
+    }
+    if let Some(status) = err.status() {
+        return DownloadErrorKind::HttpStatus(status.as_u16());
+    }
+
+    let mut io_refused = false;
+    let mut io_timeout = false;
+    let mut chain_lower = String::new();
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                IoErrorKind::ConnectionRefused => io_refused = true,
+                IoErrorKind::TimedOut => io_timeout = true,
+                _ => {}
+            }
+        }
+        if !chain_lower.is_empty() {
+            chain_lower.push('\n');
+        }
+        chain_lower.push_str(&source.to_string().to_ascii_lowercase());
+        current = source.source();
+    }
+
+    if io_timeout || chain_lower.contains("timed out") || chain_lower.contains("timeout") {
+        return DownloadErrorKind::Timeout;
+    }
+    if io_refused || chain_lower.contains("connection refused") {
+        return DownloadErrorKind::ConnectionRefused;
+    }
+    if is_dns_error_text(&chain_lower) {
+        return DownloadErrorKind::DnsLookup;
+    }
+    if is_tls_error_text(&chain_lower) {
+        return DownloadErrorKind::Tls;
+    }
+    if err.is_body() || err.is_decode() {
+        return DownloadErrorKind::ResponseBody;
+    }
+    if err.is_connect() || is_connection_error_text(&chain_lower) {
+        return DownloadErrorKind::Connection;
+    }
+    DownloadErrorKind::Other
+}
+
+fn is_connection_error_text(lower: &str) -> bool {
+    [
+        "connection closed before message completed",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "network is unreachable",
+        "host is unreachable",
+        "tcp connect error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_dns_error_text(lower: &str) -> bool {
+    [
+        "dns error",
+        "failed to lookup address information",
+        "nodename nor servname",
+        "name or service not known",
+        "no such host",
+        "temporary failure in name resolution",
+        "lookup address",
+        "resolve dns",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_tls_error_text(lower: &str) -> bool {
+    [
+        "certificate",
+        "invalid peer certificate",
+        "unknown issuer",
+        "tls",
+        "ssl",
+        "handshake",
+        "rustls",
+        "webpki",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn format_reqwest_diagnostic(err: &reqwest::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = current {
+        let msg = redact_urls_in_text(&source.to_string());
+        if !msg.is_empty() && parts.last().map(String::as_str) != Some(msg.as_str()) {
+            parts.push(msg);
+        }
+        current = source.source();
+    }
+    if parts.is_empty() {
+        "unknown HTTP client error".into()
+    } else {
+        parts.join(": ")
+    }
 }
 
 /// Extracts the base `rules` list from a subscription YAML (or the default bootstrap rule when
@@ -256,33 +474,40 @@ pub struct SubscriptionFetcher {
 
 impl SubscriptionFetcher {
     pub fn new() -> Result<Self, ConfigGenError> {
+        Self::with_timeout(Duration::from_secs(20))
+    }
+
+    pub fn with_timeout(timeout: Duration) -> Result<Self, ConfigGenError> {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(20))
+            .timeout(timeout)
             .user_agent("clash.meta/meowoo")
             .build()
             .map_err(|e| ConfigGenError::DownloadFailed {
                 host: "client".into(),
-                reason: e.to_string(),
+                kind: DownloadErrorKind::ClientInit,
+                reason: format_reqwest_diagnostic(&e.without_url()),
             })?;
         Ok(Self { client })
     }
 
     pub async fn fetch(&self, url: &str) -> Result<SubscriptionFetchResult, ConfigGenError> {
         let host = redact_subscription_url(url);
-        let resp =
-            self.client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| ConfigGenError::DownloadFailed {
-                    host: host.clone(),
-                    reason: e.to_string(),
-                })?;
+        let resp = self.client.get(url).send().await.map_err(|e| {
+            let kind = classify_reqwest_error(&e);
+            let reason = format_reqwest_diagnostic(&e.without_url());
+            ConfigGenError::DownloadFailed {
+                host: host.clone(),
+                kind,
+                reason,
+            }
+        })?;
         if !resp.status().is_success() {
+            let status = resp.status();
             return Err(ConfigGenError::DownloadFailed {
                 host,
-                reason: format!("HTTP {}", resp.status()),
+                kind: DownloadErrorKind::HttpStatus(status.as_u16()),
+                reason: format!("HTTP {status}"),
             });
         }
         let userinfo = resp
@@ -291,13 +516,15 @@ impl SubscriptionFetcher {
             .and_then(|v| v.to_str().ok())
             .map(parse_subscription_userinfo)
             .unwrap_or_default();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| ConfigGenError::DownloadFailed {
-                host,
-                reason: e.to_string(),
-            })?;
+        let body = resp.text().await.map_err(|e| {
+            let kind = if e.is_timeout() {
+                DownloadErrorKind::Timeout
+            } else {
+                DownloadErrorKind::ResponseBody
+            };
+            let reason = format_reqwest_diagnostic(&e.without_url());
+            ConfigGenError::DownloadFailed { host, kind, reason }
+        })?;
         let (normalized_yaml, node_count) = normalize_profile_content(&body)?;
         Ok(SubscriptionFetchResult {
             body: normalized_yaml,
@@ -522,5 +749,178 @@ rules:
         assert!(resolved_v2.entries[1].disabled);
         assert!(!resolved_v2.entries[2].disabled);
         assert!(!resolved_v2.entries[3].disabled);
+    }
+
+    #[tokio::test]
+    async fn fetch_connection_refused_classifies_and_redacts_url_secrets() {
+        let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = sock.local_addr().expect("local addr").port();
+        drop(sock);
+
+        let fetcher = SubscriptionFetcher::with_timeout(Duration::from_secs(3)).expect("fetcher");
+        let url = format!("http://127.0.0.1:{port}/api/v1/subscribe?token=secret-refused-123");
+        let err = fetcher
+            .fetch(&url)
+            .await
+            .expect_err("closed loopback port should fail");
+
+        let expected_host = format!("http://127.0.0.1:{port}");
+        match &err {
+            ConfigGenError::DownloadFailed { host, kind, reason } => {
+                assert_eq!(host, &expected_host);
+                assert_eq!(*kind, DownloadErrorKind::ConnectionRefused);
+                assert!(!reason.contains("secret-refused-123"));
+                assert!(!reason.contains("/api/v1/subscribe"));
+            }
+            other => panic!("expected DownloadFailed(ConnectionRefused), got {other:?}"),
+        }
+
+        let summary = err.user_summary_zh();
+        assert!(summary.contains("拒绝连接"), "summary: {summary}");
+        assert!(summary.contains(&expected_host), "summary: {summary}");
+        assert!(!summary.contains("error sending request"));
+        assert!(!summary.contains("subscription download from"));
+        assert!(!summary.contains("secret-refused-123"));
+        assert!(!summary.contains("/api/v1/subscribe"));
+
+        let detail = err.diagnostic_detail();
+        assert!(detail.contains(&expected_host), "detail: {detail}");
+        assert!(detail.contains("ConnectionRefused"), "detail: {detail}");
+        assert!(!detail.contains("secret-refused-123"));
+        assert!(!detail.contains("/api/v1/subscribe"));
+    }
+
+    #[tokio::test]
+    async fn fetch_http_4xx_and_5xx_classify_and_redact_url_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (status_line, code, expected_zh) in [
+            ("HTTP/1.1 403 Forbidden", 403u16, "拒绝访问（HTTP 403）"),
+            ("HTTP/1.1 404 Not Found", 404u16, "订阅地址不存在（HTTP 404"),
+            ("HTTP/1.1 502 Bad Gateway", 502u16, "暂时不可用（HTTP 502"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "{status_line}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let fetcher =
+                SubscriptionFetcher::with_timeout(Duration::from_secs(3)).expect("fetcher");
+            let url = format!("http://127.0.0.1:{port}/secret-path?token=http-secret-{code}");
+            let err = fetcher.fetch(&url).await.expect_err("non-2xx should fail");
+            let _ = srv.await;
+
+            match &err {
+                ConfigGenError::DownloadFailed { host, kind, .. } => {
+                    assert_eq!(host, &format!("http://127.0.0.1:{port}"));
+                    assert_eq!(*kind, DownloadErrorKind::HttpStatus(code));
+                }
+                other => panic!("expected HttpStatus({code}), got {other:?}"),
+            }
+
+            let summary = err.user_summary_zh();
+            assert!(summary.contains(expected_zh), "summary: {summary}");
+            assert!(!summary.contains(&format!("http-secret-{code}")));
+            assert!(!summary.contains("secret-path"));
+
+            let detail = err.diagnostic_detail();
+            assert!(detail.contains(&format!("HTTP {code}")), "detail: {detail}");
+            assert!(!detail.contains(&format!("http-secret-{code}")));
+            assert!(!detail.contains("secret-path"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_timeout_classifies_and_redacts_url_secrets() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                let _ = done_rx.await;
+            }
+        });
+
+        let fetcher =
+            SubscriptionFetcher::with_timeout(Duration::from_millis(150)).expect("fetcher");
+        let url = format!("http://127.0.0.1:{port}/slow?token=timeout-secret-999");
+        let err = fetcher
+            .fetch(&url)
+            .await
+            .expect_err("stalled server must time out");
+        let _ = done_tx.send(());
+        let _ = srv.await;
+
+        match &err {
+            ConfigGenError::DownloadFailed { host, kind, reason } => {
+                assert_eq!(host, &format!("http://127.0.0.1:{port}"));
+                assert_eq!(*kind, DownloadErrorKind::Timeout);
+                assert!(!reason.contains("timeout-secret-999"));
+                assert!(!reason.contains("/slow"));
+            }
+            other => panic!("expected DownloadFailed(Timeout), got {other:?}"),
+        }
+        assert!(err.user_summary_zh().contains("超时"));
+        assert!(!err.diagnostic_detail().contains("timeout-secret-999"));
+    }
+
+    #[tokio::test]
+    async fn fetch_dns_failure_classifies_and_redacts_url_secrets() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        struct FailingDnsResolver;
+
+        impl reqwest::dns::Resolve for FailingDnsResolver {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                        std::io::Error::other(
+                            "failed to lookup address information: nodename nor servname provided, or not known",
+                        ),
+                    );
+                    Err::<Box<dyn Iterator<Item = SocketAddr> + Send>, _>(err)
+                })
+            }
+        }
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .dns_resolver(Arc::new(FailingDnsResolver))
+            .build()
+            .expect("client");
+        let fetcher = SubscriptionFetcher { client };
+        let url = "http://meowoo-nonexistent-host.invalid/api/v1/sub?token=dns-secret-777";
+        let err = fetcher
+            .fetch(url)
+            .await
+            .expect_err("failing DNS resolver must return DnsLookup");
+
+        match &err {
+            ConfigGenError::DownloadFailed { host, kind, reason } => {
+                assert_eq!(host, "http://meowoo-nonexistent-host.invalid");
+                assert_eq!(*kind, DownloadErrorKind::DnsLookup, "reason was: {reason}");
+                assert!(!reason.contains("dns-secret-777"));
+                assert!(!reason.contains("/api/v1/sub"));
+            }
+            other => panic!("expected DownloadFailed(DnsLookup), got {other:?}"),
+        }
+        assert!(err.user_summary_zh().contains("无法解析订阅域名"));
+        assert!(!err.user_summary_zh().contains("dns-secret-777"));
+        assert!(!err.diagnostic_detail().contains("dns-secret-777"));
+        assert!(!err.diagnostic_detail().contains("/api/v1/sub"));
     }
 }

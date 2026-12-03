@@ -521,7 +521,14 @@ fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> 
 
     let mut msg_row = row().key("pe-msg").w_full().min_h(16.0).mt(6.0).pl(4.0);
     if let Some(msg) = &s.app.empty_sub_error {
-        msg_row = msg_row.child(text(msg).font(sans(11.0, 400.0)).color(p.bad_ink));
+        msg_row = msg_row.child(
+            text(msg)
+                .font(sans(11.0, 400.0).lh(16.0))
+                .color(p.bad_ink)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
     }
 
     let alt_row = row()
@@ -545,9 +552,10 @@ fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> 
                     Ok(Some(path)) => import_local_config_file(st, &path),
                     Ok(None) => {}
                     Err(err) => {
-                        st.show_toast(
+                        st.show_toast_with_detail(
                             ToastLevel::Error,
                             "无法打开文件选择器",
+                            Some("请检查系统文件访问权限后重试。".into()),
                             Some(err.to_string()),
                         );
                     }

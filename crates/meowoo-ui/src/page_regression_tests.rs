@@ -2320,13 +2320,12 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
         }))
         .expect("send rollback state");
     ev_tx
-        .send(BackendEvent::Toast(ToastNotice {
-            level: ToastLevel::Error,
-            title: "接管系统代理失败".into(),
-            detail: Some(
-                "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into(),
-            ),
-        }))
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "接管系统代理失败",
+            Some("无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into()),
+            None,
+        )))
         .expect("send failure toast");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
@@ -2352,13 +2351,12 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
         .send(BackendEvent::SystemProxy(SystemProxyState::Off))
         .expect("send off rollback");
     ev_tx
-        .send(BackendEvent::Toast(ToastNotice {
-            level: ToastLevel::Error,
-            title: "切换系统代理失败".into(),
-            detail: Some(
-                "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into(),
-            ),
-        }))
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "切换系统代理失败",
+            Some("无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into()),
+            None,
+        )))
         .expect("send toggle failure toast");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
@@ -2384,13 +2382,12 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
         }))
         .expect("send ours rollback");
     ev_tx
-        .send(BackendEvent::Toast(ToastNotice {
-            level: ToastLevel::Error,
-            title: "切换系统代理失败".into(),
-            detail: Some(
-                "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into(),
-            ),
-        }))
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "切换系统代理失败",
+            Some("无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into()),
+            None,
+        )))
         .expect("send disable failure toast");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
@@ -3084,11 +3081,12 @@ fn settings_port_validation_960x640_non_overlapping_and_direct_recovery() {
         //    failure), bottom-center placement keeps `toast-card` strictly clear of `set-port-in`,
         //    toolbar, and macOS traffic lights, and `set-port-in` stays directly clickable.
         ev_tx
-            .send(BackendEvent::Toast(ToastNotice {
-                level: ToastLevel::Error,
-                title: "修改代理端口失败（已回滚）".into(),
-                detail: Some("端口 18080 已被其他进程占用".into()),
-            }))
+            .send(BackendEvent::Toast(ToastNotice::new(
+                ToastLevel::Error,
+                "修改代理端口失败（已回滚）",
+                Some("端口 18080 已被其他进程占用".into()),
+                None,
+            )))
             .expect("send backend error toast");
         rt.update(|s, _| {
             assert!(s.drain_backend_events());
@@ -4104,4 +4102,172 @@ fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
             }
         }
     }
+}
+
+#[test]
+fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::default();
+    app.page = Page::Proxies;
+    let clip = rune::clipboard::memory();
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.use_clipboard(&clip);
+    rt.frame(0.0);
+
+    // 1. User enters an unreachable URL on empty Proxies onboarding page and clicks add.
+    rt.update(|s, _| {
+        s.empty_sub_url_edit
+            .replace_text("http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42");
+    });
+    rt.frame(0.02);
+    click_key(&mut rt, "pe-add-btn", 0.04);
+    assert_eq!(
+        cmd_rx
+            .try_recv()
+            .expect("initial AddRemoteSubscription dispatched"),
+        UiCommand::AddRemoteSubscription {
+            name: "127.0.0.1:19999".into(),
+            url: "http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42".into(),
+        }
+    );
+
+    // 2. Backend returns structured Chinese summary + redacted raw diagnostic detail.
+    let summary =
+        "无法连接到订阅服务器（http://127.0.0.1:19999），目标地址拒绝连接，请检查链接或服务状态。";
+    let detail = "target: http://127.0.0.1:19999\nkind: ConnectionRefused\nerror: error sending request: tcp connect error: Connection refused";
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "下载订阅失败",
+            Some(summary.into()),
+            Some(detail.into()),
+        )))
+        .expect("send toast");
+    ev_tx
+        .send(BackendEvent::SubscriptionImportFinished {
+            ok: false,
+            error: Some(summary.into()),
+        })
+        .expect("send import finished");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.08);
+
+    // Collapsed state: Chinese summary + "详情" button visible; raw diagnostic completely hidden.
+    assert!(rt.find("toast-card").is_some());
+    assert!(rt.find("toast-summary").is_some());
+    assert!(rt.find("toast-more").is_some());
+    assert!(rt.find("toast-detail-box").is_none());
+    assert!(rt.find("toast-detail-text").is_none());
+    assert!(rt.find("toast-copy").is_none());
+    assert!(rt.find("toast-collapse").is_none());
+    assert_eq!(rt.state.app.empty_sub_error.as_deref(), Some(summary));
+
+    // 3. Expand "详情" -> raw diagnostic box, copy, and collapse controls appear.
+    click_key(&mut rt, "toast-more", 0.12);
+    assert!(rt.state.app.toast_details_open);
+    assert!(rt.find("toast-more").is_none());
+    assert!(rt.find("toast-detail-box").is_some());
+    assert!(rt.find("toast-detail-text").is_some());
+    assert!(rt.find("toast-copy").is_some());
+    assert!(rt.find("toast-collapse").is_some());
+
+    // 4. Click "复制详情" -> clipboard receives exact redacted diagnostic string.
+    click_key(&mut rt, "toast-copy", 0.16);
+    let copied = clip.text().expect("copied diagnostic detail");
+    assert_eq!(copied.as_str(), detail);
+    assert!(!copied.contains("top-secret-42"));
+
+    // 5. Collapse "收起" -> diagnostic box hides again.
+    click_key(&mut rt, "toast-collapse", 0.20);
+    assert!(!rt.state.app.toast_details_open);
+    assert!(rt.find("toast-detail-box").is_none());
+    assert!(rt.find("toast-more").is_some());
+
+    // 6. Retry clicking "添加订阅" while toast is still visible works without dismissing toast first,
+    //    and a new failure resets expanded details back to collapsed.
+    click_key(&mut rt, "toast-more", 0.24);
+    assert!(rt.state.app.toast_details_open);
+    click_key(&mut rt, "pe-add-btn", 0.28);
+    assert_eq!(
+        cmd_rx
+            .try_recv()
+            .expect("retry AddRemoteSubscription dispatched while toast visible"),
+        UiCommand::AddRemoteSubscription {
+            name: "127.0.0.1:19999".into(),
+            url: "http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42".into(),
+        }
+    );
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "下载订阅失败",
+            Some(summary.into()),
+            Some(detail.into()),
+        )))
+        .expect("send retry toast");
+    ev_tx
+        .send(BackendEvent::SubscriptionImportFinished {
+            ok: false,
+            error: Some(summary.into()),
+        })
+        .expect("send retry finished");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.32);
+    assert!(!rt.state.app.toast_details_open);
+    assert!(rt.find("toast-detail-box").is_none());
+    assert!(rt.find("toast-more").is_some());
+
+    // 7. Summary-only toast (detail = None) does not show a redundant "详情" toggle.
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Success,
+            "已接管系统代理",
+            Some("macOS 系统代理已切换至当前监听端口。".into()),
+            None,
+        )))
+        .expect("send summary-only toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.36);
+    assert!(rt.find("toast-summary").is_some());
+    assert!(rt.find("toast-more").is_none());
+    assert!(rt.find("toast-detail-box").is_none());
+
+    // 8. Detail-only toast (summary = None, detail = Some) still keeps detail collapsed until "详情" is clicked.
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "操作失败",
+            None,
+            Some("raw diagnostic stack trace".into()),
+        )))
+        .expect("send detail-only toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.40);
+    assert!(rt.find("toast-summary").is_none());
+    assert!(rt.find("toast-more").is_some());
+    assert!(rt.find("toast-detail-box").is_none());
+    click_key(&mut rt, "toast-more", 0.44);
+    assert!(rt.find("toast-detail-box").is_some());
+    assert!(rt.find("toast-detail-text").is_some());
 }

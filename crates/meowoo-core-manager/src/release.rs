@@ -4,9 +4,12 @@
 
 use std::time::Duration;
 
+use meowoo_model::format::redact_urls_in_text;
 use meowoo_model::{CoreUpdateInfo, CoreVersion, UpdateChannel};
 use serde::Deserialize;
 use thiserror::Error;
+
+use crate::config_gen::{DownloadErrorKind, classify_reqwest_error, format_reqwest_diagnostic};
 
 const GITHUB_API_RELEASES: &str = "https://api.github.com/repos/meow-rs/meow-rs/releases";
 
@@ -20,6 +23,51 @@ pub enum ReleaseError {
     MissingDigest(String),
     #[error("invalid version tag {0}")]
     InvalidTag(String),
+}
+
+impl ReleaseError {
+    /// Returns a concise, user-facing Chinese explanation suitable for default display.
+    #[must_use]
+    pub fn user_summary_zh(&self) -> String {
+        match self {
+            Self::Http(err) => match classify_reqwest_error(err) {
+                DownloadErrorKind::Timeout => {
+                    "连接内核更新源超时，请检查网络连接或稍后重试。".into()
+                }
+                DownloadErrorKind::DnsLookup => {
+                    "无法解析内核更新源域名，请检查网络连接或 DNS 设置。".into()
+                }
+                DownloadErrorKind::ConnectionRefused | DownloadErrorKind::Connection => {
+                    "无法连接到内核更新源，请检查网络连接或代理状态后重试。".into()
+                }
+                DownloadErrorKind::Tls => {
+                    "与内核更新源建立安全连接（TLS）失败，请检查系统时间或证书配置。".into()
+                }
+                DownloadErrorKind::HttpStatus(code) => {
+                    format!("内核更新源返回异常状态（HTTP {code}），请稍后重试。")
+                }
+                _ => "请求内核更新信息失败，请检查网络连接后重试。".into(),
+            },
+            Self::NoMatchingAsset(_) => "未找到适配当前系统架构的内核安装包。".into(),
+            Self::MissingDigest(_) => "该内核版本缺少校验摘要信息，已取消下载以保障安全。".into(),
+            Self::InvalidTag(_) => "获取到的内核版本号格式无效，请稍后重试。".into(),
+        }
+    }
+
+    /// Returns a redacted technical diagnostic string for expandable "详情" panels.
+    #[must_use]
+    pub fn diagnostic_detail(&self) -> String {
+        match self {
+            Self::Http(err) => format!(
+                "kind: {:?}\nerror: {}",
+                classify_reqwest_error(err),
+                format_reqwest_diagnostic(err)
+            ),
+            Self::NoMatchingAsset(_) | Self::MissingDigest(_) | Self::InvalidTag(_) => {
+                redact_urls_in_text(&self.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

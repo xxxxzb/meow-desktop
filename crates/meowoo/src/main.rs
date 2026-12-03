@@ -7,6 +7,7 @@ compile_error!(
 );
 
 mod backend;
+mod error_format;
 mod helper_bridge;
 
 use std::ffi::OsStr;

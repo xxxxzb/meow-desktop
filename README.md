@@ -1,8 +1,10 @@
 <div align="center">
 
-<img src="docs/screenshots/app-icon.png" width="96" height="96" alt="Meowoo Icon" />
-
-# Meowoo
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.png">
+  <img alt="Meowoo～ — Native macOS Proxy · Pure Rust" src="docs/screenshots/hero-light.png" width="760" />
+</picture>
 
 **一只安静待在 macOS 菜单栏里的纯 Rust 原生代理小猫，轻巧托管 [meow-rs](https://github.com/meow-rs/meow-rs) 内核。**
 

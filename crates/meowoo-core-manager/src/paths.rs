@@ -69,18 +69,28 @@ impl AppDirs {
 
     #[must_use]
     pub fn profile_path(&self, id: &str) -> PathBuf {
-        let safe: String = id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe = sanitize_profile_id(id);
         self.profiles_dir.join(format!("{safe}.yaml"))
     }
+
+    /// Private (`0600`) sidecar storing the external filesystem path for a linked local-file profile.
+    #[must_use]
+    pub fn profile_source_path(&self, id: &str) -> PathBuf {
+        let safe = sanitize_profile_id(id);
+        self.profiles_dir.join(format!("{safe}.source"))
+    }
+}
+
+fn sanitize_profile_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Atomically writes sensitive data (config, secret, profiles) with `0600` permissions on Unix.
@@ -97,17 +107,41 @@ fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mode = if private { 0o600 } else { 0o644 };
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                file.set_permissions(fs::Permissions::from_mode(mode))
+            });
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
     #[cfg(not(unix))]
-    let _ = private;
-    fs::rename(&tmp, path)?;
+    {
+        let _ = private;
+        if let Err(err) = fs::write(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -176,5 +210,39 @@ mod tests {
         let empty_override =
             resolve_platform_root(false, Some(OsStr::new("   ")), home, None, None);
         assert_eq!(empty_override, prod);
+    }
+
+    #[test]
+    fn profile_source_path_sanitizes_id_and_atomic_write_private_sets_0600() {
+        let tmp = std::env::temp_dir().join(format!("meowoo-paths-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = AppDirs::from_root(tmp.clone());
+        dirs.ensure_layout().expect("layout");
+
+        let yaml_path = dirs.profile_path("../evil/local-1");
+        let source_path = dirs.profile_source_path("../evil/local-1");
+        assert_eq!(yaml_path.parent(), Some(dirs.profiles_dir.as_path()));
+        assert_eq!(source_path.parent(), Some(dirs.profiles_dir.as_path()));
+        assert_eq!(
+            yaml_path.file_name().and_then(|s| s.to_str()),
+            Some("___evil_local-1.yaml")
+        );
+        assert_eq!(
+            source_path.file_name().and_then(|s| s.to_str()),
+            Some("___evil_local-1.source")
+        );
+
+        atomic_write_private(&source_path, b"/tmp/example.yaml").expect("write private");
+        assert_eq!(
+            fs::read_to_string(&source_path).unwrap(),
+            "/tmp/example.yaml"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&source_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private source sidecar must be 0600");
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -11,8 +11,9 @@ use meowoo_model::{
     ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DelayHistoryEntry,
     DnsMode, HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode,
     PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode,
-    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
-    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel,
+    SubscriptionKind, SubscriptionMeta, SystemProxyConflictKind, SystemProxyState,
+    SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TunStatus, UiCommand,
+    UpdateChannel,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial, motion_gate};
 
@@ -3565,5 +3566,116 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
     assert_eq!(
         texts_under_key(&rt, "log-count-summary"),
         vec![format!("显示 {info_total} 条 · 最新在上")]
+    );
+}
+
+#[test]
+fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_dispatches_reload() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+
+    // 1. Active local file WITH linked external source -> renders `sub-ref-<id>` and dispatches RefreshSubscription.
+    rt.update(|s, _| {
+        s.app.settings.active_subscription_id = Some("local-linked".into());
+        s.app.settings.subscriptions = vec![
+            SubscriptionMeta {
+                id: "local-linked".into(),
+                name: "公司本地配置".into(),
+                kind: SubscriptionKind::LocalFile,
+                source_label: "office-proxy.yaml".into(),
+                has_local_source: true,
+                node_count: 3,
+                used_bytes: None,
+                total_bytes: None,
+                expire_date: None,
+                updated_label: Some("刚刚同步".into()),
+            },
+            SubscriptionMeta {
+                id: "local-snapshot".into(),
+                name: "剪贴板节点".into(),
+                kind: SubscriptionKind::LocalFile,
+                source_label: "2 个导入节点".into(),
+                has_local_source: false,
+                node_count: 2,
+                used_bytes: None,
+                total_bytes: None,
+                expire_date: None,
+                updated_label: Some("本地导入".into()),
+            },
+        ];
+    });
+    rt.frame(0.05);
+
+    assert!(
+        rt.find("sub-ref-local-linked").is_some(),
+        "active linked local profile must render refresh button"
+    );
+    assert!(
+        rt.find("sub-use-local-snapshot").is_some(),
+        "inactive snapshot profile must render use button"
+    );
+    click_key(&mut rt, "sub-ref-local-linked", 0.10);
+    assert_eq!(
+        cmd_rx
+            .try_recv()
+            .expect("RefreshSubscription dispatched for linked local profile"),
+        UiCommand::RefreshSubscription("local-linked".into())
+    );
+
+    // 2. Active local profile WITHOUT linked external source -> must NOT render `sub-ref-<id>`.
+    rt.update(|s, _| {
+        s.app.settings.active_subscription_id = Some("local-snapshot".into());
+    });
+    rt.frame(0.15);
+    assert!(
+        rt.find("sub-ref-local-snapshot").is_none(),
+        "active local snapshot without external source must not render refresh button"
+    );
+    assert!(
+        rt.find("sub-use-local-linked").is_some(),
+        "inactive linked local profile must render use button"
+    );
+
+    // 3. Reload button in core section still dispatches ReloadConfig cleanly.
+    rt.wheel(640.0, 400.0, -900.0);
+    rt.frame(0.20);
+    click_key(&mut rt, "set-reload-cfg", 0.25);
+    assert_eq!(
+        cmd_rx.try_recv().expect("ReloadConfig dispatched"),
+        UiCommand::ReloadConfig
+    );
+
+    // 4. Verify minimum window width (960x640) layout has no overflow on linked local card.
+    let mut app_small = AppState::demo_fixture(ThemePreference::Dark, false);
+    app_small.page = Page::Settings;
+    app_small.settings.active_subscription_id = Some("local-linked".into());
+    app_small.settings.subscriptions = vec![SubscriptionMeta {
+        id: "local-linked".into(),
+        name: "公司本地配置".into(),
+        kind: SubscriptionKind::LocalFile,
+        source_label: "office-proxy.yaml".into(),
+        has_local_source: true,
+        node_count: 3,
+        used_bytes: None,
+        total_bytes: None,
+        expire_date: None,
+        updated_label: Some("刚刚同步".into()),
+    }];
+    let mut rt_small = Runtime::new(
+        UiState::new(app_small, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt_small.frame(0.0);
+    let ([rx, _, rw, _], _) = rt_small
+        .presented("sub-row-local-linked")
+        .expect("sub-row-local-linked rendered at 960x640");
+    assert!(
+        rx + rw <= 960.5,
+        "local subscription row overflows 960pt viewport: x={rx}, w={rw}"
+    );
+    assert!(
+        rt_small.find("sub-ref-local-linked").is_some(),
+        "sub-ref-local-linked must stay visible at 960x640"
     );
 }

@@ -1427,6 +1427,7 @@ impl AppState {
                 name: "Nebula Cloud".into(),
                 kind: SubscriptionKind::Remote,
                 source_label: "https://sub.nebula.example".into(),
+                has_local_source: false,
                 node_count: 18,
                 used_bytes: Some(73_229_192_397),
                 total_bytes: Some(214_748_364_800),
@@ -1438,11 +1439,12 @@ impl AppState {
                 name: "Backup · 自建".into(),
                 kind: SubscriptionKind::LocalFile,
                 source_label: "backup.yaml".into(),
+                has_local_source: true,
                 node_count: 4,
                 used_bytes: None,
                 total_bytes: None,
                 expire_date: None,
-                updated_label: Some("不自动更新".into()),
+                updated_label: Some("已关联源文件".into()),
             },
         ];
 

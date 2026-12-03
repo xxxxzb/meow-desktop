@@ -487,7 +487,8 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                 .child(text(&sub.name).font(sans(13.0, 500.0)).color(p.ink));
             if active {
                 l1 = l1.child(pill("使用中", p.good_ink, p.good_soft, false));
-            } else if sub.kind == SubscriptionKind::LocalFile {
+            }
+            if sub.kind == SubscriptionKind::LocalFile {
                 l1 = l1.child(tag("本地文件", p));
             }
 
@@ -510,6 +511,20 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                         .color(p.ink3),
                 );
             }
+            if sub.kind == SubscriptionKind::LocalFile
+                && sub.has_local_source
+                && !sub.source_label.is_empty()
+            {
+                l2 = l2
+                    .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
+                    .child(
+                        text(&sub.source_label)
+                            .font(mono(11.0, 400.0))
+                            .color(p.ink3)
+                            .truncate()
+                            .min_w(0.0),
+                    );
+            }
             if let Some(exp) = &sub.expire_date {
                 l2 = l2
                     .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
@@ -526,7 +541,7 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
             }
 
             let del_id = sub.id.clone();
-            let action_btn = if active && sub.kind == SubscriptionKind::Remote {
+            let action_btn = if active && sub.can_refresh() {
                 button_ghost(
                     format!("sub-ref-{}", sub.id),
                     None,

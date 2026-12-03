@@ -1532,30 +1532,31 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 if let Err(e) = c.reorder_rule(from, to).await {
                     emit.toast(ToastLevel::Error, "调整规则顺序失败", Some(e.to_string()));
                 } else if from != to
-                    && let (Some(base), Some(moved), Some(target)) =
-                        (base_rules, moved_ref, target_ref)
+                    && let (Some(base), Some(moved)) = (base_rules, moved_ref)
                 {
                     let placement = if to == 0 {
-                        RulePlacement::Top
+                        Some(RulePlacement::Top)
                     } else if from > to {
-                        RulePlacement::Before { anchor: target }
+                        target_ref.map(|anchor| RulePlacement::Before { anchor })
                     } else {
-                        RulePlacement::After { anchor: target }
+                        target_ref.map(|anchor| RulePlacement::After { anchor })
                     };
-                    let scope_id = settings.active_subscription_id.clone();
-                    settings
-                        .active_rule_overlay_mut()
-                        .record_move(moved, placement, &base);
-                    settings.prune_empty_rule_overlay(scope_id.as_deref());
-                    save_settings(dirs, settings);
-                    sync_runtime_config_on_disk(
-                        dirs,
-                        settings,
-                        *active_port,
-                        *mode,
-                        machine,
-                        helper,
-                    );
+                    if let Some(placement) = placement {
+                        let scope_id = settings.active_subscription_id.clone();
+                        settings
+                            .active_rule_overlay_mut()
+                            .record_move(moved, placement, &base);
+                        settings.prune_empty_rule_overlay(scope_id.as_deref());
+                        save_settings(dirs, settings);
+                        sync_runtime_config_on_disk(
+                            dirs,
+                            settings,
+                            *active_port,
+                            *mode,
+                            machine,
+                            helper,
+                        );
+                    }
                 }
                 if let Ok(r) = c.rules().await {
                     emit.send(BackendEvent::Rules(r));

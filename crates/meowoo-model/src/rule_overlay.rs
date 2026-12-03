@@ -279,11 +279,51 @@ fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove]) -> Vec<RuleRef> {
     items
 }
 
-fn normalize_rule_type(s: &str) -> String {
-    s.chars()
+fn canonical_rule_type(s: &str) -> String {
+    let norm: String = s
+        .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
-        .collect()
+        .collect();
+    // `meow` reports both IP-CIDR and IP-CIDR6 as `IPCIDR` (and likewise for SRC-IP-CIDR6).
+    match norm.as_str() {
+        "ipcidr6" => "ipcidr".into(),
+        "srcipcidr6" => "srcipcidr".into(),
+        _ => norm,
+    }
+}
+
+fn canonical_leaf_payload(canon_type: &str, payload: &str) -> String {
+    let trimmed = payload.trim();
+    match canon_type {
+        "domain" | "domainsuffix" | "domainkeyword" | "geoip" | "network" | "ipcidr"
+        | "srcipcidr" | "dstport" | "srcport" | "inport" | "intype" | "inname" => {
+            trimmed.to_ascii_lowercase()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Strips a single outer matching pair of parentheses if the opening `(` at byte 0 closes at the end.
+fn strip_outer_parens(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return trimmed;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + ch.len_utf8() < trimmed.len() {
+                    return trimmed;
+                }
+            }
+            _ => {}
+        }
+    }
+    &trimmed[1..trimmed.len() - 1]
 }
 
 /// Splits top-level commas outside balanced parentheses (handles Clash `AND`/`OR`/`NOT` rules).
@@ -306,6 +346,82 @@ fn split_top_level_commas(raw: &str) -> Vec<&str> {
     parts
 }
 
+/// Splits top-level logical operands separated by `op_sep` (`&&` / `||`) or `,` outside parens.
+fn split_top_level_logic_terms<'a>(raw: &'a str, op_sep: &str) -> Vec<&'a str> {
+    let bytes = raw.as_bytes();
+    let sep_bytes = op_sep.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'(' => {
+                depth = depth.saturating_add(1);
+                idx += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                idx += 1;
+            }
+            _ if depth == 0 && raw[idx..].starts_with(op_sep) => {
+                parts.push(raw[start..idx].trim());
+                idx += sep_bytes.len();
+                start = idx;
+            }
+            b',' if depth == 0 => {
+                parts.push(raw[start..idx].trim());
+                idx += 1;
+                start = idx;
+            }
+            _ => idx += 1,
+        }
+    }
+    parts.push(raw[start..].trim());
+    parts
+}
+
+fn canonicalize_subrule(term: &str) -> String {
+    let inner = strip_outer_parens(term).trim();
+    let parts = split_top_level_commas(inner);
+    match parts.as_slice() {
+        [ty, payload, ..] => {
+            let ctype = canonical_rule_type(ty);
+            if matches!(ctype.as_str(), "and" | "or" | "not") {
+                format!("({ctype},{})", canonicalize_logic_payload(&ctype, payload))
+            } else {
+                format!("({ctype},{})", canonical_leaf_payload(&ctype, payload))
+            }
+        }
+        _ => inner.to_ascii_lowercase(),
+    }
+}
+
+fn canonicalize_logic_payload(canon_op: &str, expr: &str) -> String {
+    let inner = strip_outer_parens(expr).trim();
+    match canon_op {
+        "not" => {
+            let sub = inner.strip_prefix('!').unwrap_or(inner).trim();
+            format!("(!{})", canonicalize_subrule(sub))
+        }
+        "and" => {
+            let terms: Vec<String> = split_top_level_logic_terms(inner, "&&")
+                .into_iter()
+                .map(canonicalize_subrule)
+                .collect();
+            format!("({})", terms.join(" && "))
+        }
+        "or" => {
+            let terms: Vec<String> = split_top_level_logic_terms(inner, "||")
+                .into_iter()
+                .map(canonicalize_subrule)
+                .collect();
+            format!("({})", terms.join(" || "))
+        }
+        _ => inner.to_ascii_lowercase(),
+    }
+}
+
 fn rule_matches_entry(raw: &str, entry: &RuleEntry) -> bool {
     let parts = split_top_level_commas(raw.trim());
     let (rule_type, payload, proxy) = match parts.as_slice() {
@@ -313,9 +429,18 @@ fn rule_matches_entry(raw: &str, entry: &RuleEntry) -> bool {
         [ty, payload, target, ..] => (*ty, *payload, *target),
         _ => return false,
     };
-    normalize_rule_type(rule_type) == normalize_rule_type(&entry.rule_type)
-        && payload == entry.payload.trim()
-        && proxy == entry.proxy.trim()
+    let raw_type = canonical_rule_type(rule_type);
+    let entry_type = canonical_rule_type(&entry.rule_type);
+    if raw_type != entry_type || proxy != entry.proxy.trim() {
+        return false;
+    }
+    if matches!(raw_type.as_str(), "and" | "or" | "not") {
+        canonicalize_logic_payload(&raw_type, payload)
+            == canonicalize_logic_payload(&entry_type, &entry.payload)
+    } else {
+        canonical_leaf_payload(&raw_type, payload)
+            == canonical_leaf_payload(&entry_type, &entry.payload)
+    }
 }
 
 #[cfg(test)]
@@ -541,5 +666,57 @@ mod tests {
             resolved.rule_ref_at(Some(&live), 1),
             Some(RuleRef::new("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", 0))
         );
+    }
+
+    #[test]
+    fn aligns_ipcidr6_mixed_case_geoip_and_logic_rules_when_core_skips_unknown_line() {
+        let base = strs(&[
+            "FINAL,节点选择",
+            "IP-CIDR6,2001:0db8:0000::1/32,DIRECT,no-resolve",
+            "GEOIP,cn,DIRECT",
+            "DOMAIN-SUFFIX,Sub.Example.COM,DIRECT",
+            "DOMAIN-KEYWORD,GitHub,DIRECT",
+            "AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT",
+            "OR,((DOMAIN,A.Test),(NOT,((DOMAIN,B.Test)))),DIRECT",
+            "NOT,((GEOIP,cn)),DIRECT",
+            "MATCH,节点选择",
+        ]);
+        let mut ov = RuleOverlay::default();
+        for rule in &base[1..8] {
+            ov.set_disabled(RuleRef::new(rule.clone(), 0), true);
+        }
+
+        let resolved = apply_rule_overlay(&base, Some(&ov));
+        // Real `meow` drops `FINAL,节点选择` and normalizes types/casing/logic operators.
+        let live = vec![
+            entry(0, "IPCIDR", "2001:0db8:0000::1/32", "DIRECT"),
+            entry(1, "GeoIP", "CN", "DIRECT"),
+            entry(2, "DomainSuffix", "sub.example.com", "DIRECT"),
+            entry(3, "DomainKeyword", "github", "DIRECT"),
+            entry(
+                4,
+                "AND",
+                "((DomainSuffix,google.com) && (DstPort,443))",
+                "DIRECT",
+            ),
+            entry(
+                5,
+                "OR",
+                "((Domain,a.test) || (NOT,(!(Domain,b.test))))",
+                "DIRECT",
+            ),
+            entry(6, "NOT", "(!(GeoIP,CN))", "DIRECT"),
+            entry(7, "Match", "", "节点选择"),
+        ];
+        assert_eq!(
+            resolved.live_disabled_indices(&live),
+            vec![0, 1, 2, 3, 4, 5, 6]
+        );
+        for (live_idx, raw) in base[1..8].iter().enumerate() {
+            assert_eq!(
+                resolved.rule_ref_at(Some(&live), live_idx),
+                Some(RuleRef::new(raw.clone(), 0))
+            );
+        }
     }
 }

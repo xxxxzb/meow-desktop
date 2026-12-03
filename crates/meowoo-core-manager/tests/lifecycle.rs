@@ -188,6 +188,114 @@ rules:
         core.stop_gracefully().await;
     }
 
+    #[tokio::test]
+    async fn aligns_and_replays_disabled_ipcidr6_geoip_mixed_case_and_logic_rules_with_skipped_line_on_real_meow()
+     {
+        use meowoo_core_manager::resolve_runtime_rules;
+        use meowoo_model::RuleRef;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping real meow alignment lifecycle test: no meow binary installed");
+            return;
+        };
+
+        // Includes `FINAL,节点选择` which `meow` warns and skips, forcing subsequence alignment.
+        let sub_yaml = r#"
+proxies: []
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - FINAL,节点选择
+  - IP-CIDR6,2001:0db8:0000::1/32,DIRECT,no-resolve
+  - GEOIP,cn,DIRECT
+  - DOMAIN-SUFFIX,Sub.Example.COM,DIRECT
+  - AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT
+  - OR,((DOMAIN,A.Test),(NOT,((DOMAIN,B.Test)))),DIRECT
+  - NOT,((GEOIP,cn)),DIRECT
+  - MATCH,节点选择
+"#;
+        let mixed_port = free_port();
+        let mut settings = AppSettings {
+            mixed_port,
+            active_subscription_id: Some("sub-align".into()),
+            ..AppSettings::default()
+        };
+        let to_disable = [
+            "IP-CIDR6,2001:0db8:0000::1/32,DIRECT,no-resolve",
+            "GEOIP,cn,DIRECT",
+            "DOMAIN-SUFFIX,Sub.Example.COM,DIRECT",
+            "AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT",
+            "OR,((DOMAIN,A.Test),(NOT,((DOMAIN,B.Test)))),DIRECT",
+            "NOT,((GEOIP,cn)),DIRECT",
+        ];
+        {
+            let ov = settings.active_rule_overlay_mut();
+            for rule in to_disable {
+                ov.set_disabled(RuleRef::new(rule, 0), true);
+            }
+        }
+
+        let yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
+        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
+            .await
+            .unwrap();
+
+        let secret = ensure_secret_file(&dirs).unwrap();
+        let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        health_check(&client, mixed_port.get(), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let live_before = client.rules().await.unwrap();
+        assert_eq!(
+            live_before.rules.len(),
+            7,
+            "meow drops FINAL and loads the 7 valid rules"
+        );
+
+        let resolved =
+            resolve_runtime_rules(Some(sub_yaml), settings.active_rule_overlay()).unwrap();
+        assert_eq!(resolved.entries.len(), 8);
+
+        let disabled_indices: Vec<(usize, bool)> = resolved
+            .live_disabled_indices(&live_before.rules)
+            .into_iter()
+            .map(|idx| (idx, true))
+            .collect();
+        assert_eq!(
+            disabled_indices,
+            vec![
+                (0, true),
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (5, true)
+            ]
+        );
+        client.set_rules_disabled(&disabled_indices).await.unwrap();
+
+        let live_after = client.rules().await.unwrap();
+        let flags: Vec<bool> = live_after.rules.iter().map(|r| r.extra.disabled).collect();
+        assert_eq!(flags, vec![true, true, true, true, true, true, false]);
+
+        core.stop_gracefully().await;
+    }
+
     #[test]
     fn bundled_binary_resolution_prefers_current_pointer_over_bundled() {
         let tmp = tempfile::tempdir().unwrap();

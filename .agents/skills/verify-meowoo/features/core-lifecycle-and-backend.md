@@ -32,6 +32,7 @@ Preconditions:
   - `lifecycle_tests::generated_config_validates_spawns_and_health_checks_real_meow ... ok`
   - `lifecycle_tests::generated_tun_config_passes_real_meow_validation ... ok`
   - `lifecycle_tests::rule_overlay_config_validates_spawns_and_replays_disabled_on_real_meow ... ok`
+  - `lifecycle_tests::aligns_and_replays_disabled_ipcidr6_geoip_mixed_case_and_logic_rules_with_skipped_line_on_real_meow ... ok`
   - `helper::install::tests::launchd_plist_renders_allow_uid_escapes_xml_and_passes_plutil_lint ... ok`
   - `sysproxy::tests::system_proxy_policy_isolates_headless_and_explicit_env_opt_out ... ok`
   - `sysproxy::tests::in_memory_and_isolated_policy_backend_track_state_without_loopback_probe ... ok`

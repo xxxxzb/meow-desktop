@@ -486,7 +486,7 @@ pub fn search_box(
 /// centered empty-state copy cannot overflow narrow viewports.
 #[must_use]
 pub fn quoted_search_filter(trimmed: &str) -> String {
-    const MAX_PREVIEW_CHARS: usize = 36;
+    const MAX_PREVIEW_CHARS: usize = 24;
     let mut chars = trimmed.chars();
     let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
     if chars.next().is_some() {
@@ -542,6 +542,8 @@ pub fn table_empty_state(
                     .font(sans(13.0, 400.0))
                     .color(p.ink3)
                     .spans(vec![highlight])
+                    .max_w(560.0)
+                    .truncate()
             };
 
             col()

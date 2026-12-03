@@ -3217,6 +3217,21 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
         vec!["暂无活跃连接"]
     );
 
+    // Truly empty even with an active filter/search still reports empty data without `0 / 0` noise.
+    click_key(&mut empty_rt, "cx-direct", 0.05);
+    empty_rt.update(|s, _| {
+        s.conn_search_edit.replace_text("chatgpt");
+        s.app.conn_search = "chatgpt".into();
+    });
+    empty_rt.frame(0.10);
+    assert_eq!(texts_under_key(&empty_rt, "cx-active-count"), vec!["0"]);
+    assert!(empty_rt.find("cx-filtered-count").is_none());
+    assert!(empty_rt.find("cx-clear-filter").is_none());
+    assert_eq!(
+        texts_under_key(&empty_rt, "conn-empty-state"),
+        vec!["暂无活跃连接"]
+    );
+
     // 2. Populated connections: search no-match distinguishes active total vs 0 matches and resets.
     let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
     let total = rt.state.app.connections.connections.len();
@@ -3328,10 +3343,12 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(rt.find("cx-filtered-count").is_none());
     assert!(rt.find("conn-c2").is_some());
 
-    // 4. Long search query truncates with ellipsis and stays within table card at 960x640.
-    let long_query = "a".repeat(80);
+    // 4. Long full-width CJK search query + segment filter truncates with ellipsis and keeps
+    // every child inside conn-table-card bounds at 960x640.
+    let long_query = "测".repeat(50);
     let mut narrow_app = AppState::demo_fixture(ThemePreference::Dark, false);
     narrow_app.page = Page::Connections;
+    narrow_app.conn_filter = ConnectionFilter::Direct;
     narrow_app.conn_search = long_query.clone();
     let mut narrow_state = UiState::new(narrow_app, None);
     narrow_state.conn_search_edit.replace_text(long_query);
@@ -3345,18 +3362,28 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     let narrow_texts = texts_under_key(&narrow_rt, "conn-empty-state");
     assert!(
         narrow_texts.iter().any(|t| t.contains("…")),
-        "long search query should be truncated with ellipsis: {narrow_texts:?}"
+        "long CJK search query should be truncated with ellipsis: {narrow_texts:?}"
     );
     let ([card_x, _, card_w, _], _) = narrow_rt
         .presented("conn-table-card")
         .expect("conn-table-card rendered");
-    let ([btn_x, _, btn_w, _], _) = narrow_rt
-        .presented("cx-clear-filter")
-        .expect("cx-clear-filter rendered");
-    assert!(
-        btn_x >= card_x && btn_x + btn_w <= card_x + card_w + 0.5,
-        "cx-clear-filter must stay inside conn-table-card bounds"
-    );
+    let empty_children: Vec<_> = narrow_rt
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting && el.path.contains("/conn-empty-state/"))
+        .collect();
+    assert!(!empty_children.is_empty());
+    for el in &empty_children {
+        let [ex, _, ew, _] = el.target;
+        assert!(
+            ex >= card_x - 0.5 && ex + ew <= card_x + card_w + 0.5,
+            "conn-empty-state child {} ({:?}) overflows conn-table-card [{card_x}, {}]: [{ex}, {}]",
+            el.path,
+            el.text,
+            card_x + card_w,
+            ex + ew
+        );
+    }
 }
 
 #[test]
@@ -3386,6 +3413,19 @@ fn rules_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(rt.find("rule-count-summary").is_none());
 
     click_key(&mut rt, "rule-chip-OpenAI", 0.05);
+    let openai_count = rt
+        .state
+        .app
+        .rules
+        .rules
+        .iter()
+        .filter(|r| r.proxy == "OpenAI")
+        .count();
+    assert!(openai_count > 0);
+    assert_eq!(
+        texts_under_key(&rt, "rule-filtered-count"),
+        vec![format!("{openai_count} / {total}")]
+    );
     rt.update(|s, _| {
         s.rule_search_edit.replace_text("bilibili");
         s.app.rule_search = "bilibili".into();

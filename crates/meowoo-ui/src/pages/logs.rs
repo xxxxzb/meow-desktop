@@ -11,16 +11,6 @@ use crate::widgets::{
     seg_container, seg_item, table_empty_state,
 };
 
-fn log_level_label(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Debug => "调试",
-        LogLevel::Info => "信息",
-        LogLevel::Warning => "警告",
-        LogLevel::Error => "错误",
-        LogLevel::Silent => "静默",
-    }
-}
-
 pub fn view(s: &UiState, p: Palette) -> El {
     let lv = s.app.log_level_filter;
     let total_logs = s.app.logs.len();
@@ -28,7 +18,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let q = trimmed_search.to_ascii_lowercase();
     let mut filter_parts = Vec::new();
     if let Some(level) = lv {
-        filter_parts.push(log_level_label(level).into());
+        filter_parts.push(level.label().into());
     }
     if !trimmed_search.is_empty() {
         filter_parts.push(quoted_search_filter(trimmed_search));

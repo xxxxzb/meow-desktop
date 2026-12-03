@@ -228,16 +228,28 @@ def decode_expected_public_key_raw(raw_pub: str) -> bytes:
         der = extract_pem_der(text, "PUBLIC KEY")
         if len(der) != 44 or not der.startswith(ED25519_SPKI_PREFIX):
             raise ValueError("Provided PEM public key is not a valid Ed25519 SPKI key")
-        return der[12:]
-    compact = "".join(text.split())
-    decoded = base64.b64decode(compact, validate=True)
-    if len(decoded) == 32:
-        return decoded
-    if len(decoded) == 44 and decoded.startswith(ED25519_SPKI_PREFIX):
-        return decoded[12:]
-    raise ValueError(
-        "MEOW_APP_UPDATE_PUBLIC_KEY must be 32-byte raw base64, 44-byte Ed25519 SPKI base64, or Ed25519 PEM"
-    )
+        pub_raw = der[12:]
+    else:
+        compact = "".join(text.split())
+        decoded = base64.b64decode(compact, validate=True)
+        if len(decoded) == 32:
+            pub_raw = decoded
+        elif len(decoded) == 44 and decoded.startswith(ED25519_SPKI_PREFIX):
+            pub_raw = decoded[12:]
+        else:
+            raise ValueError(
+                "MEOW_APP_UPDATE_PUBLIC_KEY must be 32-byte raw base64, 44-byte Ed25519 SPKI base64, or Ed25519 PEM"
+            )
+    _point_decompress(pub_raw)
+    return pub_raw
+
+
+def read_public_key_input(public_key_file: str, public_key_env: str) -> str:
+    if public_key_file:
+        return Path(public_key_file).read_text(encoding="utf-8")
+    if public_key_env:
+        return os.environ.get(public_key_env, "")
+    return ""
 
 
 def sha256_file(path: Path) -> tuple[int, str]:
@@ -264,9 +276,14 @@ def sign_and_verify(seed: bytes, pub_raw: bytes, payload: bytes) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate signed Meow Desktop macOS update manifest")
-    parser.add_argument("--version", required=True, help="Release semver (with or without leading v)")
-    parser.add_argument("--assets-dir", required=True, help="Directory holding Meow-<ver>-macos-<arch>.zip")
-    parser.add_argument("--output", required=True, help="Output JSON manifest path")
+    parser.add_argument(
+        "--validate-public-key",
+        action="store_true",
+        help="Validate MEOW_APP_UPDATE_PUBLIC_KEY (or --public-key-file) and exit",
+    )
+    parser.add_argument("--version", default="", help="Release semver (with or without leading v)")
+    parser.add_argument("--assets-dir", default="", help="Directory holding Meow-<ver>-macos-<arch>.zip")
+    parser.add_argument("--output", default="", help="Output JSON manifest path")
     parser.add_argument("--repo", default="xxxxzb/meow-desktop", help="GitHub owner/repo")
     parser.add_argument("--private-key-env", default="MEOW_APP_UPDATE_PRIVATE_KEY")
     parser.add_argument("--private-key-file", default="")
@@ -282,6 +299,35 @@ def main() -> int:
     parser.add_argument("--require-all-arches", action="store_true")
     args = parser.parse_args()
 
+    if args.validate_public_key:
+        try:
+            raw_pub = read_public_key_input(args.public_key_file, args.public_key_env)
+            if not raw_pub.strip():
+                print(
+                    f"error: missing public key (set {args.public_key_env} or --public-key-file)",
+                    file=sys.stderr,
+                )
+                return 1
+            pub_raw = decode_expected_public_key_raw(raw_pub)
+        except (OSError, ValueError, UnicodeDecodeError, binascii.Error) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
+        canonical_raw_b64 = base64.b64encode(pub_raw).decode("ascii")
+        print(f"Valid Ed25519 public key (pubkey={canonical_raw_b64})")
+        return 0
+
+    missing_required = [
+        flag
+        for flag, value in (
+            ("--version", args.version),
+            ("--assets-dir", args.assets_dir),
+            ("--output", args.output),
+        )
+        if not value
+    ]
+    if missing_required:
+        parser.error(f"the following arguments are required: {', '.join(missing_required)}")
+
     version = args.version.strip().removeprefix("v")
     if not SEMVER_RE.match(version):
         print(f"error: invalid semantic version: {args.version}", file=sys.stderr)
@@ -293,22 +339,22 @@ def main() -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
-    if args.private_key_file:
-        raw_priv = Path(args.private_key_file).read_text(encoding="utf-8")
-    else:
-        raw_priv = os.environ.get(args.private_key_env, "")
+    try:
+        if args.private_key_file:
+            raw_priv = Path(args.private_key_file).read_text(encoding="utf-8")
+        else:
+            raw_priv = os.environ.get(args.private_key_env, "")
+        raw_pub = read_public_key_input(args.public_key_file, args.public_key_env)
+    except (OSError, UnicodeDecodeError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+
     if not raw_priv.strip():
         print(
             f"error: missing signing private key (set {args.private_key_env} or --private-key-file)",
             file=sys.stderr,
         )
         return 1
-
-    raw_pub = ""
-    if args.public_key_file:
-        raw_pub = Path(args.public_key_file).read_text(encoding="utf-8")
-    elif args.public_key_env:
-        raw_pub = os.environ.get(args.public_key_env, "")
 
     assets_dir = Path(args.assets_dir)
     if not assets_dir.is_dir():
@@ -318,7 +364,7 @@ def main() -> int:
     try:
         seed = decode_private_seed(raw_priv)
         _, _, derived_pub_raw = ed25519_expand_seed(seed)
-        if raw_pub.strip():
+        if args.public_key_file or raw_pub:
             expected_pub_raw = decode_expected_public_key_raw(raw_pub)
             if expected_pub_raw != derived_pub_raw:
                 print(

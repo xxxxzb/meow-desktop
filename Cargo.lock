@@ -2090,6 +2090,7 @@ dependencies = [
  "meow-desktop-model",
  "meow-desktop-ui",
  "meow-platform",
+ "serde-saphyr",
  "serde_json",
  "sha2",
  "tempfile",

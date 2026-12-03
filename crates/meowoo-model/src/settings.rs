@@ -14,7 +14,9 @@ pub enum SubscriptionKind {
 /// Non-secret metadata for a subscription or local profile.
 ///
 /// The actual subscription URL is treated as a credential and stored in the OS keychain
-/// under `subscription:<id>`. Only the redacted host or filename is stored here.
+/// under `subscription:<id>`. For local files imported from disk, the full filesystem path
+/// is stored in private (`0600`) app storage rather than `settings.json` (`0644`); only the
+/// redacted host or filename and a boolean flag (`has_local_source`) are persisted here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubscriptionMeta {
@@ -22,11 +24,24 @@ pub struct SubscriptionMeta {
     pub name: String,
     pub kind: SubscriptionKind,
     pub source_label: String,
+    pub has_local_source: bool,
     pub node_count: usize,
     pub used_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub expire_date: Option<String>,
     pub updated_label: Option<String>,
+}
+
+impl SubscriptionMeta {
+    /// Returns true if this subscription supports manual refresh (`RefreshSubscription`):
+    /// either a remote URL subscription or a local-file profile linked to a source file on disk.
+    #[must_use]
+    pub fn can_refresh(&self) -> bool {
+        match self.kind {
+            SubscriptionKind::Remote => true,
+            SubscriptionKind::LocalFile => self.has_local_source,
+        }
+    }
 }
 
 impl Default for SubscriptionMeta {
@@ -36,6 +51,7 @@ impl Default for SubscriptionMeta {
             name: String::new(),
             kind: SubscriptionKind::Remote,
             source_label: String::new(),
+            has_local_source: false,
             node_count: 0,
             used_bytes: None,
             total_bytes: None,
@@ -314,5 +330,37 @@ mod tests {
             let decoded = ColorTheme::deserialize(slug_de).expect("slug must deserialize");
             assert_eq!(decoded, preset);
         }
+    }
+
+    #[test]
+    fn subscription_meta_can_refresh_distinguishes_linked_local_files_from_snapshots() {
+        use serde::de::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
+
+        // Legacy settings.json entry without `has_local_source` defaults to false.
+        let legacy_entries: Vec<(&str, &str)> = vec![
+            ("id", "local-1"),
+            ("name", "Legacy"),
+            ("kind", "localfile"),
+            ("source_label", "old.yaml"),
+        ];
+        let de = MapDeserializer::<_, DeError>::new(legacy_entries.into_iter());
+        let legacy = SubscriptionMeta::deserialize(de).expect("legacy subscription deserializes");
+        assert!(!legacy.has_local_source);
+        assert!(!legacy.can_refresh());
+
+        let linked_local = SubscriptionMeta {
+            kind: SubscriptionKind::LocalFile,
+            has_local_source: true,
+            ..SubscriptionMeta::default()
+        };
+        assert!(linked_local.can_refresh());
+
+        let remote = SubscriptionMeta {
+            kind: SubscriptionKind::Remote,
+            has_local_source: false,
+            ..SubscriptionMeta::default()
+        };
+        assert!(remote.can_refresh());
     }
 }

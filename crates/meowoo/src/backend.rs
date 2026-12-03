@@ -1,7 +1,7 @@
 //! Tokio backend actor: drives `CoreMachine`, manages live `meow` core process,
 //! coalesces 4 WebSocket streams, executes user commands, and guarantees clean shutdown order.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1854,7 +1854,36 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             .await;
         }
         UiCommand::ReloadConfig => {
-            if apply_settings_change(
+            let active_local_sync_id = settings
+                .active_subscription_id
+                .as_deref()
+                .and_then(|active_id| {
+                    settings
+                        .subscriptions
+                        .iter()
+                        .find(|s| s.id == active_id && s.kind == SubscriptionKind::LocalFile)
+                })
+                .filter(|sub| {
+                    sub.has_local_source || read_local_profile_source(dirs, &sub.id).is_some()
+                })
+                .map(|sub| sub.id.clone());
+
+            if let Some(sub_id) = active_local_sync_id {
+                sync_local_profile_from_source(
+                    &sub_id,
+                    LocalSyncTrigger::ReloadConfig,
+                    dirs,
+                    store,
+                    settings,
+                    *active_port,
+                    *mode,
+                    machine,
+                    helper,
+                    client,
+                    emit,
+                )
+                .await;
+            } else if apply_settings_change(
                 dirs,
                 store,
                 settings,
@@ -1871,7 +1900,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             }
         }
         UiCommand::AddRemoteSubscription { name, url } => {
-            let id = format!("sub-{}", unix_now());
+            let id = next_subscription_id("sub", &settings.subscriptions);
             let host_label = redact_subscription_url(&url);
             let fetcher = match SubscriptionFetcher::new() {
                 Ok(f) => f,
@@ -1900,7 +1929,11 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 validate_candidate_profile(dirs, store, settings, *active_port, *mode, &res.body)
                     .await
             {
-                emit.toast(ToastLevel::Error, "订阅配置校验失败（未保存）", Some(err));
+                emit.toast(
+                    ToastLevel::Error,
+                    "订阅配置校验失败（未保存）",
+                    Some(sanitize_validation_error(&err, dirs)),
+                );
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
                     error: Some("订阅配置校验失败，请确认格式为 Clash / mihomo 配置".into()),
@@ -1930,6 +1963,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 name,
                 kind: SubscriptionKind::Remote,
                 source_label: host_label,
+                has_local_source: false,
                 node_count: res.node_count,
                 used_bytes: res.userinfo.used_bytes,
                 total_bytes: res.userinfo.total_bytes,
@@ -1952,48 +1986,74 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             .await;
         }
         UiCommand::AddLocalProfile { name, path } => {
-            let src = expand_local_path(&path);
-            let Ok(raw_body) = std::fs::read_to_string(&src) else {
-                emit.toast(
-                    ToastLevel::Error,
-                    "无法读取本地配置文件",
-                    Some(src.to_string_lossy().into_owned()),
-                );
-                emit.send(BackendEvent::SubscriptionImportFinished {
-                    ok: false,
-                    error: Some("无法读取选中的配置文件".into()),
-                });
-                return;
-            };
-            let (normalized, node_count) = match normalize_profile_content(&raw_body) {
-                Ok(v) => v,
-                Err(e) => {
-                    emit.toast(
-                        ToastLevel::Error,
-                        "配置文件格式不受支持",
-                        Some(e.to_string()),
+            let src = resolve_local_source_path(&path);
+            let file_name = local_file_label(&src);
+            let raw_body = match std::fs::read_to_string(&src) {
+                Ok(body) => body,
+                Err(err) => {
+                    warn!(
+                        source_label = %file_name,
+                        error_kind = ?err.kind(),
+                        "failed to read local profile during import"
                     );
+                    let (title, detail) = match err.kind() {
+                        std::io::ErrorKind::NotFound => (
+                            "本地配置文件不存在",
+                            format!("未找到配置文件「{file_name}」，请检查路径后重试。"),
+                        ),
+                        std::io::ErrorKind::PermissionDenied => (
+                            "无权限读取本地配置文件",
+                            format!("无权读取配置文件「{file_name}」，请检查文件权限。"),
+                        ),
+                        _ => (
+                            "无法读取本地配置文件",
+                            format!("无法读取配置文件「{file_name}」，请确认文件格式与权限。"),
+                        ),
+                    };
+                    emit.toast(ToastLevel::Error, title, Some(detail));
                     emit.send(BackendEvent::SubscriptionImportFinished {
                         ok: false,
-                        error: Some(
-                            "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".into(),
-                        ),
+                        error: Some(title.into()),
                     });
                     return;
                 }
+            };
+            let Ok((normalized, node_count)) = normalize_profile_content(&raw_body) else {
+                warn!(
+                    source_label = %file_name,
+                    "local profile format unsupported during import"
+                );
+                emit.toast(
+                    ToastLevel::Error,
+                    "配置文件格式不受支持",
+                    Some(format!(
+                        "文件「{file_name}」不是有效的 Clash / mihomo YAML 或节点链接。"
+                    )),
+                );
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some(
+                        "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".into(),
+                    ),
+                });
+                return;
             };
             if let Err(err) =
                 validate_candidate_profile(dirs, store, settings, *active_port, *mode, &normalized)
                     .await
             {
-                emit.toast(ToastLevel::Error, "本地配置校验失败（未保存）", Some(err));
+                emit.toast(
+                    ToastLevel::Error,
+                    "本地配置校验失败（未保存）",
+                    Some(sanitize_validation_error(&err, dirs)),
+                );
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
                     error: Some("本地配置校验失败，请检查 YAML 内容".into()),
                 });
                 return;
             }
-            let id = format!("local-{}", unix_now());
+            let id = next_subscription_id("local", &settings.subscriptions);
             let profile_path = dirs.profile_path(&id);
             if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
                 emit.toast(ToastLevel::Error, "保存本地配置失败", Some(e.to_string()));
@@ -2003,21 +2063,30 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 });
                 return;
             }
-            let file_name = src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("profile.yaml")
-                .to_string();
+            if let Err(e) = write_local_profile_source(dirs, &id, &src) {
+                let _ = std::fs::remove_file(&profile_path);
+                emit.toast(
+                    ToastLevel::Error,
+                    "记录本地源文件路径失败",
+                    Some(e.to_string()),
+                );
+                emit.send(BackendEvent::SubscriptionImportFinished {
+                    ok: false,
+                    error: Some("记录本地源文件路径失败".into()),
+                });
+                return;
+            }
             let meta = SubscriptionMeta {
                 id,
                 name,
                 kind: SubscriptionKind::LocalFile,
                 source_label: file_name,
+                has_local_source: true,
                 node_count,
                 used_bytes: None,
                 total_bytes: None,
                 expire_date: None,
-                updated_label: Some("不自动更新".into()),
+                updated_label: Some("刚刚导入".into()),
             };
             commit_new_subscription(
                 meta,
@@ -2056,14 +2125,18 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 validate_candidate_profile(dirs, store, settings, *active_port, *mode, &normalized)
                     .await
             {
-                emit.toast(ToastLevel::Error, "节点配置校验失败（未保存）", Some(err));
+                emit.toast(
+                    ToastLevel::Error,
+                    "节点配置校验失败（未保存）",
+                    Some(sanitize_validation_error(&err, dirs)),
+                );
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
                     error: Some("节点配置校验失败".into()),
                 });
                 return;
             }
-            let id = format!("links-{}", unix_now());
+            let id = next_subscription_id("links", &settings.subscriptions);
             let profile_path = dirs.profile_path(&id);
             if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
                 emit.toast(ToastLevel::Error, "保存节点配置失败", Some(e.to_string()));
@@ -2078,6 +2151,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 name,
                 kind: SubscriptionKind::LocalFile,
                 source_label: format!("{node_count} 个导入节点"),
+                has_local_source: false,
                 node_count,
                 used_bytes: None,
                 total_bytes: None,
@@ -2106,7 +2180,11 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     validate_candidate_profile(dirs, store, settings, *active_port, *mode, &yaml)
                         .await
             {
-                emit.toast(ToastLevel::Error, "切换订阅失败（配置无效）", Some(err));
+                emit.toast(
+                    ToastLevel::Error,
+                    "切换订阅失败（配置无效）",
+                    Some(sanitize_validation_error(&err, dirs)),
+                );
                 emit.send(BackendEvent::Subscriptions(
                     settings.subscriptions.clone(),
                     prev_active,
@@ -2141,6 +2219,28 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             }
         }
         UiCommand::RefreshSubscription(id) => {
+            let kind = settings
+                .subscriptions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.kind);
+            if kind == Some(SubscriptionKind::LocalFile) {
+                sync_local_profile_from_source(
+                    &id,
+                    LocalSyncTrigger::RefreshCard,
+                    dirs,
+                    store,
+                    settings,
+                    *active_port,
+                    *mode,
+                    machine,
+                    helper,
+                    client,
+                    emit,
+                )
+                .await;
+                return;
+            }
             let Ok(Some(url)) = keychain.load(&format!("subscription:{id}")) else {
                 emit.toast(ToastLevel::Error, "钥匙串中未找到该订阅链接", None);
                 return;
@@ -2161,7 +2261,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                             emit.toast(
                                 ToastLevel::Error,
                                 "新订阅内容校验失败（已保留旧版）",
-                                Some(err),
+                                Some(sanitize_validation_error(&err, dirs)),
                             );
                             return;
                         }
@@ -2205,6 +2305,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             settings.subscriptions.retain(|s| s.id != id);
             let _ = std::fs::remove_file(dirs.profile_path(&id));
+            let _ = std::fs::remove_file(dirs.profile_source_path(&id));
             let _ = keychain.delete(&format!("subscription:{id}"));
             if was_active {
                 settings.active_subscription_id =
@@ -3354,6 +3455,269 @@ fn expand_local_path(raw: &str) -> PathBuf {
     PathBuf::from(unquoted)
 }
 
+fn resolve_local_source_path(raw: &str) -> PathBuf {
+    let expanded = expand_local_path(raw);
+    if expanded.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(expanded);
+    }
+    expanded
+}
+
+fn local_file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("profile.yaml")
+        .to_string()
+}
+
+fn next_subscription_id(prefix: &str, existing: &[SubscriptionMeta]) -> String {
+    let base = format!("{prefix}-{}", unix_now());
+    if !existing.iter().any(|s| s.id == base) {
+        return base;
+    }
+    for suffix in 1u32.. {
+        let candidate = format!("{base}-{suffix}");
+        if !existing.iter().any(|s| s.id == candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("u32 suffix space exhausted")
+}
+
+fn write_local_profile_source(dirs: &AppDirs, id: &str, src: &Path) -> std::io::Result<()> {
+    let encoded = src.to_string_lossy();
+    atomic_write_private(&dirs.profile_source_path(id), encoded.as_bytes())
+}
+
+fn read_local_profile_source(dirs: &AppDirs, id: &str) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(dirs.profile_source_path(id)).ok()?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Redacts local app-support paths from `meow -t` validation output before surfacing it in UI toasts.
+fn sanitize_validation_error(err: &str, dirs: &AppDirs) -> String {
+    const MAX_CHARS: usize = 240;
+    let candidate = dirs.root.join("config.candidate.yaml");
+    let mut cleaned = err
+        .replace(candidate.to_string_lossy().as_ref(), "config.yaml")
+        .replace(dirs.root.to_string_lossy().as_ref(), "<app-data>");
+    cleaned = cleaned.trim().to_string();
+    if cleaned.chars().count() > MAX_CHARS {
+        let truncated: String = cleaned.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…")
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalSyncTrigger {
+    ReloadConfig,
+    RefreshCard,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
+    id: &str,
+    trigger: LocalSyncTrigger,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &mut AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
+    client: &Option<CoreClient>,
+    emit: &Arc<Emitter>,
+) -> bool {
+    let file_label = settings
+        .subscriptions
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.source_label.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "profile.yaml".into());
+
+    let Some(src_path) = read_local_profile_source(dirs, id) else {
+        warn!(
+            subscription_id = %id,
+            source_label = %file_label,
+            "local profile has no recorded source path; keeping existing copy"
+        );
+        match trigger {
+            LocalSyncTrigger::RefreshCard => emit.toast(
+                ToastLevel::Error,
+                "该本地配置未关联外部源文件",
+                Some("仅通过本地 YAML 文件导入的配置支持从源文件同步更新；当前副本继续生效。".into()),
+            ),
+            LocalSyncTrigger::ReloadConfig => emit.toast(
+                ToastLevel::Error,
+                "未找到本地源文件记录（已保留旧配置）",
+                Some(format!(
+                    "无法定位「{file_label}」的源文件路径，当前代理与旧副本继续生效；如需重新关联请重新导入。"
+                )),
+            ),
+        }
+        return false;
+    };
+
+    let raw_body = match std::fs::read_to_string(&src_path) {
+        Ok(body) => body,
+        Err(err) => {
+            warn!(
+                subscription_id = %id,
+                source_label = %file_label,
+                error_kind = ?err.kind(),
+                "failed to read local profile source; keeping existing copy"
+            );
+            let (title, detail) = match err.kind() {
+                std::io::ErrorKind::NotFound => (
+                    "本地源文件不存在（已保留旧配置）",
+                    format!(
+                        "未找到源文件「{file_label}」（可能已被移动或删除），当前代理与旧副本继续生效。"
+                    ),
+                ),
+                std::io::ErrorKind::PermissionDenied => (
+                    "无权限读取本地源文件（已保留旧配置）",
+                    format!(
+                        "无权读取源文件「{file_label}」，请检查文件权限；当前代理与旧副本继续生效。"
+                    ),
+                ),
+                _ => (
+                    "读取本地源文件失败（已保留旧配置）",
+                    format!("读取源文件「{file_label}」失败，当前代理与旧副本继续生效。"),
+                ),
+            };
+            emit.toast(ToastLevel::Error, title, Some(detail));
+            return false;
+        }
+    };
+
+    let Ok((normalized, node_count)) = normalize_profile_content(&raw_body) else {
+        warn!(
+            subscription_id = %id,
+            source_label = %file_label,
+            "local profile source format unsupported; keeping existing copy"
+        );
+        emit.toast(
+            ToastLevel::Error,
+            "本地配置格式不受支持（已保留旧配置）",
+            Some(format!(
+                "源文件「{file_label}」不是有效的 Clash / mihomo YAML 或节点链接，已保留旧副本生效。"
+            )),
+        );
+        return false;
+    };
+
+    if let Err(err) =
+        validate_candidate_profile(dirs, store, settings, active_port, mode, &normalized).await
+    {
+        warn!(
+            subscription_id = %id,
+            source_label = %file_label,
+            "local profile source failed core validation; keeping existing copy"
+        );
+        emit.toast(
+            ToastLevel::Error,
+            "本地配置校验失败（已保留旧配置）",
+            Some(sanitize_validation_error(&err, dirs)),
+        );
+        return false;
+    }
+
+    let profile_path = dirs.profile_path(id);
+    let prev_profile_bytes = std::fs::read(&profile_path).ok();
+    if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
+        emit.toast(
+            ToastLevel::Error,
+            "保存本地配置副本失败（已保留旧配置）",
+            Some(e.to_string()),
+        );
+        return false;
+    }
+
+    let prev_meta = settings
+        .subscriptions
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| (s.node_count, s.updated_label.clone(), s.has_local_source));
+    if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
+        sub.node_count = node_count;
+        sub.has_local_source = true;
+        sub.updated_label = Some("刚刚同步".into());
+    }
+
+    let is_active = settings.active_subscription_id.as_deref() == Some(id);
+    if is_active {
+        if apply_settings_change(
+            dirs,
+            store,
+            settings,
+            active_port,
+            mode,
+            machine,
+            helper,
+            client,
+            emit,
+        )
+        .await
+        {
+            emit.send(BackendEvent::Subscriptions(
+                settings.subscriptions.clone(),
+                settings.active_subscription_id.clone(),
+            ));
+            let title = match trigger {
+                LocalSyncTrigger::ReloadConfig => {
+                    format!("已从本地源文件重新载入配置（{node_count} 个节点）")
+                }
+                LocalSyncTrigger::RefreshCard => {
+                    format!("本地配置已同步更新（{node_count} 个节点）")
+                }
+            };
+            emit.toast(ToastLevel::Success, title, None);
+            true
+        } else {
+            if let Some(prev_bytes) = prev_profile_bytes {
+                let _ = atomic_write_private(&profile_path, &prev_bytes);
+            } else {
+                let _ = std::fs::remove_file(&profile_path);
+            }
+            if let Some((prev_nodes, prev_updated, prev_has_source)) = prev_meta
+                && let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id)
+            {
+                sub.node_count = prev_nodes;
+                sub.updated_label = prev_updated;
+                sub.has_local_source = prev_has_source;
+            }
+            emit.send(BackendEvent::Subscriptions(
+                settings.subscriptions.clone(),
+                settings.active_subscription_id.clone(),
+            ));
+            false
+        }
+    } else {
+        save_settings(dirs, settings);
+        emit.send(BackendEvent::Subscriptions(
+            settings.subscriptions.clone(),
+            settings.active_subscription_id.clone(),
+        ));
+        emit.toast(
+            ToastLevel::Success,
+            format!("本地配置已同步更新（{node_count} 个节点）"),
+            None,
+        );
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DelayTestOrigin {
     Manual,
@@ -3461,6 +3825,7 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
         settings.subscriptions.retain(|s| s.id != id);
         settings.active_subscription_id = prev_active;
         let _ = std::fs::remove_file(dirs.profile_path(&id));
+        let _ = std::fs::remove_file(dirs.profile_source_path(&id));
         save_settings(dirs, settings);
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
@@ -3664,7 +4029,11 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
 ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
     let eff = effective_settings(settings, active_port);
     if let Err(err) = hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
-        emit.toast(ToastLevel::Error, "应用配置失败（已保留旧配置）", Some(err));
+        emit.toast(
+            ToastLevel::Error,
+            "应用配置失败（已保留旧配置）",
+            Some(sanitize_validation_error(&err, dirs)),
+        );
         return None;
     }
     save_settings(dirs, settings);
@@ -7495,5 +7864,553 @@ exit 1
             !dirs.control_sock.exists(),
             "controller.sock left behind after isolated shutdown"
         );
+    }
+
+    #[test]
+    fn local_profile_helpers_sanitize_validation_errors_and_avoid_id_collisions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        let candidate = dirs.root.join("config.candidate.yaml");
+        let raw_err = format!(
+            "failed to parse {}: proxy group references unknown proxy Ghost",
+            candidate.display()
+        );
+        let sanitized = sanitize_validation_error(&raw_err, &dirs);
+        assert!(
+            !sanitized.contains(dirs.root.to_string_lossy().as_ref()),
+            "sanitized error must not leak dirs.root: {sanitized}"
+        );
+        assert!(sanitized.contains("config.yaml"));
+        assert!(sanitized.contains("Ghost"));
+
+        let first = next_subscription_id("local", &[]);
+        let existing = vec![SubscriptionMeta {
+            id: first.clone(),
+            ..SubscriptionMeta::default()
+        }];
+        let second = next_subscription_id("local", &existing);
+        assert_ne!(first, second, "duplicate timestamp must get unique suffix");
+
+        let resolved = resolve_local_source_path("  'relative-profile.yaml'  ");
+        assert!(
+            resolved.is_absolute(),
+            "relative source path must be anchored"
+        );
+        assert_eq!(local_file_label(&resolved), "relative-profile.yaml");
+    }
+
+    #[tokio::test]
+    async fn live_backend_local_profile_reloads_from_source_and_preserves_old_on_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        let ext_dir = tempfile::tempdir().expect("external dir");
+        let ext_yaml = ext_dir.path().join("custom.yaml");
+        let yaml_v1 = r#"proxies:
+  - name: Local-V1
+    type: trojan
+    server: example.com
+    port: 443
+    password: test-password-v1
+    sni: example.com
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - Local-V1
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#;
+        std::fs::write(&ext_yaml, yaml_v1).expect("write v1 yaml");
+
+        let port = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port,
+            ..AppSettings::default()
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let actor = tokio::spawn(run_backend(
+            dirs.clone(),
+            settings,
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend local profile reload test",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend local profile reload test",
+            },
+            cmd_rx,
+            ev_tx,
+            waker,
+        ));
+
+        // Wait for live core startup.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut running = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    running = true;
+                }
+            }
+            if running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(running, "real meow core did not start");
+
+        let secret = std::fs::read_to_string(&dirs.secret_file)
+            .expect("secret file")
+            .trim()
+            .to_string();
+        let live_client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+
+        // 1. Import local YAML profile and verify private source storage + clean settings.json.
+        cmd_tx
+            .send(UiCommand::AddLocalProfile {
+                name: "本地测试".into(),
+                path: ext_yaml.to_string_lossy().into_owned(),
+            })
+            .expect("send AddLocalProfile");
+
+        let dl_import = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut sub_id: Option<String> = None;
+        let mut saw_v1 = false;
+        while tokio::time::Instant::now() < dl_import {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::Subscriptions(subs, active) => {
+                        if let Some(sub) = subs.iter().find(|s| s.name == "本地测试") {
+                            assert_eq!(sub.kind, SubscriptionKind::LocalFile);
+                            assert!(sub.has_local_source);
+                            assert!(sub.can_refresh());
+                            assert_eq!(sub.source_label, "custom.yaml");
+                            assert_eq!(sub.node_count, 1);
+                            assert_eq!(active.as_deref(), Some(sub.id.as_str()));
+                            sub_id = Some(sub.id.clone());
+                        }
+                    }
+                    BackendEvent::Proxies(p) if p.proxies.contains_key("Local-V1") => {
+                        saw_v1 = true;
+                    }
+                    _ => {}
+                }
+            }
+            if sub_id.is_some() && saw_v1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let sub_id = sub_id.expect("local profile was not imported");
+        assert!(saw_v1, "Local-V1 did not appear in /proxies after import");
+
+        // Public settings.json (0644) must NOT leak the external absolute path; private sidecar must be 0600.
+        let settings_raw =
+            std::fs::read_to_string(&dirs.settings_json).expect("read settings.json");
+        assert!(
+            !settings_raw.contains(ext_dir.path().to_string_lossy().as_ref()),
+            "public settings.json must not store full local filesystem paths: {settings_raw}"
+        );
+        let source_sidecar = dirs.profile_source_path(&sub_id);
+        assert!(
+            source_sidecar.is_file(),
+            "private source path sidecar must exist"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&source_sidecar)
+                .expect("sidecar metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "source sidecar must have 0600 permissions");
+        }
+
+        // 2. Edit external source file -> UiCommand::ReloadConfig must sync core /proxies and internal copy.
+        let yaml_v2 = r#"proxies:
+  - name: Local-V2-HK
+    type: trojan
+    server: hk.example.com
+    port: 443
+    password: test-password-v2
+    sni: hk.example.com
+  - name: Local-V2-JP
+    type: trojan
+    server: jp.example.com
+    port: 443
+    password: test-password-v2
+    sni: jp.example.com
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - Local-V2-HK
+      - Local-V2-JP
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#;
+        std::fs::write(&ext_yaml, yaml_v2).expect("write v2 yaml");
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::ReloadConfig)
+            .expect("send ReloadConfig");
+
+        let dl_v2 = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut saw_v2_proxies = false;
+        let mut saw_v2_meta = false;
+        let mut saw_v2_toast = false;
+        while tokio::time::Instant::now() < dl_v2 {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::Proxies(p)
+                        if p.proxies.contains_key("Local-V2-HK")
+                            && p.proxies.contains_key("Local-V2-JP")
+                            && !p.proxies.contains_key("Local-V1") =>
+                    {
+                        saw_v2_proxies = true;
+                    }
+                    BackendEvent::Subscriptions(subs, _)
+                        if subs
+                            .iter()
+                            .any(|s| s.id == sub_id && s.node_count == 2 && s.has_local_source) =>
+                    {
+                        saw_v2_meta = true;
+                    }
+                    BackendEvent::Toast(t)
+                        if t.level == ToastLevel::Success && t.title.contains("重新载入") =>
+                    {
+                        saw_v2_toast = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_v2_proxies && saw_v2_meta && saw_v2_toast {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_v2_proxies,
+            "ReloadConfig did not propagate edited external YAML into /proxies"
+        );
+        assert!(saw_v2_meta, "ReloadConfig did not update node_count to 2");
+        assert!(saw_v2_toast, "ReloadConfig did not emit success toast");
+
+        let core_proxies_v2 = live_client.proxies().await.expect("query live /proxies v2");
+        assert!(core_proxies_v2.proxies.contains_key("Local-V2-HK"));
+        assert!(core_proxies_v2.proxies.contains_key("Local-V2-JP"));
+        assert!(!core_proxies_v2.proxies.contains_key("Local-V1"));
+        let group_v2 = core_proxies_v2
+            .proxies
+            .get("节点选择")
+            .expect("节点选择 group exists");
+        let group_members = group_v2.all.as_deref().unwrap_or_default();
+        assert!(
+            group_members.iter().any(|n| n == "Local-V2-HK"),
+            "expected Local-V2-HK in 节点选择, got group={group_v2:?}"
+        );
+        assert!(
+            group_members.iter().any(|n| n == "Local-V2-JP"),
+            "expected Local-V2-JP in 节点选择, got group={group_v2:?}"
+        );
+
+        // 3. Edit external source file again -> RefreshSubscription(id) card button must also sync.
+        let yaml_v3 = r#"proxies:
+  - name: Local-V3-SG
+    type: trojan
+    server: sg.example.com
+    port: 443
+    password: test-password-v3
+    sni: sg.example.com
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - Local-V3-SG
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#;
+        std::fs::write(&ext_yaml, yaml_v3).expect("write v3 yaml");
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::RefreshSubscription(sub_id.clone()))
+            .expect("send RefreshSubscription");
+
+        let dl_v3 = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut saw_v3_proxies = false;
+        let mut saw_v3_toast = false;
+        while tokio::time::Instant::now() < dl_v3 {
+            while let Ok(ev) = ev_rx.try_recv() {
+                match ev {
+                    BackendEvent::Proxies(p)
+                        if p.proxies.contains_key("Local-V3-SG")
+                            && !p.proxies.contains_key("Local-V2-HK") =>
+                    {
+                        saw_v3_proxies = true;
+                    }
+                    BackendEvent::Toast(t)
+                        if t.level == ToastLevel::Success && t.title.contains("同步更新") =>
+                    {
+                        saw_v3_toast = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_v3_proxies && saw_v3_toast {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_v3_proxies,
+            "RefreshSubscription did not sync Local-V3-SG into /proxies"
+        );
+        assert!(
+            saw_v3_toast,
+            "RefreshSubscription did not emit success toast"
+        );
+
+        // 4A. Corrupt source file with broken YAML syntax -> ReloadConfig must reject & preserve Local-V3-SG.
+        std::fs::write(&ext_yaml, "proxies: [broken :::\n").expect("write broken syntax");
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::ReloadConfig)
+            .expect("send ReloadConfig on broken syntax");
+
+        let dl_bad_syntax = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut bad_syntax_toast: Option<ToastNotice> = None;
+        while tokio::time::Instant::now() < dl_bad_syntax {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Toast(t) = ev
+                    && t.level == ToastLevel::Error
+                {
+                    bad_syntax_toast = Some(t);
+                }
+            }
+            if bad_syntax_toast.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let bad_syntax_toast = bad_syntax_toast.expect("expected error toast for broken syntax");
+        assert!(
+            bad_syntax_toast.title.contains("已保留旧配置"),
+            "unexpected toast title: {}",
+            bad_syntax_toast.title
+        );
+        assert!(
+            !bad_syntax_toast
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(ext_dir.path().to_string_lossy().as_ref()),
+            "error toast must not leak full external directory path"
+        );
+        let internal_copy =
+            std::fs::read_to_string(dirs.profile_path(&sub_id)).expect("read internal copy");
+        assert!(
+            internal_copy.contains("Local-V3-SG"),
+            "internal copy must remain intact after syntax error"
+        );
+        let core_after_syntax = live_client
+            .proxies()
+            .await
+            .expect("live /proxies after syntax err");
+        assert!(core_after_syntax.proxies.contains_key("Local-V3-SG"));
+
+        // 4B. Semantically invalid Clash YAML (valid YAML mapping, fails `meow -t` schema validation) -> RefreshSubscription must reject & preserve.
+        let yaml_bad_core = r#"proxies:
+  - name: Local-Bad
+    type: trojan
+    server: bad.example.com
+    port: 443
+    password: test-password-bad
+    sni: bad.example.com
+proxy-groups: "not-a-sequence"
+rules:
+  - MATCH,DIRECT
+"#;
+        std::fs::write(&ext_yaml, yaml_bad_core).expect("write semantically bad yaml");
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::RefreshSubscription(sub_id.clone()))
+            .expect("send RefreshSubscription on invalid core config");
+
+        let dl_bad_core = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut bad_core_toast: Option<ToastNotice> = None;
+        while tokio::time::Instant::now() < dl_bad_core {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Toast(t) = ev
+                    && t.level == ToastLevel::Error
+                {
+                    bad_core_toast = Some(t);
+                }
+            }
+            if bad_core_toast.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let bad_core_toast = bad_core_toast.expect("expected error toast for meow -t rejection");
+        assert!(
+            bad_core_toast.title.contains("校验失败")
+                && bad_core_toast.title.contains("已保留旧配置"),
+            "unexpected meow -t toast title: {}",
+            bad_core_toast.title
+        );
+        assert!(
+            !bad_core_toast
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(dirs.root.to_string_lossy().as_ref()),
+            "meow -t toast detail must redact internal app-data root path"
+        );
+        let core_after_bad = live_client
+            .proxies()
+            .await
+            .expect("live /proxies after meow -t err");
+        assert!(core_after_bad.proxies.contains_key("Local-V3-SG"));
+        assert!(!core_after_bad.proxies.contains_key("Local-Bad"));
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port.get()))
+                .await
+                .is_ok(),
+            "mixed proxy port must keep accepting connections after bad reload"
+        );
+
+        // 4C. Unreadable external source file (permission denied when running non-root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&ext_yaml, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let unreadable = std::fs::read_to_string(&ext_yaml).is_err();
+            if unreadable {
+                let _ = drain_events(&ev_rx);
+                cmd_tx
+                    .send(UiCommand::ReloadConfig)
+                    .expect("send ReloadConfig on chmod 000");
+                let dl_perm = tokio::time::Instant::now() + Duration::from_secs(6);
+                let mut perm_toast: Option<ToastNotice> = None;
+                while tokio::time::Instant::now() < dl_perm {
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        if let BackendEvent::Toast(t) = ev
+                            && t.level == ToastLevel::Error
+                        {
+                            perm_toast = Some(t);
+                        }
+                    }
+                    if perm_toast.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let perm_toast = perm_toast.expect("expected permission denied toast");
+                assert!(
+                    perm_toast.title.contains("无权限")
+                        && perm_toast.title.contains("已保留旧配置"),
+                    "unexpected permission toast: {}",
+                    perm_toast.title
+                );
+            }
+            let _ = std::fs::set_permissions(&ext_yaml, std::fs::Permissions::from_mode(0o600));
+        }
+
+        // 5. Remove external source file -> both ReloadConfig and RefreshSubscription report missing cleanly & keep proxy running.
+        std::fs::remove_file(&ext_yaml).expect("remove external yaml");
+        for cmd in [
+            UiCommand::ReloadConfig,
+            UiCommand::RefreshSubscription(sub_id.clone()),
+        ] {
+            let _ = drain_events(&ev_rx);
+            cmd_tx.send(cmd).expect("send command on missing file");
+            let dl_missing = tokio::time::Instant::now() + Duration::from_secs(6);
+            let mut missing_toast: Option<ToastNotice> = None;
+            while tokio::time::Instant::now() < dl_missing {
+                while let Ok(ev) = ev_rx.try_recv() {
+                    if let BackendEvent::Toast(t) = ev
+                        && t.level == ToastLevel::Error
+                    {
+                        missing_toast = Some(t);
+                    }
+                }
+                if missing_toast.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let missing_toast = missing_toast.expect("expected missing source toast");
+            assert!(
+                missing_toast.title.contains("不存在")
+                    && missing_toast.title.contains("已保留旧配置"),
+                "unexpected missing-source toast: {}",
+                missing_toast.title
+            );
+            assert!(
+                !missing_toast
+                    .detail
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(ext_dir.path().to_string_lossy().as_ref()),
+                "missing-source toast must not leak full directory path"
+            );
+        }
+
+        let core_after_missing = live_client
+            .proxies()
+            .await
+            .expect("live /proxies after missing source");
+        assert!(core_after_missing.proxies.contains_key("Local-V3-SG"));
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port.get()))
+                .await
+                .is_ok(),
+            "mixed proxy port must stay healthy after source removal"
+        );
+
+        // 6. DeleteSubscription cleans up both internal YAML copy and private .source sidecar.
+        cmd_tx
+            .send(UiCommand::DeleteSubscription(sub_id.clone()))
+            .expect("send DeleteSubscription");
+        let dl_del = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut deleted = false;
+        while tokio::time::Instant::now() < dl_del {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Subscriptions(subs, _) = ev
+                    && subs.is_empty()
+                {
+                    deleted = true;
+                }
+            }
+            if deleted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(deleted, "DeleteSubscription did not remove local profile");
+        assert!(!dirs.profile_path(&sub_id).exists());
+        assert!(!dirs.profile_source_path(&sub_id).exists());
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(5), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
     }
 }

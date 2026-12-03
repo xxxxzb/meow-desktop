@@ -8,6 +8,7 @@ use crate::api::{
     ProxiesSnapshot, ProxyNode, RuleEntry, RuleExtra, RuleProviderEntry, RuleProvidersSnapshot,
     RulesSnapshot, StatisticsSnapshot, TrafficSample,
 };
+use crate::app_update_machine::AppUpdateStatus;
 use crate::core_machine::CoreStatus;
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::settings::{
@@ -120,7 +121,11 @@ pub enum UiCommand {
     SetDnsUpstream(String),
     SetLogLevel(LogLevel),
     SetLaunchAtLogin(bool),
+    SetAutoCheckAppUpdate(bool),
     SetUpdateChannel(UpdateChannel),
+    CheckAppUpdate,
+    RestartToApplyAppUpdate,
+    OpenAppReleasePage(String),
     CheckCoreUpdate,
     StartCoreUpgrade {
         version: String,
@@ -181,6 +186,8 @@ pub enum BackendEvent {
         location: Option<String>,
     },
     CoreUpdateChecked(CoreUpdateInfo),
+    AppUpdateStatus(AppUpdateStatus),
+    RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
     SubscriptionImportFinished {
         ok: bool,
@@ -195,6 +202,8 @@ pub struct AppState {
     pub page: Page,
     pub mode: OutboundMode,
     pub settings: AppSettings,
+    pub app_version: String,
+    pub app_update: AppUpdateStatus,
     pub core_status: CoreStatus,
     pub core_compatibility: CompatibilityStatus,
     pub capabilities: CoreCapabilities,
@@ -275,6 +284,8 @@ impl Default for AppState {
             page: Page::Overview,
             mode: OutboundMode::Rule,
             settings: AppSettings::default(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            app_update: AppUpdateStatus::Idle,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
             capabilities: CoreCapabilities::default(),
@@ -509,6 +520,10 @@ impl AppState {
             BackendEvent::CoreUpdateChecked(info) => {
                 self.core_update = Some(info);
             }
+            BackendEvent::AppUpdateStatus(status) => {
+                self.app_update = status;
+            }
+            BackendEvent::RequestAppQuitForUpdate => {}
             BackendEvent::Subscriptions(subs, active_id) => {
                 self.settings.subscriptions = subs;
                 self.settings.active_subscription_id = active_id;

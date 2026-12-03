@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use meow_desktop_model::format::{format_bytes, format_rate};
 use meow_desktop_model::{
-    AppState, OutboundMode, Page, SystemProxyState, ThemePreference, UiCommand,
+    AppState, AppUpdateStatus, OutboundMode, Page, SystemProxyState, ThemePreference, UiCommand,
 };
 use rune::{Color, Cursor, Cx, El, SystemMaterial, Tx, col, el, icon, row, text};
 
@@ -671,6 +671,98 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         .and_then(|id| app.settings.subscriptions.iter().find(|sub| sub.id == id));
 
     let mut footer = col().w_full().gap(2.0);
+    match &app.app_update {
+        AppUpdateStatus::ReadyToRestart { version, .. } => {
+            footer = footer.child(
+                row()
+                    .key("mb-app-update")
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .radius(7.0)
+                    .items_center()
+                    .justify_between()
+                    .hover_group()
+                    .hover(p.accent_fill)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|st: &mut S| {
+                        st.dispatch_command(UiCommand::RestartToApplyAppUpdate);
+                    })
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .items_center()
+                            .gap(7.0)
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(p.good))
+                            .child(
+                                text(format!("重启更新 v{version}"))
+                                    .font(sans(12.5, 500.0))
+                                    .color(p.accent)
+                                    .group_color(p.accent_ink)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(
+                        text("已就绪")
+                            .font(sans(11.0, 500.0))
+                            .color(p.good)
+                            .group_color(p.accent_ink.alpha(0.85)),
+                    ),
+            );
+        }
+        AppUpdateStatus::ManualDownloadRequired {
+            version,
+            release_url,
+            ..
+        } => {
+            let url = release_url.clone();
+            footer = footer.child(
+                row()
+                    .key("mb-app-update")
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .radius(7.0)
+                    .items_center()
+                    .justify_between()
+                    .hover_group()
+                    .hover(p.accent_fill)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut S| {
+                        st.dispatch_command(UiCommand::OpenAppReleasePage(url.clone()));
+                    })
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .items_center()
+                            .gap(7.0)
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(p.warn))
+                            .child(
+                                text(format!("下载新版本 v{version}"))
+                                    .font(sans(12.5, 500.0))
+                                    .color(p.warn)
+                                    .group_color(p.accent_ink)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(
+                        text("前往下载")
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3)
+                            .group_color(p.accent_ink.alpha(0.85)),
+                    ),
+            );
+        }
+        _ => {}
+    }
     if let Some(sub) = active_sub {
         let usage_el = if let (Some(u), Some(t)) = (sub.used_bytes, sub.total_bytes) {
             let ratio = if t > 0 { u as f32 / t as f32 } else { 0.0 };

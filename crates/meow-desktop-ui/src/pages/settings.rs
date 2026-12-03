@@ -2,8 +2,8 @@
 
 use meow_desktop_model::format::format_bytes;
 use meow_desktop_model::{
-    CompatibilityStatus, DnsMode, LogLevel, Port, SubscriptionKind, SystemProxyState,
-    ThemePreference, ToastLevel, UiCommand, UpdateChannel,
+    AppUpdateStatus, CompatibilityStatus, DnsMode, LogLevel, Port, SubscriptionKind,
+    SystemProxyState, ThemePreference, ToastLevel, UiCommand, UpdateChannel,
 };
 use rune::{Cursor, El, col, el, icon, row, text, text_input};
 
@@ -11,8 +11,8 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, sans};
 use crate::widgets::{
-    button_ghost, button_primary, button_tonal, card, pill, progress_bar, seg_container, seg_item,
-    switch_control, tag,
+    button_ghost, button_primary, button_tonal, card, pill, progress_bar, progress_bar_fluid,
+    seg_container, seg_item, switch_control, tag,
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
@@ -32,6 +32,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .child(subscriptions_section(s, p))
         .child(network_section(s, p))
         .child(dns_section(s, p))
+        .child(app_update_section(s, p))
         .child(core_section(s, p))
         .child(general_section(s, p));
 
@@ -654,6 +655,152 @@ fn dns_section(s: &UiState, p: Palette) -> El {
     section("DNS", None, body, p)
 }
 
+fn app_update_section(s: &UiState, p: Palette) -> El {
+    let mut title_row = row()
+        .items_center()
+        .gap(8.0)
+        .child(text("Meow Desktop").font(sans(13.0, 500.0)).color(p.ink))
+        .child(tag(format!("v{}", s.app.app_version), p));
+
+    let mut progress_el: Option<El> = None;
+    let (subtitle_text, subtitle_color) = match &s.app.app_update {
+        AppUpdateStatus::Idle => (
+            "离线 Ed25519 验签的应用更新通道，与代理内核版本独立管理".to_string(),
+            p.ink3,
+        ),
+        AppUpdateStatus::Checking { .. } => ("正在检查 Meow Desktop 新版本…".to_string(), p.ink2),
+        AppUpdateStatus::UpToDate { .. } => ("当前已是最新正式版".to_string(), p.good),
+        AppUpdateStatus::Downloading {
+            version,
+            received_bytes,
+            total_bytes,
+        } => {
+            let ratio = if *total_bytes > 0 {
+                *received_bytes as f32 / *total_bytes as f32
+            } else {
+                0.0
+            };
+            progress_el = Some(
+                el().key("app-update-progress")
+                    .w_full()
+                    .pt(4.0)
+                    .child(progress_bar_fluid(ratio, false, p)),
+            );
+            (
+                format!(
+                    "正在后台下载 v{version}（{} / {}）",
+                    format_bytes(*received_bytes),
+                    format_bytes(*total_bytes)
+                ),
+                p.ink2,
+            )
+        }
+        AppUpdateStatus::Verifying { version } => (
+            format!("正在离线校验 v{version} 的 SHA-256 与 Ed25519 签名…"),
+            p.ink2,
+        ),
+        AppUpdateStatus::ReadyToRestart { version, notes, .. } => {
+            title_row = title_row.child(pill(
+                format!("v{version} 已就绪"),
+                p.good,
+                p.good_soft,
+                false,
+            ));
+            let summary = notes
+                .as_deref()
+                .and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(|first| format!("v{version} 已通过离线验签，重启即可完成替换 · {first}"))
+                .unwrap_or_else(|| format!("v{version} 已通过离线验签，重启应用后将自动原子替换"));
+            (summary, p.ink2)
+        }
+        AppUpdateStatus::ManualDownloadRequired {
+            version, reason, ..
+        } => {
+            title_row =
+                title_row.child(pill(format!("发现 v{version}"), p.warn, p.warn_soft, false));
+            (format!("{}：{}", reason.label(), reason.detail()), p.warn)
+        }
+        AppUpdateStatus::Installing { version } => {
+            (format!("正在退出并切换至 v{version}…"), p.ink2)
+        }
+        AppUpdateStatus::Failed { stage, reason, .. } => {
+            title_row = title_row.child(pill("更新失败", p.bad, p.bad_soft, false));
+            (format!("{}失败：{reason}", stage.label()), p.bad)
+        }
+    };
+
+    let action_el = match &s.app.app_update {
+        AppUpdateStatus::Idle | AppUpdateStatus::UpToDate { .. } => button_ghost(
+            "app-check-update",
+            None,
+            "检查更新",
+            false,
+            false,
+            p,
+            |st| st.dispatch(UiCommand::CheckAppUpdate),
+        ),
+        AppUpdateStatus::Checking { .. } => el().key("app-update-busy").child(tag("检查中…", p)),
+        AppUpdateStatus::Downloading { .. } => el().key("app-update-busy").child(tag("下载中…", p)),
+        AppUpdateStatus::Verifying { .. } => el().key("app-update-busy").child(tag("校验签名…", p)),
+        AppUpdateStatus::Installing { .. } => {
+            el().key("app-update-busy").child(tag("正在安装…", p))
+        }
+        AppUpdateStatus::ReadyToRestart { .. } => {
+            button_primary("app-restart-update", None, "重启并更新", p, |st| {
+                st.dispatch(UiCommand::RestartToApplyAppUpdate)
+            })
+        }
+        AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
+            let url = release_url.clone();
+            button_tonal("app-manual-download", None, "前往下载", p, move |st| {
+                st.dispatch(UiCommand::OpenAppReleasePage(url.clone()));
+            })
+        }
+        AppUpdateStatus::Failed { .. } => {
+            button_tonal("app-retry-update", None, "重试", p, |st| {
+                st.dispatch(UiCommand::CheckAppUpdate)
+            })
+        }
+    };
+
+    let mut left_col = col().grow(1.0).min_w(0.0).gap(4.0).child(title_row).child(
+        text(subtitle_text)
+            .font(sans(12.0, 400.0).lh(17.0))
+            .color(subtitle_color)
+            .w_full()
+            .min_w(0.0)
+            .wrap(),
+    );
+    if let Some(bar) = progress_el {
+        left_col = left_col.child(bar);
+    }
+
+    let update_row = row()
+        .key("app-update-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(left_col)
+        .child(action_el);
+
+    let auto_check = s.app.settings.auto_check_app_update;
+    let body = card(p).w_full().child(update_row).child(setting_row(
+        "自动检查并后台准备更新",
+        "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
+        switch_control("set-auto-app-update", auto_check, false, p, move |st| {
+            st.dispatch(UiCommand::SetAutoCheckAppUpdate(!auto_check));
+        }),
+        true,
+        p,
+    ));
+
+    section("应用（Meow Desktop）", None, body, p)
+}
+
 fn core_section(s: &UiState, p: Palette) -> El {
     let ver = s.app.core_version_display();
     let compat_tag = match s.app.core_compatibility {
@@ -792,7 +939,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
         ))
         .child(setting_row("日志级别", "排查问题时再调高", lv_seg, true, p));
 
-    section("内核", None, body, p)
+    section("代理内核（meow-rs）", None, body, p)
 }
 
 fn general_section(s: &UiState, p: Palette) -> El {

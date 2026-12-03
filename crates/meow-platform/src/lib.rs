@@ -1,6 +1,8 @@
 //! Platform integrations: safe macOS system proxy, OS keychain credentials, login item,
-//! Finder reveal/open helpers, process memory sampling, and privacy-safe exit IP lookup.
+//! Finder reveal/open helpers, process memory sampling, privacy-safe exit IP lookup,
+//! and pure-Rust macOS application self-update verification and handoff.
 
+pub mod app_update;
 pub mod exit_ip;
 pub mod finder;
 pub mod keychain;
@@ -9,7 +11,7 @@ pub mod memory;
 pub mod sysproxy;
 
 pub use exit_ip::{ExitIpLookup, lookup_exit_ip};
-pub use finder::{open_directory, reveal_in_file_manager};
+pub use finder::{open_directory, open_external_url, reveal_in_file_manager};
 pub use keychain::{CredentialStore, InMemoryCredentialStore, KeychainError, PlatformKeychain};
 pub use login_item::{LoginItemError, set_launch_at_login};
 pub use memory::{

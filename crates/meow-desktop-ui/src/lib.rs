@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meow_desktop_model::{
-    AppState, PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProxiesSnapshot, ProxyNode, RegionCode,
-    RegionFilter, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
-    ThemePreference, UiCommand,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT,
+    Page, Port, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyConflictKind,
+    SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, UiCommand,
 };
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker,
@@ -162,6 +162,81 @@ static SCENES: &[SceneSpec] = &[
     ("settings-takeover-pac", |s| {
         load_sysproxy_conflict_scene(s, Page::Settings, ThemePreference::Dark, false, true, true)
     }),
+    ("settings-update-checking", |s| {
+        load_app_update_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            AppUpdateStatus::Checking { manual: true },
+        )
+    }),
+    ("settings-update-downloading", |s| {
+        load_app_update_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            AppUpdateStatus::Downloading {
+                version: "0.3.0".into(),
+                received_bytes: 8_400_000,
+                total_bytes: 16_000_000,
+            },
+        )
+    }),
+    ("settings-update-ready", |s| {
+        load_app_update_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            AppUpdateStatus::ReadyToRestart {
+                version: "0.3.0".into(),
+                release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+                notes: Some("新增 macOS 原生离线验签应用自更新与回滚保护".into()),
+            },
+        )
+    }),
+    ("settings-update-ready-light", |s| {
+        load_app_update_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Light,
+            false,
+            AppUpdateStatus::ReadyToRestart {
+                version: "0.3.0".into(),
+                release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+                notes: Some("新增 macOS 原生离线验签应用自更新与回滚保护".into()),
+            },
+        )
+    }),
+    ("settings-update-manual", |s| {
+        load_app_update_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            AppUpdateStatus::ManualDownloadRequired {
+                version: "0.3.0".into(),
+                release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+                reason: ManualUpdateReason::AppTranslocation,
+                notes: None,
+            },
+        )
+    }),
+    ("settings-update-failed", |s| {
+        load_app_update_scene(
+            s,
+            Page::Settings,
+            ThemePreference::Dark,
+            false,
+            AppUpdateStatus::Failed {
+                stage: AppUpdateFailureStage::Verify,
+                reason: "Ed25519 离线签名校验失败".into(),
+                retryable: true,
+            },
+        )
+    }),
     ("menubar", |s| {
         load_scene(s, Page::Overview, ThemePreference::Dark, false);
         s.menubar_only = true;
@@ -194,7 +269,46 @@ static SCENES: &[SceneSpec] = &[
     ("menubar-takeover-light", |s| {
         load_sysproxy_conflict_scene(s, Page::Overview, ThemePreference::Light, true, true, false)
     }),
+    ("menubar-update-ready", |s| {
+        load_app_update_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            true,
+            AppUpdateStatus::ReadyToRestart {
+                version: "0.3.0".into(),
+                release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+                notes: None,
+            },
+        )
+    }),
+    ("menubar-update-manual", |s| {
+        load_app_update_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            true,
+            AppUpdateStatus::ManualDownloadRequired {
+                version: "0.3.0".into(),
+                release_url: "https://github.com/xxxxzb/meow-desktop/releases/tag/v0.3.0".into(),
+                reason: ManualUpdateReason::ReadOnlyDirectory,
+                notes: None,
+            },
+        )
+    }),
 ];
+
+fn load_app_update_scene(
+    s: &mut UiState,
+    page: Page,
+    theme: ThemePreference,
+    menubar_only: bool,
+    status: AppUpdateStatus,
+) {
+    load_scene(s, page, theme, false);
+    s.menubar_only = menubar_only;
+    s.app.app_update = status;
+}
 
 fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: bool) {
     s.app = AppState::demo_fixture(theme, dns_caps);
@@ -527,6 +641,11 @@ fn install_live_tray(
                 s.dispatch_from_tray_menu(UiCommand::ToggleTun);
             });
         }
+        NativeTrayEvent::AppUpdateAction => {
+            main_handle.update(|s, _| {
+                s.handle_tray_app_update_action();
+            });
+        }
         NativeTrayEvent::OpenMain => {
             main_handle.update(|s, _| {
                 s.show_main_window(Some(Page::Overview));
@@ -548,6 +667,15 @@ fn on_setup(s: &mut UiState, waker: Waker) {
 
 fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
     let backend_changed = s.drain_backend_events();
+    if s.pending_quit_for_update {
+        s.pending_quit_for_update = false;
+        native_tray::teardown();
+        if let Some(desk) = &s.desktop {
+            desk.popover_handle.hide();
+        }
+        tx.quit();
+        return true;
+    }
     if backend_changed {
         s.sync_external_surfaces(false);
     }

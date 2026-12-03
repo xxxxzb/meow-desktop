@@ -10,8 +10,8 @@ The legacy in-window preview button (`tb-menubar-toggle`) has been removed from 
 - `menubar-toggles` shows and toggles `mb-sysproxy` (`mb-sysproxy-sw`) and `mb-tun` (`mb-tun-sw`), reflecting enabled (`menubar`), disabled (`menubar-off`), external-app conflict (`menubar-other-app` / `menubar-other-app-light` with `mb-sysproxy-other-notice`), and inline takeover confirmation (`menubar-takeover` / `menubar-takeover-light` with `mb-sysproxy-takeover`, `mb-sysproxy-takeover-confirm`, `mb-sysproxy-takeover-cancel`) states.
 - `menubar-modes` switches outbound routing mode via `mb-mode-rule`, `mb-mode-global`, and `mb-mode-direct`.
 - `menubar-nodes` selects quick nodes (`mb-node-自动选择`, `mb-node-东京 03`, etc.) or jumps to all nodes (`mb-all-nodes`).
-- `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings` / `mb-sub-item`), or quits (`mb-quit`).
-- `menubar-context-menu` opens on right-click with checkable `系统代理` / `TUN 模式`, separator, `打开 Meow`, and `退出 Meow`.
+- `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings` / `mb-sub-item`), triggers app update restart/download (`mb-app-update` in `menubar-update-ready` and `menubar-update-manual`), or quits (`mb-quit`).
+- `menubar-context-menu` opens on right-click with checkable `系统代理` / `TUN 模式`, separator, dynamic application update item (`检查应用更新…` / `重启更新 Meow vX.Y.Z` / `下载新版本 vX.Y.Z…`), `打开 Meow`, and `退出 Meow`.
 - `menubar-dock-lifecycle` hides the Dock icon when closing the main window (`Cmd+W` / red close button) while keeping the status item and `meow` core alive, and restores the Dock icon on reopen.
 - `menubar-background-launch` starts silently with `--background` (accessory mode, no Dock icon, no main window) while still starting `meow` core and registering the status item.
 
@@ -41,6 +41,9 @@ Preconditions:
    - Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-other-app --label menubar-other-dark --crop menubar-flyout` and `--scene menubar-other-app-light --label menubar-other-light --crop menubar-flyout`. Assert `mb-sysproxy-other-notice` is present and visually inspect the PNGs to confirm clear Chinese annotation inside the 340pt card without truncation or overflow.
    - Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-takeover --label menubar-takeover-dark --crop menubar-flyout` and `--scene menubar-takeover-light --label menubar-takeover-light --crop menubar-flyout`. Assert `mb-sysproxy-takeover`, `mb-sysproxy-takeover-confirm`, and `mb-sysproxy-takeover-cancel` are present.
    - Write `/tmp/meow-verify-$RUN_ID/mb-takeover-cancel.json` containing `[{"t": 0.1, "type": "tap", "key": "mb-sysproxy-takeover-cancel"}, {"t": 1.2, "type": "mark", "name": "end"}]` and drive `--scene menubar-takeover --label menubar-takeover-after-cancel --crop menubar-flyout --script "/tmp/meow-verify-$RUN_ID/mb-takeover-cancel.json" --at mark:end`; assert `mb-sysproxy-takeover` is absent.
+6. **Verify application update footer row (`menubar-update-ready` & `menubar-update-manual`).**
+   - Run `.agents/skills/verify-meow-desktop/scripts/verify-meow.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-update-ready --label menubar-update-ready --crop menubar-flyout` and `--scene menubar-update-manual --label menubar-update-manual --crop menubar-flyout`.
+   - Assert `mb-app-update` is present in both scenes and absent in baseline `menubar`, and visually inspect both cropped PNGs to confirm clean fit within the 340pt card.
 
 ## Verifying the real macOS system menu bar (isolated live session)
 

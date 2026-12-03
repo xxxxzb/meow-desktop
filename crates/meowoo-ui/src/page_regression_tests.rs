@@ -4271,3 +4271,169 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-detail-box").is_some());
     assert!(rt.find("toast-detail-text").is_some());
 }
+
+#[test]
+fn main_window_close_and_reopen_preserves_page_scroll_and_drafts_while_clearing_buffers() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Dns);
+    rt.update(|s, _| {
+        s.dns_query_edit.replace_text("api.github.com");
+        s.add_rule_edit
+            .replace_text("DOMAIN-SUFFIX,github.com,节点选择");
+        s.app.dns_query_draft = "api.github.com".into();
+        s.app.add_rule_draft = "DOMAIN-SUFFIX,github.com,节点选择".into();
+    });
+    rt.frame(0.05);
+
+    rt.wheel(640.0, 400.0, -240.0);
+    rt.frame(0.10);
+    assert!(!rt.state.app.connections.connections.is_empty());
+    assert!(!rt.state.app.logs.is_empty());
+    assert!(!rt.state.app.dns_results.is_empty());
+
+    rt.update(|s, _| {
+        s.on_main_window_closed();
+    });
+    assert!(rt.state.app.connections.connections.is_empty());
+    assert_eq!(rt.state.app.connections.connections.capacity(), 0);
+    assert!(rt.state.app.logs.is_empty());
+    assert_eq!(rt.state.app.logs.capacity(), 0);
+    assert!(rt.state.app.dns_results.is_empty());
+    assert_eq!(rt.state.app.dns_results.capacity(), 0);
+    assert!(!rt.state.should_schedule_poll_timer());
+    assert_eq!(
+        cmd_rx.try_recv().expect("hidden visibility sent"),
+        UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: false,
+        }
+    );
+
+    rt.update(|s, _| {
+        s.set_visibility(true, false);
+    });
+    rt.frame(0.20);
+    assert_eq!(rt.state.app.page, Page::Dns);
+    assert_eq!(rt.state.dns_query_edit.text, "api.github.com");
+    assert_eq!(
+        rt.state.add_rule_edit.text,
+        "DOMAIN-SUFFIX,github.com,节点选择"
+    );
+    assert!(rt.find("page-Dns").is_some());
+    assert!(rt.state.should_schedule_poll_timer());
+    assert_eq!(
+        cmd_rx.try_recv().expect("visible visibility sent"),
+        UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        }
+    );
+}
+
+#[test]
+fn menubar_popover_renders_trimmed_snapshot_and_clears_state_on_dismiss() {
+    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |ev: PopoverEvent| {
+            events.lock().expect("lock popover events").push(ev);
+        })
+    };
+
+    let full = AppState::demo_fixture(ThemePreference::Dark, true);
+    let trimmed = full.popover_snapshot();
+    assert!(trimmed.connections.connections.is_empty());
+    assert!(trimmed.logs.is_empty());
+    assert!(trimmed.rules.rules.is_empty());
+
+    let mut rt = Runtime::new(
+        PopoverState::new(trimmed, Some(sink)),
+        menubar::popover_view,
+        (340.0, 900.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    assert!(rt.find("mb-sysproxy").is_some());
+    assert!(rt.find("mb-tun").is_some());
+    assert!(rt.find("mb-mode-global").is_some());
+    assert!(rt.find("mb-open-main").is_some());
+
+    let (x, y) = rt.find("mb-mode-global").expect("mode global button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.05);
+    assert_eq!(
+        *events.lock().expect("lock popover events"),
+        vec![PopoverEvent::Command(UiCommand::SetMode(
+            OutboundMode::Global
+        ))]
+    );
+
+    rt.update(|p, _| {
+        p.clear_snapshot();
+    });
+    assert!(rt.state.app.proxies.proxies.is_empty());
+    assert_eq!(rt.state.app.down_history.capacity(), 0);
+    assert_eq!(rt.state.app.up_history.capacity(), 0);
+    assert_eq!(rt.state.app.connections.connections.capacity(), 0);
+    assert_eq!(rt.state.app.logs.capacity(), 0);
+
+    let empty_h = menubar::measure_popover_height(AppState::empty_popover(), 2.0);
+    let mut other_app = AppState::empty_popover();
+    other_app.system_proxy = SystemProxyState::OtherApp {
+        endpoint: "127.0.0.1:7890".into(),
+    };
+    let other_h = menubar::measure_popover_height(other_app, 2.0);
+    let rich_h = menubar::measure_popover_height(full.popover_snapshot(), 2.0);
+    assert!(
+        other_h > empty_h,
+        "OtherApp 3-line notice ({other_h}) must measure taller than empty bootstrap ({empty_h})"
+    );
+    assert!(
+        rich_h > other_h + 150.0,
+        "popover with quick-switch nodes & sparkline ({rich_h}) must measure taller than idle ({other_h})"
+    );
+}
+
+#[test]
+fn main_close_while_connections_and_logs_paused_recovers_live_tables_on_reopen() {
+    let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
+    let fresh_conns = rt.state.app.connections.clone();
+    let fresh_logs: Vec<meowoo_model::LogEntry> = rt.state.app.logs.iter().cloned().collect();
+    let first_id = fresh_conns.connections[0].id.clone();
+
+    rt.update(|s, _| {
+        s.app.selected_conn_id = Some(first_id);
+    });
+    rt.frame(0.05);
+    click_key(&mut rt, "cx-pause", 0.10);
+    assert!(rt.state.app.conn_paused);
+
+    rt.update(|s, _| s.go(Page::Logs));
+    rt.frame(0.15);
+    click_key(&mut rt, "log-pause", 0.20);
+    assert!(rt.state.app.log_paused);
+
+    rt.update(|s, _| {
+        s.go(Page::Connections);
+        s.app.selected_conn_id = Some(fresh_conns.connections[0].id.clone());
+        s.on_main_window_closed();
+    });
+    assert!(!rt.state.app.conn_paused);
+    assert!(!rt.state.app.log_paused);
+    assert!(rt.state.app.selected_conn_id.is_none());
+
+    rt.update(|s, _| {
+        s.set_visibility(true, false);
+        s.app.apply_event(BackendEvent::Connections(fresh_conns));
+        s.app.apply_event(BackendEvent::LogsBatch(fresh_logs));
+    });
+    rt.frame(0.25);
+    assert!(!rt.state.app.connections.connections.is_empty());
+    assert!(rt.find("conn-empty-state").is_none());
+
+    rt.update(|s, _| s.go(Page::Logs));
+    rt.frame(0.30);
+    assert!(!rt.state.app.logs.is_empty());
+    assert!(rt.find("log-1").is_some());
+}

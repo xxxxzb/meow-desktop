@@ -113,7 +113,7 @@ Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色�
 
 ## 为什么选 Meowoo
 
-- **纯 Rust 原生 GPU 绘制，没有 Electron 和 WebView**：主窗口与菜单栏小窗都由 [Rune UI](https://github.com/anomalyco/rune)（Metal / `wgpu`）直接绘制，静止时零重绘，支持 `--background` 静默常驻菜单栏，不抢你的内存和电量。
+- **纯 Rust 原生 GPU 绘制，没有 Electron 和 WebView**：主窗口与菜单栏小窗都由 [Rune UI](https://github.com/anomalyco/rune)（Metal / `wgpu`）直接绘制，静止时零重绘。支持 `--background` 静默常驻菜单栏；关闭主窗口或收起菜单栏小窗时会释放 GPU 交换链与 Metal 上下文，双窗隐藏时自动休眠后台 WebSocket 遥测流与界面定时轮询。
 - **稳稳看护你的 `meow` 内核**：托管 [meow-rs](https://github.com/meow-rs/meow-rs)（`>= 0.30`）代理内核，通过本地 Unix Domain Socket（`controller.sock`）和 `0600` 权限 Bearer Secret 通信。每次启动与升级前都会用 `meow -v` 和 `meow -t` 做校验，崩溃退避重试与升级失败回滚由经过穷举 BFS 检验的状态机驱动。
 - **订阅与分享链接全部本地离线解析**：兼容 Clash / mihomo YAML 订阅和本地文件，也内置了离线链接转换器，支持 `ss://`、`trojan://`、`vless://`、`vmess://`、`hysteria2://`、`hy2://`、`anytls://` 明文和 Base64 订阅，节点凭据只在你自己的 Mac 上解析，不经过第三方转换服务。
 - **克制、清晰的权限与安全边界**：
@@ -126,32 +126,37 @@ Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色�
 
 ## 实测内存占用
 
-相比动辄占用 200 MB 到 400 MB 以上的 Electron / WebView 客户端，纯 Rust 原生绘制的 Meowoo 与 Rust 编写的 `meow` 内核在日常常驻菜单栏后台模式下合计约 **42 MiB** 物理内存，即使打开完整的 Retina GPU 主窗口，双进程合计也保持在 **117 MiB** 左右。
+相比动辄占用 200 MB 到 400 MB 以上的 Electron / WebView 客户端，纯 Rust 原生绘制的 Meowoo 与 `meow` 内核在 `--background` 菜单栏常驻模式下合计约 **25.6 MiB** 物理内存；打开完整的 `1280×820` Retina GPU 主窗口时双进程合计约 **109.8 MiB**；关闭主窗口只留菜单栏后，客户端立即释放 GPU 交换链与渲染上下文并休眠遥测流，客户端物理内存回落 **69.6%**（双进程合计约 **38.8 MiB**）。
 
-以下为本仓库 `0.2.0` Release 构建在真机隔离环境下的实测数据（两种真实使用形态交替冷启动，各测 5 次，取中位数与最小到最大区间）：
+以下为本仓库 `0.4.0` Release 构建在真机隔离环境下的实测数据（交替冷启动并执行主窗口关闭、菜单栏小窗展开/收起与 5 轮连续开关窗口，共测 5 轮，取中位数与最小到最大区间）：
 
 | 使用形态 | Meowoo 客户端 `phys_footprint` | `meow` 内核 `phys_footprint` | 双进程合计 `phys_footprint` | 双进程合计 `ps -o rss=` |
 | :--- | :--- | :--- | :--- | :--- |
-| **常驻菜单栏后台**（`--background`，无主窗口） | **35.6 MiB**（32.2 至 36.4 MiB） | **7.6 MiB**（6.9 至 8.2 MiB） | **42.4 MiB**（39.1 至 43.9 MiB） | **97.2 MiB**（93.7 至 98.7 MiB） |
-| **打开主窗口**（前台 `1280×820` Retina GPU 窗口） | **109.3 MiB**（109.1 至 113.1 MiB） | **7.7 MiB**（7.4 至 7.9 MiB） | **117.0 MiB**（116.5 至 120.8 MiB） | **110.8 MiB**（110.2 至 114.9 MiB） |
+| **常驻菜单栏后台**（`--background`，无主窗口） | **19.4 MiB**（18.9 至 23.2 MiB） | **6.0 MiB**（5.3 至 6.3 MiB） | **25.6 MiB**（24.3 至 29.1 MiB） | **84.5 MiB**（82.4 至 88.0 MiB） |
+| **关闭主窗口仅留菜单栏**（释放 GPU 后） | **31.3 MiB**（27.8 至 31.4 MiB） | **7.9 MiB**（7.4 至 8.2 MiB） | **38.8 MiB**（35.4 至 39.7 MiB） | **110.2 MiB**（106.7 至 111.1 MiB） |
+| **打开主窗口**（前台 `1280×820` Retina GPU 窗口） | **102.6 MiB**（99.1 至 103.5 MiB） | **7.6 MiB**（7.1 至 7.8 MiB） | **109.8 MiB**（106.4 至 111.2 MiB） | **110.7 MiB**（107.6 至 112.3 MiB） |
 
-测量环境、复现命令与差异说明：
+测量环境、复现命令与剖面拆解：
 
 - **测试设备**：Apple M1 Pro（10 核，16 GB 统一内存），macOS 15.6.1（24G90）。
-- **测试版本**：`cargo build --release -p meowoo`（`0.2.0`）搭配 `/opt/homebrew/bin/meow`（`Meow Meta 0.30.0`）。
-- **复现命令**（每次在独立短路径 `MEOWOO_DATA_DIR` 与空闲本地端口 `MEOWOO_MIXED_PORT` 下冷启动）：
+- **测试版本**：`cargo build --release -p meowoo`（`0.4.0`）搭配 `/opt/homebrew/bin/meow`（`Meow Meta 0.30.0`）。
+- **复现命令**（每次在独立短路径 `MEOWOO_DATA_DIR` 与空闲本地端口 `MEOWOO_MIXED_PORT` 下冷启动，`MEOWOO_NO_SYSPROXY=1` 避免改动宿主机系统代理）：
   ```bash
   # 1. 常驻菜单栏后台模式
-  MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/mw-bg MEOWOO_MIXED_PORT=17901 \
+  MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/mw-bg MEOWOO_MIXED_PORT=17901 \
     MEOWOO_CORE_BINARY=/opt/homebrew/bin/meow target/release/meowoo --background
 
-  # 2. 前台主窗口模式
-  MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/mw-fg MEOWOO_MIXED_PORT=17902 \
+  # 2. 前台主窗口模式（测量打开态后按 Cmd+W 关闭主窗口并静置 3 秒测关闭态）
+  MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/mw-fg MEOWOO_MIXED_PORT=17902 \
     MEOWOO_CORE_BINARY=/opt/homebrew/bin/meow target/release/meowoo
   ```
-- **采样方法**：等待 `controller.sock` 就绪并通过 Bearer 密钥请求 `GET /version` 返回 `200 OK`（就绪中位数：后台 `220.8 ms`，前台 `327.7 ms`），再稳定静置 3 秒并复验接口正常后，同时读取 macOS `proc_pid_rusage`（`RUsageInfoV4::ri_phys_footprint`，与「活动监视器」内存列及概览页实时显示同源）与 `ps -o rss=`，结束后停止进程并确认零残留。
-- **为什么前台窗口高出约 74.5 MiB**：通过独立一次 `vmmap -summary` 剖面对比可见，增量中约 **61 MiB** 来自前台 `2560×1640` Retina 窗口的 GPU 渲染缓冲（`IOSurface` 从 `5.0 MiB` 增至 `53.0 MiB`，`IOAccelerator (graphics)` 从 `6.3 MiB` 增至 `18.9 MiB`），Rust 堆内存（`MALLOC_*`）仅增加约 `5.5 MiB`。后台模式下 `ps -o rss=` 高于 `phys_footprint` 是因为 macOS `rss` 会把进程共享的只读系统框架（AppKit / Metal）一并计入。
-- **使用说明**：以上为空置默认配置下的基线占用；加载大型规则集、高频 DNS 缓存或大量并发连接时，`meow` 内核内存会随之正常增长。
+- **采样方法**：每轮交替冷启动后台与前台进程，等待 `controller.sock` 通过 Bearer 密钥响应 `GET /version` 返回 `200 OK`（就绪中位数：后台 `217.9 ms`，前台 `275.6 ms`），稳定静置 3 秒后复验接口并同时采集 macOS `proc_pid_rusage`（`RUsageInfoV4::ri_phys_footprint`，与「活动监视器」内存列及概览页显示同源）、`ps -o rss=` 与 `vmmap -summary` / `footprint -p`。关闭主窗口及展开/收起菜单栏小窗后同样静置 3 秒采样，结束后退出进程并确认零残留。
+- **GPU 释放与内存拆解**：
+  - 打开主窗口时，客户端新增内存几乎全部来自 `2560×1640` Retina 渲染缓冲与 Metal 图形资源（`IOSurface` 脏页中位数 `48.0 MiB`、`IOAccelerator` 脏页中位数 `14.0 MiB`、`owned unmapped memory` 约 `10.2 MiB`）。
+  - 关闭主窗口后，`IOSurface` 回落至 `0 B`（5/5 轮一致），`IOAccelerator` 降至 `0.44 至 0.69 MiB`（客户端 `phys_footprint` 下降 `69.6%`）；相比冷启动 `--background`（`IOSurface 0 B`，`IOAccelerator <= 0.34 MiB`，`MALLOC_* 12.1 MiB`）多出的约 `12 MiB` 来自保留的界面 `Runtime`（字体与排版状态、页面选择和输入草稿，`MALLOC_*` 约 `22.0 MiB`），因此重开主窗口能无损恢复状态。
+  - 展开菜单栏小窗并按 `Esc` 收起后，客户端回落至中位数 `32.3 MiB`（双进程合计 `41.3 MiB`），`IOSurface` 同样归零（`0 B`），`IOAccelerator <= 0.44 MiB`。连续 5 次打开与关闭主窗口，关闭态稳定在 `31.9` 至 `35.3 MiB`，每次 `IOSurface` 均归零，无持续增长。
+- **后台静默 CPU 与唤醒**：主窗口关闭且菜单栏小窗隐藏后，后台断开全部 4 条 WebSocket 流并停掉 UI 250ms 周期定时器（仅保留外部系统代理冲突检测），8 秒静默采样测得客户端 CPU 仅 `12.4 ms`（`0.16%`），`pkg_idle_wkups` 为 `0.12 次/秒`（`--background` 8 秒静默为 `0.49%` CPU、`0.00 次/秒` `pkg_idle_wkups`）。
+- **使用说明**：以上为空置默认配置下的基线占用；加载大型规则集、高频 DNS 缓存或大量并发连接时，`meow` 内核内存会随之正常增长。关闭主窗口或后台模式下 `ps -o rss=` 高于 `phys_footprint` 是因为 macOS `rss` 会计入共享只读系统框架（AppKit / Metal）。
 
 ---
 

@@ -1,26 +1,27 @@
 <div align="center">
 
-<img src="docs/screenshots/app-icon.png" width="96" height="96" alt="Meow Desktop Icon" />
+<img src="docs/screenshots/app-icon.png" width="96" height="96" alt="Meowoo Icon" />
 
-# Meow Desktop
+# Meowoo
 
-**纯 Rust 原生 GPU 渲染的 macOS 代理客户端，托管 [meow-rs](https://github.com/meow-rs/meow-rs) 代理内核。**
+**一只安静待在 macOS 菜单栏里的纯 Rust 原生代理小猫，轻巧托管 [meow-rs](https://github.com/meow-rs/meow-rs) 内核。**
 
 **简体中文** | [English](README_EN.md)
 
-![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0e0f12?style=flat-square&logo=apple&logoColor=e3bb7d)
-![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0e0f12?style=flat-square&logo=rust&logoColor=e3bb7d)
-![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0e0f12?style=flat-square&labelColor=0e0f12&color=94651f)
-![License MIT](https://img.shields.io/badge/License-MIT-0e0f12?style=flat-square&color=94651f)
+![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-1e1e2e?style=flat-square&logo=apple&logoColor=cba6f7)
+![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-1e1e2e?style=flat-square&logo=rust&logoColor=cba6f7)
+![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-1e1e2e?style=flat-square&labelColor=1e1e2e&color=8839ef)
+![Theme Catppuccin](https://img.shields.io/badge/Theme-Catppuccin%20Mauve-1e1e2e?style=flat-square&labelColor=1e1e2e&color=cba6f7)
+![License MIT](https://img.shields.io/badge/License-MIT-1e1e2e?style=flat-square&color=8839ef)
 
-[界面预览](#界面预览) · [核心特性](#核心特性) · [下载与安装](#下载与安装) · [从源码构建](#从源码构建) · [架构设计](#架构设计) · [参与贡献](#参与贡献与安全)
+[界面预览](#界面预览) · [为什么选 Meowoo](#为什么选-meowoo) · [实测内存占用](#实测内存占用) · [下载与安装](#下载与安装) · [从源码构建](#从源码构建) · [架构设计](#架构设计) · [参与贡献](#参与贡献与安全)
 
 <br />
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/overview-light.png">
-  <img alt="Meow Desktop 概览" src="docs/screenshots/overview-dark.png" width="100%" />
+  <img alt="Meowoo 概览" src="docs/screenshots/overview-dark.png" width="100%" />
 </picture>
 
 </div>
@@ -29,41 +30,41 @@
 
 ## 界面预览
 
-### 深浅双主题
+### Catppuccin 深浅双主题
 
-遵循「精密仪器」视觉语言：深色采用石墨灰与香槟金，浅色采用暖纸白与深金强调色；全界面等宽数字排版，支持跟随系统外观自动切换。
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/overview-dark.png" alt="概览 - 深色主题" />
-      <br /><sub><b>深色主题 · 概览</b></sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/overview-light.png" alt="概览 - 浅色主题" />
-      <br /><sub><b>浅色主题 · 概览</b></sub>
-    </td>
-  </tr>
-</table>
-
-### 原生 macOS 菜单栏弹出面板
-
-集成原生 `NSStatusItem` 菜单栏图标与浮动 Popover，不打开主窗口即可查看实时网速与 40 秒速率曲线、一键切换系统代理 / TUN / 出站模式、快速切换延迟最低的常用节点并查看订阅用量。
+Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色模式使用 **Mocha**，浅色模式使用 **Latte**，主色均为柔和的 **Mauve** 淡紫。界面跟随 macOS 系统外观自动切换，所有关键文本与按钮对比度都经过 WCAG 2.1 自动化回归测试把关。
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/menubar-dark.png" alt="菜单栏面板 - 深色" width="320" />
-      <br /><sub><b>菜单栏面板 · 深色</b></sub>
+      <img src="docs/screenshots/overview-dark.png" alt="概览 - Catppuccin Mocha 深色" />
+      <br /><sub><b>Catppuccin Mocha · 概览</b></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/menubar-light.png" alt="菜单栏面板 - 浅色" width="320" />
-      <br /><sub><b>菜单栏面板 · 浅色</b></sub>
+      <img src="docs/screenshots/overview-light.png" alt="概览 - Catppuccin Latte 浅色" />
+      <br /><sub><b>Catppuccin Latte · 概览</b></sub>
     </td>
   </tr>
 </table>
 
-### 功能页面
+### 原生 macOS 菜单栏小窗
+
+平时不用打开主窗口，点一下菜单栏里的猫耳 `M` 图标就能看实时网速与 40 秒小曲线，一键开关系统代理或 TUN，切换出站模式，顺手挑一个延迟最低的节点，或者看一眼当前订阅的剩余流量。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/menubar-dark.png" alt="菜单栏小窗 - Mocha 深色" width="320" />
+      <br /><sub><b>菜单栏小窗 · Mocha</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/menubar-light.png" alt="菜单栏小窗 - Latte 浅色" width="320" />
+      <br /><sub><b>菜单栏小窗 · Latte</b></sub>
+    </td>
+  </tr>
+</table>
+
+### 全部功能页面
 
 <table>
   <tr>
@@ -89,44 +90,75 @@
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/logs-dark.png" alt="实时分级日志" />
-      <br /><sub><b>日志</b> · 按级别筛选、关键词检索、暂停日志流与定位日志目录</sub>
+      <br /><sub><b>日志</b> · 按级别筛选、关键词检索、暂停日志流与打开日志目录</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-dark.png" alt="系统与内核设置" />
-      <br /><sub><b>设置</b> · 外观主题、订阅管理、端口与局域网共享、DNS 及内核通道</sub>
+      <br /><sub><b>设置</b> · Catppuccin 外观切换、订阅管理、端口、局域网共享、DNS 与内核更新</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## 核心特性
+## 为什么选 Meowoo
 
-- **纯 Rust 原生 GPU 渲染**：无 Electron / WebView 运行时开销，基于 [Rune UI](https://github.com/anomalyco/rune)（Metal / `wgpu`）直接绘制主窗口与菜单栏弹出面板；支持 `--background` 静默驻留菜单栏启动。
-- **严谨的内核生命周期托管**：托管 [meow-rs](https://github.com/meow-rs/meow-rs)（`>= 0.30`）代理内核，通过 Unix Domain Socket（`controller.sock`）与 Bearer Secret 通信；启动前自动执行 `meow -v` / `meow -t` 校验，内置崩溃退避重启与升级失败自动回滚状态机（经穷举 BFS 状态机模型检验）。
-- **本地离线订阅转换**：兼容 Clash / mihomo YAML 订阅与本地配置文件，同时内置纯离线节点链接转换器，支持 `ss://`、`trojan://`、`vless://`、`vmess://`、`hysteria2://`、`hy2://`、`anytls://` 明文及 Base64 订阅，节点凭据不经过任何第三方转换服务器。
-- **清晰的安全边界**：
-  - 敏感配置、订阅文件与控制密钥以 `0600` 权限原子写入；
-  - 系统代理接管与退出清理按网络服务安全还原，不误伤外部已配置的代理；
-  - TUN 模式由独立特权守护进程 `meow-helper` 通过版本化 IPC 托管，拒绝直接执行任意二进制路径，仅接受经 SHA-256 校验与 `-v`/`-t` 验证的官方发布归档，并限制局域网允许网段。
-- **全工作区零 `unsafe`**：Workspace 级严格 lint（`unsafe_code = "forbid"`、`await_holding_lock = "deny"`、`dbg_macro = "deny"`）与编译期依赖 DAG 检查。
+- **纯 Rust 原生 GPU 绘制，没有 Electron 和 WebView**：主窗口与菜单栏小窗都由 [Rune UI](https://github.com/anomalyco/rune)（Metal / `wgpu`）直接绘制，静止时零重绘，支持 `--background` 静默常驻菜单栏，不抢你的内存和电量。
+- **稳稳看护你的 `meow` 内核**：托管 [meow-rs](https://github.com/meow-rs/meow-rs)（`>= 0.30`）代理内核，通过本地 Unix Domain Socket（`controller.sock`）和 `0600` 权限 Bearer Secret 通信。每次启动与升级前都会用 `meow -v` 和 `meow -t` 做校验，崩溃退避重试与升级失败回滚由经过穷举 BFS 检验的状态机驱动。
+- **订阅与分享链接全部本地离线解析**：兼容 Clash / mihomo YAML 订阅和本地文件，也内置了离线链接转换器，支持 `ss://`、`trojan://`、`vless://`、`vmess://`、`hysteria2://`、`hy2://`、`anytls://` 明文和 Base64 订阅，节点凭据只在你自己的 Mac 上解析，不经过第三方转换服务。
+- **克制、清晰的权限与安全边界**：
+  - 配置、订阅文件和控制密钥采用 `0600` 权限原子写入，订阅链接存放在 macOS 钥匙串（`app.meowoo`）。
+  - 系统代理按网络服务接管和还原；遇到其他代理应用占用或 PAC 时会先向你确认，退出时只清理自己写入的配置。
+  - TUN 模式交给独立特权守护进程 `meowoo-helper`，通过版本化 IPC 通信，只接受通过 SHA-256 校验与 `-v`/`-t` 验证的官方发布归档，并限制局域网允许网段。
+- **全工作区零 `unsafe`**：Workspace 强制启用 `unsafe_code = "forbid"`、`await_holding_lock = "deny"` 和 `dbg_macro = "deny"`，并由依赖 DAG 测试守住模块边界。
+
+---
+
+## 实测内存占用
+
+相比动辄占用 200 MB 到 400 MB 以上的 Electron / WebView 客户端，纯 Rust 原生绘制的 Meowoo 与 Rust 编写的 `meow` 内核在日常常驻菜单栏后台模式下合计约 **42 MiB** 物理内存，即使打开完整的 Retina GPU 主窗口，双进程合计也保持在 **117 MiB** 左右。
+
+以下为本仓库 `0.2.0` Release 构建在真机隔离环境下的实测数据（两种真实使用形态交替冷启动，各测 5 次，取中位数与最小到最大区间）：
+
+| 使用形态 | Meowoo 客户端 `phys_footprint` | `meow` 内核 `phys_footprint` | 双进程合计 `phys_footprint` | 双进程合计 `ps -o rss=` |
+| :--- | :--- | :--- | :--- | :--- |
+| **常驻菜单栏后台**（`--background`，无主窗口） | **35.6 MiB**（32.2 至 36.4 MiB） | **7.6 MiB**（6.9 至 8.2 MiB） | **42.4 MiB**（39.1 至 43.9 MiB） | **97.2 MiB**（93.7 至 98.7 MiB） |
+| **打开主窗口**（前台 `1280×820` Retina GPU 窗口） | **109.3 MiB**（109.1 至 113.1 MiB） | **7.7 MiB**（7.4 至 7.9 MiB） | **117.0 MiB**（116.5 至 120.8 MiB） | **110.8 MiB**（110.2 至 114.9 MiB） |
+
+测量环境、复现命令与差异说明：
+
+- **测试设备**：Apple M1 Pro（10 核，16 GB 统一内存），macOS 15.6.1（24G90）。
+- **测试版本**：`cargo build --release -p meowoo`（`0.2.0`）搭配 `/opt/homebrew/bin/meow`（`Meow Meta 0.30.0`）。
+- **复现命令**（每次在独立短路径 `MEOWOO_DATA_DIR` 与空闲本地端口 `MEOWOO_MIXED_PORT` 下冷启动）：
+  ```bash
+  # 1. 常驻菜单栏后台模式
+  MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/mw-bg MEOWOO_MIXED_PORT=17901 \
+    MEOWOO_CORE_BINARY=/opt/homebrew/bin/meow target/release/meowoo --background
+
+  # 2. 前台主窗口模式
+  MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/mw-fg MEOWOO_MIXED_PORT=17902 \
+    MEOWOO_CORE_BINARY=/opt/homebrew/bin/meow target/release/meowoo
+  ```
+- **采样方法**：等待 `controller.sock` 就绪并通过 Bearer 密钥请求 `GET /version` 返回 `200 OK`（就绪中位数：后台 `220.8 ms`，前台 `327.7 ms`），再稳定静置 3 秒并复验接口正常后，同时读取 macOS `proc_pid_rusage`（`RUsageInfoV4::ri_phys_footprint`，与「活动监视器」内存列及概览页实时显示同源）与 `ps -o rss=`，结束后停止进程并确认零残留。
+- **为什么前台窗口高出约 74.5 MiB**：通过独立一次 `vmmap -summary` 剖面对比可见，增量中约 **61 MiB** 来自前台 `2560×1640` Retina 窗口的 GPU 渲染缓冲（`IOSurface` 从 `5.0 MiB` 增至 `53.0 MiB`，`IOAccelerator (graphics)` 从 `6.3 MiB` 增至 `18.9 MiB`），Rust 堆内存（`MALLOC_*`）仅增加约 `5.5 MiB`。后台模式下 `ps -o rss=` 高于 `phys_footprint` 是因为 macOS `rss` 会把进程共享的只读系统框架（AppKit / Metal）一并计入。
+- **使用说明**：以上为空置默认配置下的基线占用；加载大型规则集、高频 DNS 缓存或大量并发连接时，`meow` 内核内存会随之正常增长。
 
 ---
 
 ## 下载与安装
 
-发布版本可从 [GitHub Releases](https://github.com/xxxxzb/meow-desktop/releases) 获取（仅支持 Apple Silicon，已内置 `arm64` 架构的 `meow` 内核二进制与 `SHA256SUMS.txt` 校验文件）：
+前往 [GitHub Releases](https://github.com/xxxxzb/meowoo/releases) 下载安装包（仅支持 Apple Silicon，已内置 `arm64` 架构的 `meow` 内核与 `SHA256SUMS.txt` 校验文件）：
 
-- **Apple Silicon（M1 及更新机型）**：下载 `Meow-<version>-macos-arm64.dmg`（或 `.zip`）
+- **Apple Silicon（M1 及更新机型）**：`Meowoo-<version>-macos-arm64.dmg`（或 `.zip`）
 
-打开 `.dmg` 后将 **Meow.app** 拖入 `Applications` 即可使用。
+打开 `.dmg`，把 **Meowoo.app** 拖进 `Applications` 即可开始使用。
 
 > [!NOTE]
-> 发布包目前使用 ad-hoc 签名（暂未接入 Apple Developer ID 公证），首次打开可能被 macOS Gatekeeper 拦截，可任选以下方式放行：
-> 1. **系统设置（推荐）**：双击尝试打开后，前往 **系统设置 → 隐私与安全性**，滑到最下方「安全性」栏点击 **仍要打开**。
-> 2. **终端命令**（若系统直接提示「已损坏，无法打开」且设置里未出现「仍要打开」）：
+> 目前发布包采用 ad-hoc 签名（暂未接入 Apple Developer ID 公证），首次打开可能被 macOS Gatekeeper 拦截，可任选以下方式放行：
+> 1. **系统设置（推荐）**：双击尝试打开后，前往 **系统设置 → 隐私与安全性**，滑到底部「安全性」栏点击 **仍要打开**。
+> 2. **终端命令**（如果系统直接提示「已损坏，无法打开」且设置里没有出现「仍要打开」）：
 >    ```bash
->    xattr -dr com.apple.quarantine /Applications/Meow.app
+>    xattr -dr com.apple.quarantine /Applications/Meowoo.app
 >    ```
 
 ---
@@ -135,12 +167,12 @@
 
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `⌘1` – `⌘6` | 依次切换至 概览 / 代理 / 连接 / 规则 / DNS / 日志 |
+| `⌘1` – `⌘6` | 切换至 概览 / 代理 / 连接 / 规则 / DNS / 日志 |
 | `⌘,` / `⌘7` | 打开设置 |
 | `⌘F` | 聚焦当前页面搜索框（代理 / 连接 / 规则 / DNS / 日志） |
 | `⌘O` | 打开主窗口 / 回到概览 |
-| `Esc` | 关闭连接详情抽屉 / 收起菜单栏面板 |
-| `⌘Q` | 退出应用并安全清理内核进程与系统代理 |
+| `Esc` | 关闭连接详情抽屉 / 收起菜单栏小窗 |
+| `⌘Q` | 退出 Meowoo 并清理内核进程与系统代理 |
 
 ---
 
@@ -149,40 +181,40 @@
 ### 前置条件
 
 - **操作系统**：macOS 13.0+（仅支持 Apple Silicon / M 系列芯片）
-- **工具链**：Rust `stable`（仓库已包含 [rust-toolchain.toml](rust-toolchain.toml)，`rustup` 会自动配置）与 Xcode Command Line Tools
-- **代理内核**：已安装 `meow`（`>= 0.30`，来自 [meow-rs](https://github.com/meow-rs/meow-rs)），位于 `PATH` 下或通过 `MEOW_CORE_BINARY` 指定
+- **工具链**：Rust `stable`（仓库已配置 [rust-toolchain.toml](rust-toolchain.toml)，`rustup` 会自动匹配）与 Xcode Command Line Tools
+- **代理内核**：已安装 `meow`（`>= 0.30`，来自 [meow-rs](https://github.com/meow-rs/meow-rs)），位于 `PATH` 下，或通过 `MEOWOO_CORE_BINARY`（兼容 `MEOW_CORE_BINARY`）指定路径
 
 ### 本地运行
 
 ```bash
-git clone https://github.com/xxxxzb/meow-desktop.git
-cd meow-desktop
+git clone https://github.com/xxxxzb/meowoo.git
+cd meowoo
 
 # 推荐：开发隔离模式（独立单实例锁、开发端口与数据目录，不影响已安装的正式版）
-MEOW_DESKTOP_DEV=1 MEOW_DATA_DIR=/tmp/meow-dev cargo run -p meow-desktop
+MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev cargo run -p meowoo
 
-# 纯界面演示模式（使用内置演示数据，不启动内核也不修改系统代理）
-MEOW_DESKTOP_DEMO=1 cargo run -p meow-desktop
+# 纯界面演示模式（加载内置演示数据，不启动内核也不修改系统代理）
+MEOWOO_DEMO=1 cargo run -p meowoo
 
 # 仅在菜单栏静默启动（不打开主窗口与 Dock 图标）
-cargo run -p meow-desktop -- --background
+cargo run -p meowoo -- --background
 ```
 
 ### 打包 macOS `.app` / `.dmg` / `.zip`
 
-仓库内置了一键打包脚本 [scripts/package-macos.sh](scripts/package-macos.sh)，会自动编译 `release` 二进制、渲染 `AppIcon.icns`、内置 `meow` 内核、执行 ad-hoc 签名与完整性校验：
+使用 [scripts/package-macos.sh](scripts/package-macos.sh) 可以一键编译 Release 版本、渲染 Catppuccin Mauve `AppIcon.icns`、内置 `meow` 内核并完成签名与校验：
 
 ```bash
-# 构建 dist/Meow.app 并安装到 /Applications/Meow.app
+# 构建 dist/Meowoo.app 并安装到 /Applications/Meowoo.app
 ./scripts/package-macos.sh
 
-# 仅构建 dist/Meow.app，同时生成带 SHA-256 校验的 .dmg 与 .zip 发布包
+# 仅构建 dist/Meowoo.app，并生成带 SHA-256 校验的 .dmg 与 .zip
 ./scripts/package-macos.sh --no-install --dmg --zip
 
 # 指定内核二进制路径并在打包后直接启动
 ./scripts/package-macos.sh --core /path/to/meow --open
 
-# 查看全部打包参数
+# 查看全部参数
 ./scripts/package-macos.sh --help
 ```
 
@@ -190,30 +222,31 @@ cargo run -p meow-desktop -- --background
 
 | 环境变量 | 说明 |
 | :--- | :--- |
-| `MEOW_DESKTOP_DEV=1` | 启用开发隔离（独立单实例 ID `app.meow.desktop.dev`、独立数据目录 `Meow-Dev` 与开发端口） |
-| `MEOW_DESKTOP_DEMO=1` | 加载内置演示数据运行界面，不启动真实 `meow` 内核 |
-| `MEOW_CORE_BINARY=<path>` | 显式指定 `meow` 代理内核二进制路径 |
-| `MEOW_DATA_DIR=<dir>` | 显式指定应用数据目录（存放 `config.yaml`、`controller.sock`、`meow.pid`、`settings.json` 与 `profiles/`） |
-| `MEOW_MIXED_PORT=<port>` | 覆盖默认混合代理端口（HTTP / SOCKS5 共用，需 `>= 1024`） |
+| `MEOWOO_DEV=1` | 启用开发隔离（单实例 ID `app.meowoo.dev`、数据目录 `Meowoo-Dev` 与开发端口） |
+| `MEOWOO_DEMO=1` | 使用内置演示数据运行界面，不启动真实 `meow` 内核 |
+| `MEOWOO_CORE_BINARY=<path>` | 显式指定 `meow` 内核二进制路径（未设置或为空时自动回退读取 `MEOW_CORE_BINARY`） |
+| `MEOWOO_DATA_DIR=<dir>` | 覆盖应用数据目录（默认 `~/Library/Application Support/Meowoo`，存放 `config.yaml`、`controller.sock`、`meow.pid`、`settings.json` 与 `profiles/`） |
+| `MEOWOO_MIXED_PORT=<port>` | 覆盖默认混合代理端口（HTTP 与 SOCKS5 共用，需 `>= 1024`） |
+| `MEOWOO_CODESIGN_IDENTITY=<id>` | 打包脚本使用的 macOS `codesign` 证书标识（默认 `-`，ad-hoc 签名） |
 
 ---
 
 ## 架构设计
 
-整个仓库按职责拆分为 8 个独立的 Rust crate，并由 [architecture_dag.rs](crates/meow-desktop/tests/architecture_dag.rs) 在测试期强制守护依赖边界：
+仓库按职责拆分为 8 个独立 Rust crate，由 [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs) 在测试期守护依赖边界：
 
 | Crate | 职责 | 边界约束 |
 | :--- | :--- | :--- |
-| [`meow-desktop`](crates/meow-desktop) | 桌面应用入口与 Tokio 后台 Actor，编排内核、平台能力与 UI 通道 | 不直接依赖 `rune` |
-| [`meow-desktop-ui`](crates/meow-desktop-ui) | 全部 7 个页面、菜单栏 Popover、原生托盘与无头场景测试 | **唯一**允许依赖 `rune` 的 crate |
-| [`meow-desktop-model`](crates/meow-desktop-model) | 纯领域类型、宽容 API 模型与内核监督状态机（`CoreMachine`） | 仅依赖 `serde`，零网络 / I/O / 异步 / UI 依赖 |
-| [`meow-core-manager`](crates/meow-core-manager) | 内核版本管理、配置生成、离线 URI 转换、进程监管与升级下载 | 不依赖 UI |
-| [`meow-core-client`](crates/meow-core-client) | mihomo 兼容 REST & WebSocket 客户端（Unix Socket / Loopback TCP） | 不依赖 UI |
-| [`meow-platform`](crates/meow-platform) | macOS 系统代理安全接管、Keychain、开机自启、Finder 与出口 IP 查询 | 平台抽象层 |
-| [`meow-helper`](crates/meow-helper) | TUN 模式特权守护进程，负责归档校验、配置白名单审查与内核启动 | 独立权限边界 |
-| [`meow-helper-proto`](crates/meow-helper-proto) | 桌面端与 `meow-helper` 之间的版本化 IPC 协议 | 共享协议定义 |
+| [`meowoo`](crates/meowoo) | 客户端入口与 Tokio 后台 Actor，编排内核、平台能力与 UI 通道 | 不直接依赖 `rune` |
+| [`meowoo-ui`](crates/meowoo-ui) | 全部 7 个主页面、Catppuccin 主题、菜单栏小窗、原生托盘与无头回归测试 | **唯一**允许依赖 `rune` 的 crate |
+| [`meowoo-model`](crates/meowoo-model) | 纯领域类型、宽容 API 模型与内核监督状态机（`CoreMachine`） | 仅依赖 `serde`，零网络 / I/O / 异步 / UI 依赖 |
+| [`meowoo-core-manager`](crates/meowoo-core-manager) | 版本化内核存储、配置生成、离线 URI 转换、进程监管与升级下载 | 不依赖 UI |
+| [`meowoo-core-client`](crates/meowoo-core-client) | mihomo 兼容 REST 与 WebSocket 客户端（Unix Socket / Loopback TCP） | 不依赖 UI |
+| [`meowoo-platform`](crates/meowoo-platform) | macOS 系统代理接管、钥匙串、开机自启、物理内存采样、Finder 与出口 IP 查询 | 平台抽象层 |
+| [`meowoo-helper`](crates/meowoo-helper) | TUN 模式特权守护进程，负责归档 SHA-256 校验、配置白名单审查与内核启动 | 独立权限边界 |
+| [`meowoo-helper-proto`](crates/meowoo-helper-proto) | `meowoo` 与 `meowoo-helper` 之间的版本化 IPC 协议 | 共享协议定义 |
 
-更多界面规范与交互原型可参阅 [docs/meow-desktop-design.md](docs/meow-desktop-design.md)。
+更多设计规范与页面说明见 [docs/meowoo-design.md](docs/meowoo-design.md)。
 
 ---
 
@@ -223,20 +256,20 @@ cargo run -p meow-desktop -- --background
 # 运行完整本地检查（fmt + check + clippy -D warnings + workspace 测试 + 7 页 960x640 布局检查 + 隔离真内核 live-e2e）
 ./scripts/ci.sh
 
-# 仅运行核心托管状态机的穷举 BFS 形式化模型检验
-cargo test -p meow-desktop-model --test formal_core_machine -- --nocapture
+# 运行内核监督状态机的穷举 BFS 形式化模型检验
+cargo test -p meowoo-model --test formal_core_machine -- --nocapture
 
-# 查看全部内置 Rune 无头预览场景并导出截图
-cargo build -p meow-desktop
-target/debug/meow-desktop --list-scenes
-target/debug/meow-desktop --scene overview --size 1280x820 --chrome --snap /tmp/overview.png
+# 查看全部内置 Rune 无头场景并导出截图
+cargo build -p meowoo
+target/debug/meowoo --list-scenes
+target/debug/meowoo --scene overview --size 1280x820 --chrome --snap /tmp/overview.png
 ```
 
 ---
 
 ## 参与贡献与安全
 
-- 欢迎提交 Issue 与 Pull Request，贡献流程与验证要求请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 欢迎提交 Issue 与 Pull Request，开发环境与提交前检查请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - 安全边界说明与漏洞私密报告方式请参阅 [SECURITY.md](SECURITY.md)。
 
 ---

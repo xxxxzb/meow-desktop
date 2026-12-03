@@ -1,9 +1,9 @@
 <!doctype html>
 <!--
-  Meow desktop client: high-fidelity prototype (target: native Rust/GPUI, embedded meow core).
+  Meowoo client: high-fidelity prototype (target: native Rust/Rune, supervised meow core).
 
-  Personality: an instrument, not a toy. Calm graphite (dark) or warm paper (light) surfaces,
-  one champagne accent, monospaced tabular numbers. Motion only where data moves.
+  Personality: calm Catppuccin Mocha (dark) and Latte (light) surfaces with Mauve accent,
+  monospaced tabular numbers, and gentle cat-companion clarity.
 
   Ranking
     Overview   : primary = live throughput; secondary = exit + route; tertiary = rule hits, top hosts.
@@ -22,86 +22,88 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<title>Meow · 桌面客户端原型</title>
+<title>Meowoo · 客户端原型</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root, [data-theme="dark"]{
   --w:255,255,255;
-  --desk:radial-gradient(1200px 700px at 18% -10%,#1d1a15 0%,transparent 60%),radial-gradient(900px 600px at 110% 110%,#11161d 0%,transparent 55%),#07080a;
-  --win:#0e0f12;
-  --side-bg:linear-gradient(180deg,#14151a 0%,#111216 100%);
-  --card-bg:linear-gradient(180deg,rgba(255,255,255,.028),rgba(255,255,255,.012));
-  --card-bg-hover:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.02));
-  --card-solid:#141518;
+  --desk:radial-gradient(1200px 700px at 18% -10%,#291f3d 0%,transparent 60%),radial-gradient(900px 600px at 110% 110%,#172033 0%,transparent 55%),#11111b;
+  --win:#181825;
+  --side-bg:linear-gradient(180deg,#11111b 0%,#11111b 100%);
+  --card-bg:linear-gradient(180deg,#1e1e2e,#1e1e2e);
+  --card-bg-hover:linear-gradient(180deg,#313244,#313244);
+  --card-solid:#1e1e2e;
   --card-shadow:0 0 0 transparent;
-  --hl:rgba(255,255,255,.035);
-  --pop:#16171b;
-  --pop-shadow:-24px 0 60px -20px rgba(0,0,0,.7);
-  --field-bg:rgba(0,0,0,.25);
-  --field-shadow:inset 0 0 0 1px rgba(255,255,255,.09),inset 0 1px 2px rgba(0,0,0,.3);
-  --seg-on:#22242a;
-  --seg-on-shadow:0 1px 0 rgba(255,255,255,.07) inset,0 1px 2px rgba(0,0,0,.4);
-  --knob:#d8d5cf;
-  --win-shadow:0 0 0 1px rgba(255,255,255,.07),0 1px 0 0 rgba(255,255,255,.06) inset,0 30px 80px -10px rgba(0,0,0,.7),0 12px 24px -8px rgba(0,0,0,.5);
+  --hl:rgba(255,255,255,.04);
+  --pop:#1e1e2e;
+  --pop-shadow:-24px 0 60px -20px rgba(17,17,27,.72);
+  --field-bg:#11111b;
+  --field-shadow:inset 0 0 0 1px rgba(88,91,112,.55),inset 0 1px 2px rgba(17,17,27,.35);
+  --seg-on:#313244;
+  --seg-on-shadow:0 1px 0 rgba(255,255,255,.07) inset,0 1px 2px rgba(17,17,27,.4);
+  --knob:#bac2de;
+  --knob-on:#11111b;
+  --win-shadow:0 0 0 1px rgba(205,214,244,.08),0 1px 0 0 rgba(255,255,255,.06) inset,0 30px 80px -10px rgba(17,17,27,.75),0 12px 24px -8px rgba(17,17,27,.55);
 
-  --line:rgba(255,255,255,.055);
-  --line-2:rgba(255,255,255,.09);
-  --line-3:rgba(255,255,255,.14);
+  --line:rgba(205,214,244,.08);
+  --line-2:rgba(205,214,244,.13);
+  --line-3:rgba(205,214,244,.20);
 
-  --ink:#eeebe5;
-  --ink-2:#a3a09a;
-  --ink-3:#6c6a66;
+  --ink:#cdd6f4;
+  --ink-2:#bac2de;
+  --ink-3:#a6adc8;
 
-  --accent:#e3bb7d;
-  --accent-fill:#e3bb7d;
-  --accent-2:#f1d3a2;
-  --accent-ink:#1d1509;
-  --accent-soft:rgba(227,187,125,.11);
-  --accent-line:rgba(227,187,125,.38);
+  --accent:#cba6f7;
+  --accent-fill:#cba6f7;
+  --accent-2:#b4befe;
+  --accent-ink:#11111b;
+  --accent-soft:rgba(203,166,247,.16);
+  --accent-line:rgba(203,166,247,.42);
 
-  --up:#93a9c9;
-  --up-ink:#d9dfe8;
-  --good:#86d1a4; --warn:#e5c36d; --bad:#ec8576; --info:#93a9c9;
-  --good-soft:rgba(134,209,164,.10); --warn-soft:rgba(229,195,109,.10); --bad-soft:rgba(236,133,118,.10); --info-soft:rgba(147,169,201,.12);
+  --up:#74c7ec;
+  --up-ink:#bac2de;
+  --good:#a6e3a1; --warn:#f9e2af; --bad:#f38ba8; --info:#89b4fa;
+  --good-soft:rgba(166,227,161,.14); --warn-soft:rgba(249,226,175,.14); --bad-soft:rgba(243,139,168,.14); --info-soft:rgba(137,180,250,.15);
 }
 [data-theme="light"]{
-  --w:0,0,0;
-  --desk:radial-gradient(1200px 700px at 18% -10%,#f3ece0 0%,transparent 60%),radial-gradient(900px 600px at 110% 110%,#dfe5ec 0%,transparent 55%),#d8d5cf;
-  --win:#f7f6f3;
-  --side-bg:linear-gradient(180deg,#efede8 0%,#ebe9e4 100%);
-  --card-bg:linear-gradient(180deg,#ffffff,#fdfcfa);
-  --card-bg-hover:linear-gradient(180deg,#ffffff,#faf9f6);
+  --w:76,79,105;
+  --desk:radial-gradient(1200px 700px at 18% -10%,#e6dafc 0%,transparent 60%),radial-gradient(900px 600px at 110% 110%,#d8e4f5 0%,transparent 55%),#dce0e8;
+  --win:#eff1f5;
+  --side-bg:linear-gradient(180deg,#e6e9ef 0%,#e6e9ef 100%);
+  --card-bg:linear-gradient(180deg,#ffffff,#f8f9fc);
+  --card-bg-hover:linear-gradient(180deg,#eff1f5,#eff1f5);
   --card-solid:#ffffff;
-  --card-shadow:0 1px 2px rgba(40,30,10,.04),0 2px 8px -4px rgba(40,30,10,.06);
+  --card-shadow:0 1px 2px rgba(76,79,105,.06),0 2px 8px -4px rgba(76,79,105,.10);
   --hl:rgba(255,255,255,.9);
-  --pop:#ffffff;
-  --pop-shadow:-24px 0 60px -24px rgba(40,30,10,.22);
+  --pop:#eff1f5;
+  --pop-shadow:-24px 0 60px -24px rgba(76,79,105,.22);
   --field-bg:#ffffff;
-  --field-shadow:inset 0 0 0 1px rgba(0,0,0,.12),inset 0 1px 2px rgba(0,0,0,.05);
+  --field-shadow:inset 0 0 0 1px rgba(188,192,204,.85),inset 0 1px 2px rgba(76,79,105,.06);
   --seg-on:#ffffff;
-  --seg-on-shadow:0 1px 2px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.06);
+  --seg-on-shadow:0 1px 2px rgba(76,79,105,.12),0 0 0 .5px rgba(76,79,105,.08);
   --knob:#ffffff;
-  --win-shadow:0 0 0 1px rgba(0,0,0,.10),0 30px 80px -16px rgba(40,30,10,.35),0 12px 24px -10px rgba(40,30,10,.2);
+  --knob-on:#eff1f5;
+  --win-shadow:0 0 0 1px rgba(76,79,105,.10),0 30px 80px -16px rgba(76,79,105,.28),0 12px 24px -10px rgba(76,79,105,.16);
 
-  --line:rgba(0,0,0,.07);
-  --line-2:rgba(0,0,0,.10);
-  --line-3:rgba(0,0,0,.17);
+  --line:rgba(76,79,105,.08);
+  --line-2:rgba(76,79,105,.13);
+  --line-3:rgba(76,79,105,.20);
 
-  --ink:#1c1b19;
-  --ink-2:#5d5a55;
-  --ink-3:#8c8882;
+  --ink:#4c4f69;
+  --ink-2:#5c5f77;
+  --ink-3:#5c5f77;
 
-  --accent:#94651f;
-  --accent-fill:#cf9f55;
-  --accent-2:#dcb06a;
-  --accent-ink:#221707;
-  --accent-soft:rgba(207,159,85,.13);
-  --accent-line:rgba(170,118,44,.38);
+  --accent:#8839ef;
+  --accent-fill:#8839ef;
+  --accent-2:#7429dc;
+  --accent-ink:#ffffff;
+  --accent-soft:rgba(136,57,239,.11);
+  --accent-line:rgba(136,57,239,.38);
 
-  --up:#5f7ea8;
-  --up-ink:#2f405a;
-  --good:#2b8a55; --warn:#a87a12; --bad:#c84a36; --info:#4f6f9a;
-  --good-soft:rgba(43,138,85,.10); --warn-soft:rgba(168,122,18,.11); --bad-soft:rgba(200,74,54,.09); --info-soft:rgba(79,111,154,.10);
+  --up:#209fb5;
+  --up-ink:#5c5f77;
+  --good:#40a02b; --warn:#df8e1d; --bad:#d20f39; --info:#1e66f5;
+  --good-soft:rgba(64,160,43,.11); --warn-soft:rgba(223,142,29,.16); --bad-soft:rgba(210,15,57,.09); --info-soft:rgba(30,102,245,.10);
 }
 :root{
   --fs-11:11px; --fs-12:12px; --fs-13:13px; --fs-15:15px; --fs-20:20px; --fs-28:28px; --fs-40:40px;
@@ -129,8 +131,8 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .traffic i{width:12px;height:12px;border-radius:50%;display:block;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.25)}
 .traffic i:nth-child(1){background:#ed6a5e}.traffic i:nth-child(2){background:#f4bf4f}.traffic i:nth-child(3){background:#61c454}
 .brand{display:flex;align-items:center;gap:10px;padding:8px 8px 16px}
-.mark{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(160deg,#f3d6a6 0%,#d7a865 55%,#b5853f 100%);box-shadow:0 1px 0 rgba(255,255,255,.35) inset,0 4px 10px -2px rgba(215,168,101,.35)}
-.mark svg{width:18px;height:18px;stroke:#2a1d0a;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.mark{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(160deg,#b4befe 0%,#cba6f7 55%,#9e72e8 100%);box-shadow:0 1px 0 rgba(255,255,255,.35) inset,0 4px 10px -2px rgba(203,166,247,.35)}
+.mark svg{width:18px;height:18px;stroke:#11111b;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .brand b{font-size:var(--fs-15);font-weight:600;letter-spacing:.01em}
 .brand span{display:block;font-size:var(--fs-11);color:var(--ink-3);margin-top:1px}
 .nav{display:flex;flex-direction:column;gap:2px}
@@ -169,7 +171,7 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .sw{width:32px;height:18px;border-radius:9px;background:rgba(var(--w),.13);position:relative;transition:background .2s;flex:none;cursor:pointer;display:inline-block}
 .sw::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--knob);transition:transform .2s cubic-bezier(.3,.7,.4,1);box-shadow:0 1px 2px rgba(0,0,0,.3)}
 .sw.on{background:var(--accent-fill)}
-.sw.on::after{transform:translateX(14px);background:#fffaf1}
+.sw.on::after{transform:translateX(14px);background:var(--knob-on)}
 .sw.sm{width:26px;height:15px}
 .sw.sm::after{width:11px;height:11px}
 .sw.sm.on::after{transform:translateX(11px)}
@@ -507,9 +509,9 @@ body.still *{transition:none!important}
 .sw-img .s{border-right:1px solid rgba(128,128,128,.2)}
 .sw-img .m{padding:8px 6px;display:flex;flex-direction:column;gap:4px}
 .sw-img .m i{display:block;height:5px;border-radius:2px}
-.sw-img.d{background:#0e0f12}.sw-img.d .s{background:#15161a}.sw-img.d .m i{background:#2a2b30}.sw-img.d .m i:first-child{background:#e3bb7d;width:60%}
-.sw-img.l{background:#f7f6f3}.sw-img.l .s{background:#ebe9e4}.sw-img.l .m i{background:#dedbd5}.sw-img.l .m i:first-child{background:#cf9f55;width:60%}
-.sw-img.a{background:linear-gradient(135deg,#f7f6f3 50%,#0e0f12 50%)}.sw-img.a .s{background:transparent}.sw-img.a .m i{background:rgba(128,128,128,.35)}.sw-img.a .m i:first-child{background:#d8ad68;width:60%}
+.sw-img.d{background:#181825}.sw-img.d .s{background:#11111b}.sw-img.d .m i{background:#313244}.sw-img.d .m i:first-child{background:#cba6f7;width:60%}
+.sw-img.l{background:#eff1f5}.sw-img.l .s{background:#e6e9ef}.sw-img.l .m i{background:#ccd0da}.sw-img.l .m i:first-child{background:#8839ef;width:60%}
+.sw-img.a{background:linear-gradient(135deg,#eff1f5 50%,#181825 50%)}.sw-img.a .s{background:transparent}.sw-img.a .m i{background:rgba(128,128,128,.35)}.sw-img.a .m i:first-child{background:#cba6f7;width:60%}
 </style>
 </head>
 <body>
@@ -519,7 +521,7 @@ body.still *{transition:none!important}
     <div class="traffic"><i></i><i></i><i></i></div>
     <div class="brand">
       <div class="mark"><svg viewBox="0 0 24 24"><path d="M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11"/></svg></div>
-      <div><b>Meow</b><span>meow-rs 0.30.0</span></div>
+      <div><b>Meowoo</b><span>meow-rs 0.30.0</span></div>
     </div>
     <nav class="nav" id="nav">
       <button data-page="overview" class="on"><svg class="i" viewBox="0 0 24 24"><path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 15l3.5-4.5"/><path d="M4 19h16"/></svg>概览</button>
@@ -772,7 +774,7 @@ body.still *{transition:none!important}
           <div class="set-sec">
             <h4>网络</h4>
             <div class="card">
-              <div class="row"><div class="t"><b>系统代理</b><span>让浏览器和大多数应用经 Meow 上网</span></div><div class="c"><span class="sw on" data-toggle></span></div></div>
+              <div class="row"><div class="t"><b>系统代理</b><span>让浏览器和大多数应用经 Meowoo 上网</span></div><div class="c"><span class="sw on" data-toggle></span></div></div>
               <div class="row"><div class="t"><b>TUN 模式</b><span>接管所有应用的流量，包括不认系统代理的命令行工具</span></div><div class="c"><span class="sw" data-toggle></span></div></div>
               <div class="row"><div class="t"><b>代理端口</b><span>HTTP 与 SOCKS5 共用</span></div><div class="c"><div class="field num">7890</div></div></div>
               <div class="row"><div class="t"><b>允许局域网连接</b><span>同一网络内的手机、电视可以把这台电脑当代理</span></div><div class="c"><span class="sw" data-toggle></span></div></div>
@@ -789,7 +791,7 @@ body.still *{transition:none!important}
             <h4>内核</h4>
             <div class="card">
               <div class="row"><div class="t"><b>meow-rs</b><span>0.30.0 · 已是最新版本</span></div><div class="c"><button class="btn ghost">检查更新</button></div></div>
-              <div class="row"><div class="t"><b>配置文件</b><span class="num">~/Library/Application Support/meow/config.yaml</span></div><div class="c"><button class="btn ghost">在访达中显示</button><button class="btn">重新载入</button></div></div>
+              <div class="row"><div class="t"><b>配置文件</b><span class="num">~/Library/Application Support/Meowoo/config.yaml</span></div><div class="c"><button class="btn ghost">在访达中显示</button><button class="btn">重新载入</button></div></div>
               <div class="row"><div class="t"><b>日志级别</b><span>排查问题时再调高</span></div><div class="c"><div class="field select">信息<svg class="i" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></div></div></div>
             </div>
           </div>

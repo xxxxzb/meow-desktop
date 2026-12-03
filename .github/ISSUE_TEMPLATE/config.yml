@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: 报告安全漏洞 / Report a Security Vulnerability
-    url: https://github.com/xxxxzb/meow-desktop/security/advisories/new
+    url: https://github.com/xxxxzb/meowoo/security/advisories/new
     about: 如发现涉及特权 Helper、控制接口或凭据泄漏的安全问题，请通过私密安全通道报告，勿提交公开 Issue。

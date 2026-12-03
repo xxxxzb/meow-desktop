@@ -5,8 +5,8 @@ Settings let a user configure appearance (`跟随系统` / `深色` / `浅色`),
 ## Sub-features
 
 - `settings-theme` switches appearance mode via `theme-跟随系统`, `theme-深色`, and `theme-浅色`, and orthogonally selects color-theme presets via `set-color-theme-catppuccin`, `set-color-theme-aurora-mist`, `set-color-theme-cloud-iris`, and `set-color-theme-pastel-porcelain` (synced live with the topbar palette popover and menubar flyout).
-- `settings-subscriptions` manages subscription rows (`sub-add-btn`, `sub-row-*`, `sub-use-*`, `sub-ref-*`, `sub-del-*`).
-- `settings-network` toggles `set-sysproxy` (synchronized within 1 frame with toolbar `tb-sysproxy`, menubar flyout, and native tray via optimistic update), `set-tun`, `set-lan`, edits `set-port-in`, and toggles DNS mode (`dns-mode-fakeip`, `dns-mode-redir`).
+- `settings-subscriptions` manages subscription rows (`sub-add-btn`, `sub-add-form`, `sub-add-error`, `sub-row-*`, `sub-use-*`, `sub-ref-*`, `sub-del-*`) with inline validation when submitting an empty source.
+- `settings-network` toggles `set-sysproxy` (synchronized within 1 frame with toolbar `tb-sysproxy`, menubar flyout, and native tray via optimistic update), `set-tun`, `set-lan`, edits `set-port-in` inside `set-port-row` with non-overlapping inline validation (`set-port-error`, zero `toast-card` occlusion at `960x640`, direct click/retype recovery), and toggles DNS mode (`dns-mode-fakeip`, `dns-mode-redir`).
 - `settings-tun-and-helper` renders all 5 `TunStatus` states (`Off`, `InstallingHelper`, `Running`, `BlockedByOther`, `HelperVersionMismatch`) on `set-tun-row` (`set-tun`, `set-tun-status-badge`, `set-tun-status-detail`) and manages the macOS LaunchDaemon privileged helper on `set-helper-row` (`set-helper-badge`, `set-helper-status`, `set-helper-install`, `set-helper-repair`, `set-helper-uninstall`, `set-helper-busy`).
 - `settings-sysproxy-takeover` surfaces `OtherApp` system proxy state proactively (`set-sysproxy-other-badge`, `set-sysproxy-other-status`, `tb-sysproxy-conflict-dot`), rolls optimistic toggles cleanly back to the backend's authoritative `SystemProxyState` on conflict or OS failure, and drives the Chinese takeover confirmation card (`sysproxy-takeover-card`, `sysproxy-takeover-confirm`, `sysproxy-takeover-cancel`, `sysproxy-takeover-close`) for active local proxies, remote proxies, and PAC Auto-Config.
 - `settings-app-update` separates `应用（Meowoo）` from `代理内核（meow-rs）`, renders every `AppUpdateStatus` state (`app-update-row`, `app-check-update`, `app-update-busy`, `app-update-progress`, `app-restart-update`, `app-manual-download`, `app-retry-update`, `set-auto-app-update`), and shows the compact sidebar pill (`sb-app-update-pill`) only in `ReadyToRestart` and `ManualDownloadRequired`.
@@ -43,6 +43,30 @@ Preconditions:
   - Write `/tmp/meowoo-verify-$RUN_ID/scroll-network.json` containing `[{"t": 0.05, "type": "wheel", "x": 640, "y": 400, "dy": -240}, {"t": 0.35, "type": "mark", "name": "end"}]` to center the Network / TUN / Privileged Helper rows.
   - Drive `--scene settings-tun-running` (`1280x820` & `960x640`), `--scene settings-tun-running-light` (`960x640`), `--scene settings-tun-installing`, `--scene settings-tun-blocked`, `--scene settings-tun-mismatch` (`1280x820`), and `--scene settings-tun-mismatch-light` (`960x640`) with `--script "/tmp/meowoo-verify-$RUN_ID/scroll-network.json" --at mark:end --chrome`.
   - Assert `set-tun-row`, `set-helper-row`, and state-specific controls (`set-helper-uninstall` in running/blocked, `set-helper-busy` in installing, `set-helper-repair` + `set-helper-uninstall` in mismatch, `set-tun-status-badge` in all non-Off states). Visually inspect every PNG to confirm zero overlap, truncation, or overflow.
+- **Verify `960x640` invalid port inline validation & direct recovery (out-of-range + non-numeric, zero overlap with `set-port-in`).**
+  - Write `/tmp/meowoo-verify-$RUN_ID/settings-port-validation.json` containing:
+    ```json
+    [
+      {"t": 0.05, "type": "wheel", "x": 640, "y": 400, "dy": -340},
+      {"t": 0.25, "type": "tap", "key": "set-port-in"},
+      {"t": 0.30, "type": "key", "name": "a", "cmd": true},
+      {"t": 0.35, "type": "type", "text": "80"},
+      {"t": 0.65, "type": "key", "name": "Enter"},
+      {"t": 0.80, "type": "mark", "name": "err_range"},
+      {"t": 0.90, "type": "tap", "key": "set-port-in"},
+      {"t": 0.95, "type": "key", "name": "a", "cmd": true},
+      {"t": 1.00, "type": "type", "text": "abc"},
+      {"t": 1.35, "type": "key", "name": "Enter"},
+      {"t": 1.50, "type": "mark", "name": "err_nonnumeric"},
+      {"t": 1.60, "type": "tap", "key": "set-port-in"},
+      {"t": 1.65, "type": "key", "name": "a", "cmd": true},
+      {"t": 1.70, "type": "type", "text": "18080"},
+      {"t": 2.20, "type": "key", "name": "Enter"},
+      {"t": 2.35, "type": "mark", "name": "recovered"}
+    ]
+    ```
+  - Drive all three marks at `--size 960x640 --chrome` against `--scene settings` (`--label port-err-range --at mark:err_range`, `--label port-err-nonnumeric --at mark:err_nonnumeric`, `--label port-recovered --at mark:recovered`).
+  - Assert `set-port-error` and `set-port-in` are present while `toast-card` is absent in both error marks, confirm `set-port-error` and `set-port-in` bounds have zero intersection area in `.tree.json`, and assert `set-port-error` is absent and `set-port-in` shows `18080` at `mark:recovered`. Visually inspect all three PNGs.
 - **Verify real isolated settings path & live port.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-e2e --run-id "$RUN_ID"` and inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` and `live-settings.tree.json` to confirm the isolated `MEOWOO_DATA_DIR` config path and real running core status (`内核运行中`) appear in Settings.
 
 ## Gotchas

@@ -3,10 +3,9 @@
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsMode, HelperServiceState, LogLevel, Port,
-    SubscriptionKind, SystemProxyState, ThemePreference, ToastLevel, TunStatus, UiCommand,
-    UpdateChannel,
+    SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
 };
-use rune::{Cursor, El, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, Shadow, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::state::UiState;
@@ -28,7 +27,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .max_w(760.0)
         .min_w(0.0)
         .gap(26.0)
-        .pb(28.0)
+        .pb(72.0)
         .child(appearance_section(s, p))
         .child(subscriptions_section(s, p))
         .child(network_section(s, p))
@@ -347,75 +346,122 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
 fn subscriptions_section(s: &UiState, p: Palette) -> El {
     let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
         st.app.add_sub_open = !st.app.add_sub_open;
+        if !st.app.add_sub_open {
+            st.sub_form_error = None;
+        }
     });
 
     let mut cards_col = card(p).w_full();
     if s.app.add_sub_open {
-        cards_col = cards_col.child(
-            col()
-                .key("sub-add-form")
-                .w_full()
-                .px(18.0)
-                .py(14.0)
-                .gap(10.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(10.0)
-                        .child(
-                            el().w(160.0)
-                                .h(32.0)
-                                .px(10.0)
-                                .radius(7.0)
-                                .clip_rounded(7.0)
-                                .fill(p.field_bg)
-                                .border(1.0, p.line2)
-                                .items_center()
-                                .child(
-                                    text_input(&s.sub_name_edit, sans(12.0, 400.0))
-                                        .key("sub-name-in")
-                                        .single_line()
-                                        .w_full()
-                                        .min_w(0.0)
-                                        .color(p.ink)
-                                        .placeholder("订阅名称", p.ink3)
-                                        .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
-                                        .on_submit(|st: &mut UiState, _| submit_subscription(st)),
-                                ),
-                        )
-                        .child(
-                            el().grow(1.0)
-                                .shrink()
-                                .h(32.0)
-                                .px(10.0)
-                                .radius(7.0)
-                                .clip_rounded(7.0)
-                                .fill(p.field_bg)
-                                .border(1.0, p.line2)
-                                .items_center()
-                                .child(
-                                    text_input(&s.sub_source_edit, mono(12.0, 400.0))
-                                        .key("sub-url-in")
-                                        .single_line()
-                                        .w_full()
-                                        .min_w(0.0)
-                                        .color(p.ink)
-                                        .placeholder(
-                                            "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
-                                            p.ink3,
-                                        )
-                                        .on_edit(|st: &mut UiState| &mut st.sub_source_edit)
-                                        .on_submit(|st: &mut UiState, _| submit_subscription(st)),
-                                ),
-                        )
-                        .child(button_primary("sub-save", None, "保存", p, submit_subscription))
-                        .child(button_tonal("sub-cancel", None, "取消", p, |st| {
-                            st.app.add_sub_open = false;
-                        })),
-                ),
-        );
+        let has_sub_err = s.sub_form_error.is_some();
+        let mut sub_url_box = el()
+            .grow(1.0)
+            .shrink()
+            .h(32.0)
+            .radius(7.0)
+            .fill(p.field_bg)
+            .border(1.0, if has_sub_err { p.bad } else { p.line2 })
+            .items_center()
+            .child(
+                el().w_full()
+                    .h_full()
+                    .px(10.0)
+                    .clip_rounded(6.0)
+                    .items_center()
+                    .child(
+                        text_input(&s.sub_source_edit, mono(12.0, 400.0))
+                            .key("sub-url-in")
+                            .single_line()
+                            .w_full()
+                            .min_w(0.0)
+                            .color(p.ink)
+                            .placeholder(
+                                "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
+                                p.ink3,
+                            )
+                            .on_edit(|st: &mut UiState| &mut st.sub_source_edit)
+                            .on_input_change(|st: &mut UiState, _| {
+                                st.sub_form_error = None;
+                            })
+                            .on_submit(|st: &mut UiState, _| submit_subscription(st)),
+                    ),
+            );
+        if has_sub_err {
+            sub_url_box = sub_url_box.box_shadow(Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 3.0,
+                color: p.bad_soft,
+                inset: false,
+            });
+        }
+        let mut form = col()
+            .key("sub-add-form")
+            .w_full()
+            .px(18.0)
+            .py(14.0)
+            .gap(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .child(
+                        el().w(160.0)
+                            .h(32.0)
+                            .px(10.0)
+                            .radius(7.0)
+                            .clip_rounded(7.0)
+                            .fill(p.field_bg)
+                            .border(1.0, p.line2)
+                            .items_center()
+                            .child(
+                                text_input(&s.sub_name_edit, sans(12.0, 400.0))
+                                    .key("sub-name-in")
+                                    .single_line()
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .color(p.ink)
+                                    .placeholder("订阅名称", p.ink3)
+                                    .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
+                                    .on_submit(|st: &mut UiState, _| submit_subscription(st)),
+                            ),
+                    )
+                    .child(sub_url_box)
+                    .child(button_primary(
+                        "sub-save",
+                        None,
+                        "保存",
+                        p,
+                        submit_subscription,
+                    ))
+                    .child(button_tonal("sub-cancel", None, "取消", p, |st| {
+                        st.app.add_sub_open = false;
+                        st.sub_form_error = None;
+                    })),
+            );
+        if let Some(err) = &s.sub_form_error {
+            form = form.child(
+                row()
+                    .key("sub-add-error")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
+                    .child(
+                        text(err)
+                            .font(sans(11.5, 500.0).lh(16.0))
+                            .color(p.bad_ink)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
+            );
+        }
+        cards_col = cards_col.child(form);
     }
 
     if s.app.settings.subscriptions.is_empty() {
@@ -550,13 +596,10 @@ fn submit_subscription(st: &mut UiState) {
     let name = st.sub_name_edit.text.trim().to_string();
     let src = st.sub_source_edit.text.trim().to_string();
     if src.is_empty() {
-        st.show_toast(
-            ToastLevel::Info,
-            "请输入订阅链接、节点链接或本地 YAML 路径",
-            None,
-        );
+        st.sub_form_error = Some("请输入订阅链接、节点链接或本地 YAML 路径".into());
         return;
     }
+    st.sub_form_error = None;
     let label = if name.is_empty() {
         "自定义订阅".into()
     } else {
@@ -894,42 +937,101 @@ fn helper_service_row(s: &UiState, p: Palette) -> El {
         .child(actions_el)
 }
 
+fn port_row(s: &UiState, p: Palette) -> El {
+    let has_err = s.port_error.is_some();
+    let mut left_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text("代理端口").font(sans(13.0, 500.0)).color(p.ink))
+        .child(
+            text("HTTP 与 SOCKS5 共用（回车应用）")
+                .font(sans(12.0, 400.0))
+                .color(p.ink3)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+    if let Some(err) = &s.port_error {
+        left_col = left_col.child(
+            row()
+                .key("set-port-error")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
+                .child(
+                    text(err)
+                        .font(sans(11.5, 500.0).lh(16.0))
+                        .color(p.bad_ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+
+    let mut port_box = el()
+        .w(96.0)
+        .h(28.0)
+        .radius(7.0)
+        .fill(p.field_bg)
+        .border(1.0, if has_err { p.bad } else { p.line2 })
+        .items_center()
+        .child(
+            el().w_full()
+                .h_full()
+                .px(10.0)
+                .clip_rounded(6.0)
+                .items_center()
+                .child(
+                    text_input(&s.port_edit, mono(12.0, 400.0))
+                        .key("set-port-in")
+                        .single_line()
+                        .w_full()
+                        .min_w(0.0)
+                        .color(p.ink)
+                        .on_edit(|st: &mut UiState| &mut st.port_edit)
+                        .on_input_change(|st: &mut UiState, _| {
+                            st.port_error = None;
+                        })
+                        .on_submit(|st: &mut UiState, _| apply_port(st)),
+                ),
+        );
+    if has_err {
+        port_box = port_box.box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 3.0,
+            color: p.bad_soft,
+            inset: false,
+        });
+    }
+
+    row()
+        .key("set-port-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(left_col)
+        .child(port_box)
+}
+
 fn network_section(s: &UiState, p: Palette) -> El {
     let lan_on = s.app.settings.allow_lan;
-
-    let port_field = row().items_center().gap(8.0).child(
-        el().w(96.0)
-            .h(28.0)
-            .px(10.0)
-            .radius(7.0)
-            .clip_rounded(7.0)
-            .fill(p.field_bg)
-            .border(1.0, p.line2)
-            .items_center()
-            .child(
-                text_input(&s.port_edit, mono(12.0, 400.0))
-                    .key("set-port-in")
-                    .single_line()
-                    .w_full()
-                    .min_w(0.0)
-                    .color(p.ink)
-                    .on_edit(|st: &mut UiState| &mut st.port_edit)
-                    .on_submit(|st: &mut UiState, _| apply_port(st)),
-            ),
-    );
 
     let body = card(p)
         .w_full()
         .child(system_proxy_row(s, p))
         .child(tun_row(s, p))
         .child(helper_service_row(s, p))
-        .child(setting_row(
-            "代理端口",
-            "HTTP 与 SOCKS5 共用（回车应用）",
-            port_field,
-            false,
-            p,
-        ))
+        .child(port_row(s, p))
         .child(setting_row(
             "允许局域网连接",
             "同一网络内的手机、电视可以把这台电脑当代理（仅限内网段）",
@@ -944,28 +1046,31 @@ fn network_section(s: &UiState, p: Palette) -> El {
     section("网络", None, body, p)
 }
 
+fn validate_port_input(raw: &str) -> Result<Port, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("端口号格式不正确，请输入纯数字端口（1024–65535）");
+    }
+    match trimmed
+        .parse::<u16>()
+        .ok()
+        .and_then(|n| Port::try_new(n).ok())
+    {
+        Some(port) => Ok(port),
+        None => Err("端口号超出范围，请输入 1024–65535 之间的非特权端口"),
+    }
+}
+
 fn apply_port(st: &mut UiState) {
-    match st.port_edit.text.trim().parse::<u16>() {
-        Ok(raw) => match Port::try_new(raw) {
-            Ok(port) => st.dispatch(UiCommand::SetMixedPort(port)),
-            Err(_) => {
-                st.port_edit
-                    .replace_text(st.app.active_mixed_port().to_string());
-                st.show_toast(
-                    ToastLevel::Error,
-                    "端口号无效",
-                    Some("请输入 1024 到 65535 之间的非特权端口。".into()),
-                );
-            }
-        },
-        Err(_) => {
+    match validate_port_input(&st.port_edit.text) {
+        Ok(port) => {
+            st.port_error = None;
+            st.dispatch(UiCommand::SetMixedPort(port));
+        }
+        Err(msg) => {
             st.port_edit
                 .replace_text(st.app.active_mixed_port().to_string());
-            st.show_toast(
-                ToastLevel::Error,
-                "端口号格式不正确",
-                Some("请输入纯数字端口（1024–65535）。".into()),
-            );
+            st.port_error = Some(msg.into());
         }
     }
 }

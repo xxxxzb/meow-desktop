@@ -605,6 +605,8 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.app.page = page;
     s.menubar_only = false;
     s.theme_popover_open = false;
+    s.port_error = None;
+    s.sub_form_error = None;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
 }

@@ -67,8 +67,12 @@ pub struct UiState {
     pub dns_search_edit: TextEdit,
     pub log_search_edit: TextEdit,
     pub port_edit: TextEdit,
+    /// Inline validation error for the Settings mixed-port input (`set-port-in`).
+    pub port_error: Option<String>,
     pub sub_name_edit: TextEdit,
     pub sub_source_edit: TextEdit,
+    /// Inline validation error for the Settings add-subscription form (`sub-add-form`).
+    pub sub_form_error: Option<String>,
     pub empty_sub_url_edit: TextEdit,
 }
 
@@ -161,8 +165,10 @@ impl UiState {
             dns_search_edit: TextEdit::new(""),
             log_search_edit: TextEdit::new(""),
             port_edit,
+            port_error: None,
             sub_name_edit: TextEdit::new(""),
             sub_source_edit: TextEdit::new(""),
+            sub_form_error: None,
             empty_sub_url_edit: TextEdit::new(""),
         }
     }
@@ -395,6 +401,7 @@ impl UiState {
             self.app.apply_event(ev);
             if sync_port {
                 self.port_edit.replace_text(&self.app.port_draft);
+                self.port_error = None;
             }
             if import_succeeded {
                 self.empty_sub_url_edit.clear();
@@ -429,6 +436,10 @@ impl UiState {
         self.theme_popover_open = false;
         if page != Page::Connections {
             self.app.selected_conn_id = None;
+        }
+        if page != Page::Settings {
+            self.port_error = None;
+            self.sub_form_error = None;
         }
     }
 

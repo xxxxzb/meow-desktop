@@ -813,11 +813,14 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
         "invalid port submission must not mutate saved settings.mixed_port"
     );
     assert!(cmd_rx.try_recv().is_err());
-    // Dismiss validation toast before testing takeover card visibility.
-    rt.update(|s, _| {
-        s.app.toast = None;
-    });
-    rt.frame(0.04);
+    assert!(
+        rt.state.app.toast.is_none(),
+        "port validation must use inline error instead of a blocking Error toast"
+    );
+    assert!(
+        rt.find("set-port-error").is_some(),
+        "inline port validation error should render beside set-port-in"
+    );
 
     // OtherApp badge, inline status, and toolbar conflict indicator are visible proactively.
     assert!(rt.find("set-sysproxy-other-badge").is_some());
@@ -2807,4 +2810,259 @@ fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
             PopoverEvent::Command(UiCommand::ToggleTun),
         ]
     );
+}
+
+fn rect_intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+}
+
+fn replace_focused_input_via_keyboard(rt: &mut Runtime<UiState>, value: &str, t0: f64) {
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods::default(),
+    });
+    rt.frame(t0);
+    rt.key(KeyEvent {
+        key: Key::Text(value.into()),
+        mods: Mods::default(),
+    });
+    rt.frame(t0 + 0.01);
+}
+
+#[test]
+fn settings_port_validation_960x640_non_overlapping_and_direct_recovery() {
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Settings;
+        let mut rt = Runtime::new(
+            UiState::new(app, Some(bridge)),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(dark, 2.0),
+        );
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        // Scroll Network section so `set-port-in` sits in the lower-right area of the 960x640 viewport.
+        rt.wheel(640.0, 400.0, -340.0);
+        rt.frame(0.02);
+
+        let (initial_port_rect, _) = rt
+            .presented("set-port-in")
+            .expect("set-port-in rendered at 960x640");
+        assert!(
+            initial_port_rect[0] >= SIDEBAR_WIDTH
+                && initial_port_rect[0] + initial_port_rect[2] <= 960.0
+                && initial_port_rect[1] >= 52.0
+                && initial_port_rect[1] + initial_port_rect[3] <= 640.0,
+            "set-port-in must be visible inside 960x640 content viewport: {initial_port_rect:?}"
+        );
+
+        // 1. Out-of-range (<1024 and >65535) and non-numeric submissions must show inline error
+        //    with zero overlap against `set-port-in` and zero floating `toast-card`.
+        let invalid_cases = [
+            ("80", "超出范围", 0.05),
+            ("70000", "超出范围", 0.15),
+            ("abc", "格式不正确", 0.25),
+        ];
+        for (raw, expected_substr, t) in invalid_cases {
+            click_key(&mut rt, "set-port-in", t);
+            replace_focused_input_via_keyboard(&mut rt, raw, t + 0.02);
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(t + 0.04);
+
+            assert_eq!(
+                rt.state.port_edit.text,
+                Port::DEFAULT_MIXED.to_string(),
+                "invalid port '{raw}' must revert to active mixed port"
+            );
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "invalid port '{raw}' must not dispatch SetMixedPort"
+            );
+            assert!(
+                rt.find("toast-card").is_none(),
+                "invalid port '{raw}' must not spawn a floating toast-card"
+            );
+            let err_texts = texts_under_key(&rt, "set-port-error");
+            assert!(
+                err_texts.iter().any(|s| s.contains(expected_substr)),
+                "expected '{expected_substr}' in set-port-error for '{raw}', got {err_texts:?}"
+            );
+
+            let (port_rect, _) = rt
+                .presented("set-port-in")
+                .expect("set-port-in presented after invalid submit");
+            let (err_rect, _) = rt
+                .presented("set-port-error")
+                .expect("set-port-error presented after invalid submit");
+            assert_eq!(
+                rect_intersection_area(port_rect, err_rect),
+                0.0,
+                "set-port-error ({err_rect:?}) must have zero intersection with set-port-in ({port_rect:?})"
+            );
+            assert!(
+                err_rect[0] >= SIDEBAR_WIDTH
+                    && err_rect[0] + err_rect[2] <= 960.0
+                    && err_rect[1] >= 52.0
+                    && err_rect[1] + err_rect[3] <= 640.0,
+                "set-port-error must remain visible inside 960x640 content viewport: {err_rect:?}"
+            );
+        }
+
+        // 2. Without closing any overlay, user directly clicks `set-port-in`, types a valid port,
+        //    clears the inline error on edit, and submits cleanly.
+        click_key(&mut rt, "set-port-in", 0.35);
+        replace_focused_input_via_keyboard(&mut rt, "18080", 0.37);
+        assert!(
+            rt.find("set-port-error").is_none(),
+            "typing a new port must clear inline set-port-error immediately"
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.40);
+        assert_eq!(
+            cmd_rx.try_recv().expect("SetMixedPort dispatched"),
+            UiCommand::SetMixedPort(Port::try_new(18080).expect("valid port"))
+        );
+        assert!(rt.find("set-port-error").is_none());
+        assert_eq!(rt.state.port_edit.text, "18080");
+
+        // 3. Even when a persistent backend Error Toast is visible at 960x640 (e.g. port bind
+        //    failure), bottom-center placement keeps `toast-card` strictly clear of `set-port-in`,
+        //    toolbar, and macOS traffic lights, and `set-port-in` stays directly clickable.
+        ev_tx
+            .send(BackendEvent::Toast(ToastNotice {
+                level: ToastLevel::Error,
+                title: "修改代理端口失败（已回滚）".into(),
+                detail: Some("端口 18080 已被其他进程占用".into()),
+            }))
+            .expect("send backend error toast");
+        rt.update(|s, _| {
+            assert!(s.drain_backend_events());
+        });
+        rt.frame(0.45);
+
+        let (toast_rect, _) = rt
+            .presented("toast-card")
+            .expect("backend error toast-card rendered");
+        let (port_rect, _) = rt
+            .presented("set-port-in")
+            .expect("set-port-in still presented with toast visible");
+        assert_eq!(
+            rect_intersection_area(toast_rect, port_rect),
+            0.0,
+            "bottom-center toast-card ({toast_rect:?}) must not overlap set-port-in ({port_rect:?})"
+        );
+        assert!(
+            toast_rect[0] >= SIDEBAR_WIDTH
+                && toast_rect[0] + toast_rect[2] <= 960.0
+                && toast_rect[1] >= 52.0
+                && toast_rect[1] + toast_rect[3] <= 640.0,
+            "toast-card must stay inside main content bounds clear of traffic lights and toolbar: {toast_rect:?}"
+        );
+
+        // User can edit and re-submit `set-port-in` directly without closing `toast-card`.
+        click_key(&mut rt, "set-port-in", 0.50);
+        replace_focused_input_via_keyboard(&mut rt, "18090", 0.52);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.55);
+        assert_eq!(
+            cmd_rx
+                .try_recv()
+                .expect("SetMixedPort dispatched with toast still open"),
+            UiCommand::SetMixedPort(Port::try_new(18090).expect("valid port"))
+        );
+
+        // 4. Takeover confirmation card still takes precedence over toast at bottom-right and
+        //    stays clear of macOS traffic lights.
+        ev_tx
+            .send(BackendEvent::SystemProxyTakeoverRequired(
+                SystemProxyTakeoverPrompt {
+                    endpoint: "127.0.0.1:7890".into(),
+                    our_port: 7890,
+                    kind: SystemProxyConflictKind::ActiveLocalProxy,
+                },
+            ))
+            .expect("send takeover prompt");
+        rt.update(|s, _| {
+            assert!(s.drain_backend_events());
+        });
+        rt.frame(0.60);
+        assert!(rt.find("toast-card").is_none());
+        let (takeover_rect, _) = rt
+            .presented("sysproxy-takeover-card")
+            .expect("sysproxy-takeover-card takes precedence over toast");
+        assert!(
+            takeover_rect[0] >= SIDEBAR_WIDTH
+                && takeover_rect[0] + takeover_rect[2] <= 960.0
+                && takeover_rect[1] >= 52.0
+                && takeover_rect[1] + takeover_rect[3] <= 640.0,
+            "sysproxy-takeover-card must fit within 960x640 main canvas: {takeover_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_add_subscription_empty_shows_inline_error_and_clears_on_edit() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+
+    click_key(&mut rt, "sub-add-btn", 0.05);
+    assert!(rt.find("sub-add-form").is_some());
+    assert!(rt.find("sub-add-error").is_none());
+
+    click_key(&mut rt, "sub-save", 0.10);
+    assert!(rt.find("sub-add-error").is_some());
+    assert!(
+        rt.find("toast-card").is_none(),
+        "empty subscription validation must stay inline"
+    );
+    assert!(cmd_rx.try_recv().is_err());
+
+    let (input_rect, _) = rt.presented("sub-url-in").expect("sub-url-in presented");
+    let (err_rect, _) = rt
+        .presented("sub-add-error")
+        .expect("sub-add-error presented");
+    assert_eq!(
+        rect_intersection_area(input_rect, err_rect),
+        0.0,
+        "sub-add-error ({err_rect:?}) must not overlap sub-url-in ({input_rect:?})"
+    );
+
+    // Typing clears the inline error immediately; cancel closes the form cleanly.
+    click_key(&mut rt, "sub-url-in", 0.15);
+    rt.key(KeyEvent {
+        key: Key::Text("https://example.com/sub.yaml".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.17);
+    assert!(rt.find("sub-add-error").is_none());
+
+    click_key(&mut rt, "sub-cancel", 0.20);
+    assert!(rt.find("sub-add-form").is_none());
 }

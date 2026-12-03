@@ -166,21 +166,15 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
-    // Floating single-slot notice at bottom-right (takeover confirmation takes precedence over toast)
-    if let Some(notice) = sysproxy_takeover_card(s, p).or_else(|| toast_card(s, p)) {
+    // Floating single-slot notice (takeover confirmation stays at bottom-right and takes precedence;
+    // global toast sits bottom-center of the main content area so right-aligned controls stay clear
+    // even at the 960x640 minimum window size).
+    if let Some(takeover) = sysproxy_takeover_card(s, p) {
+        root = root.child(el().pin(None, None, Some(20.0), Some(20.0)).child(takeover));
+    } else if let Some(toast) = toast_card(s, p) {
         root = root.child(
-            el().absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .padding(20.0)
-                .child(
-                    col()
-                        .w_full()
-                        .h_full()
-                        .justify_end()
-                        .items_end()
-                        .child(notice),
-                ),
+            el().pin(Some(SIDEBAR_WIDTH), None, Some(0.0), Some(20.0))
+                .child(row().w_full().justify_center().child(toast)),
         );
     }
 

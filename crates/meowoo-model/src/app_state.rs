@@ -622,8 +622,11 @@ impl AppState {
         self.connections.connections.clear();
         self.connections.connections.shrink_to_fit();
         self.prev_conn_bytes.clear();
+        self.selected_conn_id = None;
+        self.conn_paused = false;
         self.logs.clear();
         self.logs.shrink_to_fit();
+        self.log_paused = false;
         self.dns_results.clear();
         self.dns_results.shrink_to_fit();
     }
@@ -1974,5 +1977,33 @@ mod tests {
 
         let demo = AppState::demo_fixture(ThemePreference::Dark, false);
         assert_eq!(demo.uptime_secs, 3 * 3600 + 12 * 60 + 49);
+    }
+
+    #[test]
+    fn release_transient_buffers_resets_paused_flags_and_selection_for_reopen() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, true);
+        let fresh_conns = state.connections.clone();
+        let fresh_logs: Vec<LogEntry> = state.logs.iter().cloned().collect();
+        let first_id = fresh_conns.connections[0].id.clone();
+
+        state.conn_paused = true;
+        state.log_paused = true;
+        state.selected_conn_id = Some(first_id);
+
+        state.release_transient_buffers();
+
+        assert!(!state.conn_paused);
+        assert!(!state.log_paused);
+        assert!(state.selected_conn_id.is_none());
+        assert!(state.connections.connections.is_empty());
+        assert_eq!(state.connections.connections.capacity(), 0);
+        assert!(state.logs.is_empty());
+        assert_eq!(state.logs.capacity(), 0);
+
+        state.apply_event(BackendEvent::Connections(fresh_conns));
+        state.apply_event(BackendEvent::LogsBatch(fresh_logs));
+
+        assert!(!state.connections.connections.is_empty());
+        assert!(!state.logs.is_empty());
     }
 }

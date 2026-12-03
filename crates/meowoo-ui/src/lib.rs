@@ -1045,6 +1045,7 @@ fn on_setup(s: &mut UiState, waker: Waker) {
 }
 
 fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
+    s.flush_pending_visibility();
     let backend_changed = s.drain_backend_events();
     if s.pending_quit_for_update {
         s.pending_quit_for_update = false;
@@ -1069,10 +1070,13 @@ fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_main_close(s: &mut UiState, _tx: &mut Tx) {
+fn on_main_close(s: &mut UiState, tx: &mut Tx) {
     s.theme_popover_open = false;
     if !rune::quitting() {
         s.on_main_window_closed();
+        if s.should_schedule_poll_timer() {
+            tx.wake_after(POLL_INTERVAL);
+        }
     }
 }
 
@@ -1386,5 +1390,89 @@ mod tests {
         assert!(rt.state.app.proxy_search.is_empty());
         assert!(rt.state.proxy_search_edit.text.is_empty());
         assert!(rt.find("px-nodes-empty").is_none(), "nodes restored");
+    }
+
+    #[test]
+    fn visibility_report_retries_in_on_poll_after_full_channel_then_sleeps() {
+        use meowoo_model::BackendEvent;
+        use std::sync::mpsc;
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(1);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let bridge = UiBridge {
+            command_tx: cmd_tx.clone(),
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(bridge),
+        );
+
+        cmd_tx
+            .try_send(UiCommand::ReloadConfig)
+            .expect("fill command channel");
+        ui.on_main_window_closed();
+        assert!(ui.has_pending_visibility_report());
+        assert!(ui.should_schedule_poll_timer());
+
+        let mut tx = Tx::default();
+        let _ = on_poll(&mut ui, 0.25, &mut tx);
+        assert!(ui.has_pending_visibility_report());
+        assert!(ui.should_schedule_poll_timer());
+
+        assert_eq!(
+            cmd_rx.try_recv().expect("drain queued command"),
+            UiCommand::ReloadConfig
+        );
+
+        let mut tx = Tx::default();
+        let _ = on_poll(&mut ui, 0.50, &mut tx);
+        assert_eq!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+        );
+        assert!(!ui.has_pending_visibility_report());
+        assert!(!ui.should_schedule_poll_timer());
+
+        cmd_tx
+            .try_send(UiCommand::ReloadConfig)
+            .expect("fill command channel for reopen");
+        ui.set_visibility(true, false);
+        assert!(ui.has_pending_visibility_report());
+        assert_eq!(
+            cmd_rx.try_recv().expect("drain queued command"),
+            UiCommand::ReloadConfig
+        );
+        let mut tx = Tx::default();
+        let _ = on_poll(&mut ui, 0.75, &mut tx);
+        assert_eq!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            })
+        );
+        assert!(!ui.has_pending_visibility_report());
+
+        cmd_tx
+            .try_send(UiCommand::ReloadConfig)
+            .expect("fill command channel for aborted close");
+        ui.on_main_window_closed();
+        assert!(ui.has_pending_visibility_report());
+        ui.set_visibility(true, false);
+        assert!(!ui.has_pending_visibility_report());
+        assert_eq!(
+            cmd_rx.try_recv().expect("drain queued command"),
+            UiCommand::ReloadConfig
+        );
+        let mut tx = Tx::default();
+        let _ = on_poll(&mut ui, 1.0, &mut tx);
+        assert!(cmd_rx.try_recv().is_err());
     }
 }

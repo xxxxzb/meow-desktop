@@ -4394,3 +4394,46 @@ fn menubar_popover_renders_trimmed_snapshot_and_clears_state_on_dismiss() {
         "popover with quick-switch nodes & sparkline ({rich_h}) must measure taller than idle ({other_h})"
     );
 }
+
+#[test]
+fn main_close_while_connections_and_logs_paused_recovers_live_tables_on_reopen() {
+    let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
+    let fresh_conns = rt.state.app.connections.clone();
+    let fresh_logs: Vec<meowoo_model::LogEntry> = rt.state.app.logs.iter().cloned().collect();
+    let first_id = fresh_conns.connections[0].id.clone();
+
+    rt.update(|s, _| {
+        s.app.selected_conn_id = Some(first_id);
+    });
+    rt.frame(0.05);
+    click_key(&mut rt, "cx-pause", 0.10);
+    assert!(rt.state.app.conn_paused);
+
+    rt.update(|s, _| s.go(Page::Logs));
+    rt.frame(0.15);
+    click_key(&mut rt, "log-pause", 0.20);
+    assert!(rt.state.app.log_paused);
+
+    rt.update(|s, _| {
+        s.go(Page::Connections);
+        s.app.selected_conn_id = Some(fresh_conns.connections[0].id.clone());
+        s.on_main_window_closed();
+    });
+    assert!(!rt.state.app.conn_paused);
+    assert!(!rt.state.app.log_paused);
+    assert!(rt.state.app.selected_conn_id.is_none());
+
+    rt.update(|s, _| {
+        s.set_visibility(true, false);
+        s.app.apply_event(BackendEvent::Connections(fresh_conns));
+        s.app.apply_event(BackendEvent::LogsBatch(fresh_logs));
+    });
+    rt.frame(0.25);
+    assert!(!rt.state.app.connections.connections.is_empty());
+    assert!(rt.find("conn-empty-state").is_none());
+
+    rt.update(|s, _| s.go(Page::Logs));
+    rt.frame(0.30);
+    assert!(!rt.state.app.logs.is_empty());
+    assert!(rt.find("log-1").is_some());
+}

@@ -2,7 +2,7 @@
 //! coalesces 4 WebSocket streams, executes user commands, and guarantees clean shutdown order.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +49,7 @@ use meowoo_platform::{
     open_external_url, reveal_in_file_manager, sample_process_memory as sample_os_process_memory,
     set_launch_at_login,
 };
-use tokio::sync::mpsc as async_mpsc;
+use tokio::sync::{Notify, mpsc as async_mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -281,16 +281,26 @@ struct VisibilityTransition {
 struct StreamSupervisor {
     visibility: UiVisibility,
     active: Option<ActiveStreams>,
-    full_bootstrap_done: bool,
+    full_bootstrap_done: Arc<AtomicBool>,
+    bootstrap_cancel: Option<CancellationToken>,
+    cached_ws_memory_bytes: Option<u64>,
+    ws_memory_ready: Arc<Notify>,
 }
 
 impl StreamSupervisor {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             visibility: UiVisibility::FOREGROUND_DEFAULT,
             active: None,
-            full_bootstrap_done: false,
+            full_bootstrap_done: Arc::new(AtomicBool::new(false)),
+            bootstrap_cancel: None,
+            cached_ws_memory_bytes: None,
+            ws_memory_ready: Arc::new(Notify::new()),
         }
+    }
+
+    const fn visibility(&self) -> UiVisibility {
+        self.visibility
     }
 
     const fn is_main_visible(&self) -> bool {
@@ -312,10 +322,36 @@ impl StreamSupervisor {
         self.active
             .as_ref()
             .and_then(ActiveStreams::last_ws_memory_bytes)
+            .or(self.cached_ws_memory_bytes)
+    }
+
+    fn stash_ws_memory_bytes(&mut self) {
+        if let Some(bytes) = self
+            .active
+            .as_ref()
+            .and_then(ActiveStreams::last_ws_memory_bytes)
+        {
+            self.cached_ws_memory_bytes = Some(bytes);
+        }
+    }
+
+    fn cancel_bootstrap(&mut self) {
+        if let Some(token) = self.bootstrap_cancel.take() {
+            token.cancel();
+        }
+    }
+
+    fn begin_bootstrap(&mut self) -> CancellationToken {
+        self.cancel_bootstrap();
+        let token = CancellationToken::new();
+        self.bootstrap_cancel = Some(token.clone());
+        token
     }
 
     fn disconnect(&mut self) {
+        self.cancel_bootstrap();
         self.active = None;
+        self.cached_ws_memory_bytes = None;
     }
 
     fn reconcile(
@@ -325,13 +361,19 @@ impl StreamSupervisor {
         log_level: meowoo_model::LogLevel,
         emit: &Arc<Emitter>,
     ) {
-        let desired = if core_running && client.is_some() {
-            self.visibility.stream_profile()
-        } else {
-            StreamProfile::Hibernate
-        };
+        if !core_running || client.is_none() {
+            self.cancel_bootstrap();
+            self.active = None;
+            self.cached_ws_memory_bytes = None;
+            return;
+        }
+        let desired = self.visibility.stream_profile();
+        if desired != StreamProfile::Full {
+            self.cancel_bootstrap();
+        }
         match desired {
             StreamProfile::Hibernate => {
+                self.stash_ws_memory_bytes();
                 self.active = None;
             }
             StreamProfile::TrafficOnly => {
@@ -342,11 +384,13 @@ impl StreamSupervisor {
                 {
                     return;
                 }
+                self.stash_ws_memory_bytes();
                 if let Some(c) = client {
                     self.active = Some(connect_streams(
                         c,
                         StreamProfile::TrafficOnly,
                         log_level,
+                        Arc::clone(&self.ws_memory_ready),
                         Arc::clone(emit),
                     ));
                 }
@@ -359,11 +403,13 @@ impl StreamSupervisor {
                 {
                     return;
                 }
+                self.stash_ws_memory_bytes();
                 if let Some(c) = client {
                     self.active = Some(connect_streams(
                         c,
                         StreamProfile::Full,
                         log_level,
+                        Arc::clone(&self.ws_memory_ready),
                         Arc::clone(emit),
                     ));
                 }
@@ -400,6 +446,39 @@ impl StreamSupervisor {
                 && next.popover_visible,
         }
     }
+}
+
+impl Drop for StreamSupervisor {
+    fn drop(&mut self) {
+        self.cancel_bootstrap();
+    }
+}
+
+fn coalesce_visibility_commands(batch: Vec<UiCommand>) -> Vec<UiCommand> {
+    let limit = batch
+        .iter()
+        .position(|cmd| matches!(cmd, UiCommand::Quit))
+        .unwrap_or(batch.len());
+    let final_vis = batch[..limit]
+        .iter()
+        .rev()
+        .find(|cmd| matches!(cmd, UiCommand::SetUiVisibility { .. }))
+        .cloned();
+    let Some(vis) = final_vis else {
+        return batch;
+    };
+    let mut pending_vis = Some(vis);
+    let mut out = Vec::with_capacity(batch.len());
+    for (idx, cmd) in batch.into_iter().enumerate() {
+        if idx < limit && matches!(cmd, UiCommand::SetUiVisibility { .. }) {
+            if let Some(latest) = pending_vis.take() {
+                out.push(latest);
+            }
+        } else {
+            out.push(cmd);
+        }
+    }
+    out
 }
 
 struct ActiveStreams {
@@ -623,6 +702,7 @@ async fn run_backend_with_services<
                 while let Ok(next_cmd) = async_cmd_rx.try_recv() {
                     batch.push(next_cmd);
                 }
+                let batch = coalesce_visibility_commands(batch);
 
                 let mut should_quit = false;
                 let mut should_sample_memory = false;
@@ -848,6 +928,15 @@ async fn run_backend_with_services<
                         );
                     }
                 }
+            }
+            _ = streams.ws_memory_ready.notified(), if streams.is_main_visible() => {
+                sample_and_emit_memory(
+                    machine.status.is_running(),
+                    active_core_pid(managed_core.as_ref(), &helper),
+                    &streams,
+                    &mut last_emitted_memory,
+                    &emit,
+                );
             }
             _ = memory_ticker.tick(), if streams.is_main_visible() => {
                 let _ = reap_exited_user_core(
@@ -1204,22 +1293,30 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                 if let Some(c) = client.clone() {
                     replay_active_disabled_rules(&c, dirs, settings).await;
                     streams.reconnect(Some(&c), true, settings.log_level, emit);
+                    streams.full_bootstrap_done.store(false, Ordering::Release);
                     let full_bootstrap = streams.is_main_visible();
-                    streams.full_bootstrap_done = full_bootstrap;
                     let emit_c = Arc::clone(emit);
                     let mixed_port = settings.mixed_port.get();
-                    tokio::spawn(async move {
-                        if full_bootstrap {
-                            bootstrap_main_visible_state(&c, mixed_port, &emit_c, true).await;
-                        } else {
+                    if full_bootstrap {
+                        let cancel = streams.begin_bootstrap();
+                        let done = Arc::clone(&streams.full_bootstrap_done);
+                        tokio::spawn(async move {
+                            bootstrap_main_visible_state(
+                                &c, mixed_port, &emit_c, true, cancel, done,
+                            )
+                            .await;
+                        });
+                    } else {
+                        streams.cancel_bootstrap();
+                        tokio::spawn(async move {
                             if let Ok(cfg) = c.configs().await {
                                 emit_c.send(BackendEvent::Config(cfg));
                             }
                             if let Ok(proxies) = c.proxies().await {
                                 emit_c.send(BackendEvent::Proxies(proxies));
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             }
             CoreEffect::RunUpgrade { target_version } => {
@@ -2054,9 +2151,8 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                         if let Ok(cfg) = c.configs().await {
                             emit.send(BackendEvent::Config(cfg));
                         }
-                        if streams.is_main_visible() {
-                            refresh_snapshots(c, emit).await;
-                        }
+                        let _ =
+                            refresh_snapshots_for_visibility(c, streams.visibility(), emit).await;
                     }
                     emit.toast(
                         ToastLevel::Success,
@@ -2092,6 +2188,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 machine,
                 helper,
                 client,
+                streams.visibility(),
                 emit,
             )
             .await
@@ -2116,6 +2213,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 machine,
                 helper,
                 client,
+                streams.visibility(),
                 emit,
             )
             .await
@@ -2135,6 +2233,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 machine,
                 helper,
                 client,
+                streams.visibility(),
                 emit,
             )
             .await
@@ -2307,6 +2406,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     machine,
                     helper,
                     client,
+                    streams.visibility(),
                     emit,
                 )
                 .await;
@@ -2319,6 +2419,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 machine,
                 helper,
                 client,
+                streams.visibility(),
                 emit,
             )
             .await
@@ -2425,6 +2526,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 delay_cancel,
+                streams.visibility(),
                 emit,
             )
             .await;
@@ -2557,6 +2659,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 delay_cancel,
+                streams.visibility(),
                 emit,
             )
             .await;
@@ -2636,6 +2739,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 delay_cancel,
+                streams.visibility(),
                 emit,
             )
             .await;
@@ -2675,6 +2779,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 machine,
                 helper,
                 client,
+                streams.visibility(),
                 emit,
             )
             .await
@@ -2710,6 +2815,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     machine,
                     helper,
                     client,
+                    streams.visibility(),
                     emit,
                 )
                 .await;
@@ -2784,6 +2890,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                         machine,
                         helper,
                         client,
+                        streams.visibility(),
                         emit,
                     )
                     .await
@@ -2819,6 +2926,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     machine,
                     helper,
                     client,
+                    streams.visibility(),
                     emit,
                 )
                 .await
@@ -2876,13 +2984,21 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 if machine.status.is_running()
                     && let Some(c) = client.clone()
                 {
-                    let need_initial_probes = !streams.full_bootstrap_done;
-                    streams.full_bootstrap_done = true;
+                    let need_initial_probes = !streams.full_bootstrap_done.load(Ordering::Acquire);
+                    let cancel = streams.begin_bootstrap();
+                    let done = Arc::clone(&streams.full_bootstrap_done);
                     let emit_c = Arc::clone(emit);
                     let mixed_port = active_port.get();
                     tokio::spawn(async move {
-                        bootstrap_main_visible_state(&c, mixed_port, &emit_c, need_initial_probes)
-                            .await;
+                        bootstrap_main_visible_state(
+                            &c,
+                            mixed_port,
+                            &emit_c,
+                            need_initial_probes,
+                            cancel,
+                            done,
+                        )
+                        .await;
                     });
                 }
             } else if transition.popover_became_visible_alone
@@ -3658,9 +3774,10 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         }
         if let Some(sp) = observed {
             let changed = self.known_state != sp;
-            self.known_state = sp.clone();
-            if changed || policy == InspectEmitPolicy::Always {
-                emit.send(BackendEvent::SystemProxy(sp));
+            if (changed || policy == InspectEmitPolicy::Always)
+                && emit.try_send(BackendEvent::SystemProxy(sp.clone()))
+            {
+                self.known_state = sp;
             }
         }
     }
@@ -4081,6 +4198,7 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
     machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
+    visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) -> bool {
     let file_label = settings
@@ -4218,6 +4336,7 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
             machine,
             helper,
             client,
+            visibility,
             emit,
         )
         .await
@@ -4327,6 +4446,7 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
     delay_cancel: &mut Option<CancellationToken>,
+    visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) {
     let id = meta.id.clone();
@@ -4343,6 +4463,7 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
         machine,
         helper,
         client,
+        visibility,
         emit,
     )
     .await
@@ -4576,6 +4697,7 @@ async fn apply_settings_change<H: HelperServiceInstaller + 'static>(
     machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
+    visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) -> bool {
     apply_settings_change_inner(
@@ -4587,6 +4709,7 @@ async fn apply_settings_change<H: HelperServiceInstaller + 'static>(
         machine,
         helper,
         client,
+        visibility,
         emit,
     )
     .await
@@ -4603,6 +4726,7 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
     machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
+    visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
     let eff = effective_settings(settings, active_port);
@@ -4616,7 +4740,7 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
     }
     save_settings(dirs, settings);
     let proxies = if let Some(c) = client.as_ref() {
-        refresh_snapshots(c, emit).await
+        refresh_snapshots_for_visibility(c, visibility, emit).await
     } else {
         None
     };
@@ -5673,6 +5797,7 @@ fn connect_streams(
     client: &CoreClient,
     profile: StreamProfile,
     log_level: meowoo_model::LogLevel,
+    ws_memory_ready: Arc<Notify>,
     emit: Arc<Emitter>,
 ) -> ActiveStreams {
     let (h_traffic, traffic_rx) = match profile {
@@ -5713,6 +5838,7 @@ fn connect_streams(
         conn_rx,
         log_rx,
         ws_memory_sink,
+        ws_memory_ready,
         emit,
     ));
 
@@ -5728,6 +5854,7 @@ fn connect_streams(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stream_pump(
     pump_cancel: CancellationToken,
     mut traffic_rx: Option<async_mpsc::Receiver<meowoo_model::TrafficSample>>,
@@ -5735,6 +5862,7 @@ async fn run_stream_pump(
     mut conn_rx: Option<async_mpsc::Receiver<meowoo_model::ConnectionsSnapshot>>,
     mut log_rx: Option<async_mpsc::Receiver<LogEntry>>,
     ws_memory_sink: Arc<AtomicU64>,
+    ws_memory_ready: Arc<Notify>,
     emit: Arc<Emitter>,
 ) {
     let mut log_batch = Vec::with_capacity(32);
@@ -5744,6 +5872,7 @@ async fn run_stream_pump(
             break;
         }
         tokio::select! {
+            biased;
             _ = pump_cancel.cancelled() => break,
             res = recv_opt(&mut traffic_rx), if traffic_rx.is_some() => match res {
                 Some(sample) => emit.send(BackendEvent::Traffic(sample)),
@@ -5752,7 +5881,12 @@ async fn run_stream_pump(
             res = recv_opt(&mut memory_rx), if memory_rx.is_some() => match res {
                 Some(mem) => {
                     // Cache `/memory` WS only as a fallback when OS `phys_footprint` cannot inspect the core PID.
-                    ws_memory_sink.store(mem.inuse, Ordering::Relaxed);
+                    if mem.inuse > 0 {
+                        let prev = ws_memory_sink.swap(mem.inuse, Ordering::Relaxed);
+                        if prev == 0 {
+                            ws_memory_ready.notify_one();
+                        }
+                    }
                 }
                 None => memory_rx = None,
             },
@@ -5783,31 +5917,87 @@ async fn run_stream_pump(
     }
 }
 
+async fn run_cancellable<F, T>(cancel: Option<&CancellationToken>, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(token) = cancel else {
+        return Some(fut.await);
+    };
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => None,
+        res = fut => (!token.is_cancelled()).then_some(res),
+    }
+}
+
 async fn bootstrap_main_visible_state(
     client: &CoreClient,
     mixed_port: u16,
     emit: &Arc<Emitter>,
     include_initial_probes: bool,
+    cancel: CancellationToken,
+    full_bootstrap_done: Arc<AtomicBool>,
 ) {
     if include_initial_probes {
-        let (caps, dns_stats) = client.probe_capabilities().await;
+        let Some((caps, dns_stats)) =
+            run_cancellable(Some(&cancel), client.probe_capabilities()).await
+        else {
+            return;
+        };
         emit.send(BackendEvent::Capabilities {
             capabilities: caps,
             dns_stats,
         });
     }
-    refresh_snapshots(client, emit).await;
-    if let Ok(conns) = client.connections().await {
+    if refresh_snapshots_inner(client, emit, Some(&cancel))
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let Some(conns_res) = run_cancellable(Some(&cancel), client.connections()).await else {
+        return;
+    };
+    if let Ok(conns) = conns_res {
         emit.send(BackendEvent::Connections(conns));
     }
-    if let Ok(cfg) = client.configs().await {
+    let Some(cfg_res) = run_cancellable(Some(&cancel), client.configs()).await else {
+        return;
+    };
+    if let Ok(cfg) = cfg_res {
         emit.send(BackendEvent::Config(cfg));
     }
-    if include_initial_probes && let Some(exit) = lookup_exit_ip(mixed_port).await {
-        emit.send(BackendEvent::ExitIp {
-            ip: exit.ip,
-            location: exit.location_label,
-        });
+    if include_initial_probes {
+        let Some(exit_opt) = run_cancellable(Some(&cancel), lookup_exit_ip(mixed_port)).await
+        else {
+            return;
+        };
+        if let Some(exit) = exit_opt {
+            emit.send(BackendEvent::ExitIp {
+                ip: exit.ip,
+                location: exit.location_label,
+            });
+        }
+        full_bootstrap_done.store(true, Ordering::Release);
+    }
+}
+
+async fn refresh_snapshots_for_visibility(
+    client: &CoreClient,
+    visibility: UiVisibility,
+    emit: &Arc<Emitter>,
+) -> Option<meowoo_model::ProxiesSnapshot> {
+    match visibility.stream_profile() {
+        StreamProfile::Full => refresh_snapshots(client, emit).await,
+        StreamProfile::TrafficOnly => match client.proxies().await {
+            Ok(p) => {
+                emit.send(BackendEvent::Proxies(p.clone()));
+                Some(p)
+            }
+            Err(_) => None,
+        },
+        StreamProfile::Hibernate => None,
     }
 }
 
@@ -5815,26 +6005,35 @@ async fn refresh_snapshots(
     client: &CoreClient,
     emit: &Arc<Emitter>,
 ) -> Option<meowoo_model::ProxiesSnapshot> {
-    let proxies = match client.proxies().await {
+    refresh_snapshots_inner(client, emit, None).await.flatten()
+}
+
+async fn refresh_snapshots_inner(
+    client: &CoreClient,
+    emit: &Arc<Emitter>,
+    cancel: Option<&CancellationToken>,
+) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
+    let proxies_res = run_cancellable(cancel, client.proxies()).await?;
+    let proxies = match proxies_res {
         Ok(p) => {
             emit.send(BackendEvent::Proxies(p.clone()));
             Some(p)
         }
         Err(_) => None,
     };
-    if let Ok(rules) = client.rules().await {
+    if let Ok(rules) = run_cancellable(cancel, client.rules()).await? {
         emit.send(BackendEvent::Rules(rules));
     }
-    if let Ok(rp) = client.rule_providers().await {
+    if let Ok(rp) = run_cancellable(cancel, client.rule_providers()).await? {
         emit.send(BackendEvent::RuleProviders(rp));
     }
-    if let Ok(dns) = client.dns_results(None, 256).await {
+    if let Ok(dns) = run_cancellable(cancel, client.dns_results(None, 256)).await? {
         emit.send(BackendEvent::DnsResults(dns));
     }
-    if let Ok(stats) = client.statistics().await {
+    if let Ok(stats) = run_cancellable(cancel, client.statistics()).await? {
         emit.send(BackendEvent::Statistics(stats));
     }
-    proxies
+    Some(proxies)
 }
 
 async fn replay_active_disabled_rules(client: &CoreClient, dirs: &AppDirs, settings: &AppSettings) {
@@ -10153,6 +10352,7 @@ rules:
         let (traffic_tx, traffic_rx) = async_mpsc::channel(4);
         let cancel_a = CancellationToken::new();
         let sink_a = Arc::new(AtomicU64::new(0));
+        let ready_a = Arc::new(Notify::new());
         let handle_a = tokio::spawn(run_stream_pump(
             cancel_a.clone(),
             Some(traffic_rx),
@@ -10160,6 +10360,7 @@ rules:
             None,
             None,
             Arc::clone(&sink_a),
+            Arc::clone(&ready_a),
             Arc::clone(&emit),
         ));
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -10198,6 +10399,7 @@ rules:
         let (mem_tx2, mem_rx2) = async_mpsc::channel(4);
         let cancel_b = CancellationToken::new();
         let sink_b = Arc::new(AtomicU64::new(0));
+        let ready_b = Arc::new(Notify::new());
         let handle_b = tokio::spawn(run_stream_pump(
             cancel_b,
             Some(traffic_rx2),
@@ -10205,6 +10407,7 @@ rules:
             None,
             None,
             Arc::clone(&sink_b),
+            Arc::clone(&ready_b),
             Arc::clone(&emit),
         ));
 
@@ -10502,6 +10705,820 @@ rules:
         assert!(
             !dirs.control_sock.exists(),
             "controller.sock should be cleaned up on quit"
+        );
+    }
+
+    #[tokio::test]
+    async fn sysproxy_coordinator_retries_conflict_after_full_channel_under_on_change_only_and_always()
+     {
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(1);
+        let emit = Arc::new(Emitter {
+            tx: ev_tx.clone(),
+            waker: Arc::new(Mutex::new(None)),
+        });
+        let svc = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let mut coord = SysproxyCoordinator::new(Arc::clone(&svc), SystemProxyState::Off);
+        let external = SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        };
+
+        ev_tx
+            .try_send(BackendEvent::ActivePort(Port::DEFAULT_MIXED))
+            .expect("fill event channel");
+        coord.on_periodic_inspect_done(
+            0,
+            Some(external.clone()),
+            false,
+            InspectEmitPolicy::OnChangeOnly,
+            &emit,
+        );
+        assert_eq!(coord.known_state(), &SystemProxyState::Off);
+        assert_eq!(drain_events(&ev_rx).len(), 1);
+
+        coord.on_periodic_inspect_done(
+            0,
+            Some(external.clone()),
+            false,
+            InspectEmitPolicy::OnChangeOnly,
+            &emit,
+        );
+        assert_eq!(coord.known_state(), &external);
+        assert!(matches!(
+            drain_events(&ev_rx).as_slice(),
+            [BackendEvent::SystemProxy(st)] if st == &external
+        ));
+
+        coord.on_periodic_inspect_done(
+            0,
+            Some(external.clone()),
+            false,
+            InspectEmitPolicy::OnChangeOnly,
+            &emit,
+        );
+        assert!(drain_events(&ev_rx).is_empty());
+
+        let recovered = SystemProxyState::Off;
+        ev_tx
+            .try_send(BackendEvent::ActivePort(Port::DEFAULT_MIXED))
+            .expect("fill event channel during Always");
+        coord.on_periodic_inspect_done(
+            0,
+            Some(recovered.clone()),
+            false,
+            InspectEmitPolicy::Always,
+            &emit,
+        );
+        assert_eq!(coord.known_state(), &external);
+        let _ = drain_events(&ev_rx);
+
+        coord.on_periodic_inspect_done(
+            0,
+            Some(recovered.clone()),
+            false,
+            InspectEmitPolicy::OnChangeOnly,
+            &emit,
+        );
+        assert_eq!(coord.known_state(), &recovered);
+        assert!(matches!(
+            drain_events(&ev_rx).as_slice(),
+            [BackendEvent::SystemProxy(SystemProxyState::Off)]
+        ));
+    }
+
+    #[test]
+    fn coalesce_visibility_commands_collapses_rapid_transitions_and_respects_quit() {
+        let open = UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        };
+        let popover = UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: true,
+        };
+        let close = UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: false,
+        };
+
+        assert_eq!(
+            coalesce_visibility_commands(vec![open.clone(), close.clone()]),
+            vec![close.clone()]
+        );
+        assert_eq!(
+            coalesce_visibility_commands(vec![
+                open.clone(),
+                UiCommand::SetAllowLan(true),
+                popover,
+                close.clone(),
+            ]),
+            vec![close.clone(), UiCommand::SetAllowLan(true)]
+        );
+        assert_eq!(
+            coalesce_visibility_commands(vec![
+                open.clone(),
+                close.clone(),
+                UiCommand::Quit,
+                open.clone(),
+            ]),
+            vec![close, UiCommand::Quit, open]
+        );
+        assert_eq!(
+            coalesce_visibility_commands(vec![UiCommand::ReloadConfig]),
+            vec![UiCommand::ReloadConfig]
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_main_visible_state_cancels_mid_flight_without_leaking_or_marking_done() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_cancel = CancellationToken::new();
+        let srv_cancel = server_cancel.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let conn_cancel = srv_cancel.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut req = String::new();
+                            if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                                    || line.trim().is_empty()
+                                {
+                                    break;
+                                }
+                            }
+                            tokio::select! {
+                                _ = conn_cancel.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                            }
+                            let body = "{}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = w.write_all(resp.as_bytes()).await;
+                            let _ = w.flush().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let client = CoreClient::new(ControlEndpoint::Tcp(addr), None);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let emit = Arc::new(Emitter {
+            tx: ev_tx,
+            waker: Arc::new(Mutex::new(Some(Box::new(move || {
+                wake_counter.fetch_add(1, Ordering::Relaxed);
+            })))),
+        });
+        let cancel = CancellationToken::new();
+        let done = Arc::new(AtomicBool::new(false));
+
+        let task = tokio::spawn({
+            let client = client.clone();
+            let emit = Arc::clone(&emit);
+            let cancel = cancel.clone();
+            let done = Arc::clone(&done);
+            async move {
+                bootstrap_main_visible_state(&client, 17890, &emit, true, cancel, done).await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("bootstrap cancel timeout")
+            .expect("bootstrap task panic");
+
+        assert!(drain_events(&ev_rx).is_empty());
+        assert_eq!(wake_count.load(Ordering::Relaxed), 0);
+        assert!(!done.load(Ordering::Acquire));
+
+        server_cancel.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_gating() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        let port = pick_free_port();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let waker: SharedWaker = Arc::new(Mutex::new(Some(Box::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        }))));
+        let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let helper_bridge = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "visibility gating integration test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("initial hibernate");
+
+        let actor = tokio::spawn(run_backend_with_services(
+            dirs.clone(),
+            AppSettings {
+                mixed_port: port,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy,
+            helper_bridge,
+        ));
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut running = false;
+        while tokio::time::Instant::now() < dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    running = true;
+                }
+            }
+            if running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(running, "core failed to start");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = drain_events(&ev_rx);
+
+        let wakes_before_rapid = wake_count.load(Ordering::Relaxed);
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            })
+            .expect("open main");
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("close main immediately");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let rapid_leaked: Vec<BackendEvent> = drain_events(&ev_rx)
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    BackendEvent::Connections(_)
+                        | BackendEvent::DnsResults(_)
+                        | BackendEvent::Rules(_)
+                        | BackendEvent::RuleProviders(_)
+                        | BackendEvent::Statistics(_)
+                        | BackendEvent::Capabilities { .. }
+                        | BackendEvent::LogsBatch(_)
+                )
+            })
+            .collect();
+        assert!(
+            rapid_leaked.is_empty(),
+            "rapid [open, close] leaked main-only events while hibernating: {rapid_leaked:?}"
+        );
+        assert_eq!(
+            wake_count.load(Ordering::Relaxed),
+            wakes_before_rapid,
+            "coalesced [open, close] must not spuriously wake hibernating UI"
+        );
+
+        cmd_tx
+            .send(UiCommand::SetAllowLan(true))
+            .expect("settings change while hibernating");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        for ev in drain_events(&ev_rx) {
+            assert!(
+                !matches!(
+                    ev,
+                    BackendEvent::Proxies(_)
+                        | BackendEvent::Rules(_)
+                        | BackendEvent::RuleProviders(_)
+                        | BackendEvent::DnsResults(_)
+                        | BackendEvent::Statistics(_)
+                ),
+                "hibernating SetAllowLan must skip snapshots: {ev:?}"
+            );
+        }
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: true,
+            })
+            .expect("open popover only");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = drain_events(&ev_rx);
+
+        cmd_tx
+            .send(UiCommand::SetAllowLan(false))
+            .expect("settings change while popover visible");
+        let pop_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_pop_proxies = false;
+        while tokio::time::Instant::now() < pop_dl {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::Proxies(_) => saw_pop_proxies = true,
+                    BackendEvent::Rules(_)
+                    | BackendEvent::RuleProviders(_)
+                    | BackendEvent::DnsResults(_)
+                    | BackendEvent::Statistics(_) => {
+                        panic!("popover-only SetAllowLan must skip heavy snapshots: {ev:?}");
+                    }
+                    _ => {}
+                }
+            }
+            if saw_pop_proxies {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            saw_pop_proxies,
+            "popover-only SetAllowLan must still refresh proxies"
+        );
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            })
+            .expect("open main");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = drain_events(&ev_rx);
+
+        cmd_tx
+            .send(UiCommand::SetAllowLan(true))
+            .expect("settings change while main visible");
+        let full_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_full_rules = false;
+        let mut saw_full_stats = false;
+        while tokio::time::Instant::now() < full_dl {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::Rules(_) => saw_full_rules = true,
+                    BackendEvent::Statistics(_) => saw_full_stats = true,
+                    _ => {}
+                }
+            }
+            if saw_full_rules && saw_full_stats {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            saw_full_rules && saw_full_stats,
+            "main-visible SetAllowLan must refresh full snapshots"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+    }
+
+    #[tokio::test]
+    async fn privileged_helper_reopen_preserves_cached_ws_memory_and_wakes_on_fresh_frame() {
+        use base64::Engine as _;
+        use meowoo_model::LogLevel;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        if sample_os_process_memory(1) != ProcessMemorySample::PermissionDenied {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_cancel = CancellationToken::new();
+        let mem_conn_seq = Arc::new(AtomicUsize::new(0));
+        let srv_cancel = server_cancel.clone();
+        let srv_seq = Arc::clone(&mem_conn_seq);
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let conn_cancel = srv_cancel.clone();
+                        let seq_ref = Arc::clone(&srv_seq);
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut req = String::new();
+                            if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let route = req
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .split('?')
+                                .next()
+                                .unwrap_or("/")
+                                .to_string();
+                            let mut ws_key = String::new();
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                                    || hdr.trim().is_empty()
+                                {
+                                    break;
+                                }
+                                if let Some((k, v)) = hdr.trim().split_once(':')
+                                    && k.eq_ignore_ascii_case("sec-websocket-key")
+                                {
+                                    ws_key = v.trim().to_string();
+                                }
+                            }
+                            if ws_key.is_empty() {
+                                return;
+                            }
+                            let accept = base64::engine::general_purpose::STANDARD.encode(
+                                sha1_digest(
+                                    format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                                        .as_bytes(),
+                                ),
+                            );
+                            let _ = w
+                                .write_all(
+                                    format!(
+                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                            if route == "/memory" {
+                                let n = seq_ref.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                let payload = if n == 0 {
+                                    br#"{"inuse":12345678,"oslimit":0}"#.as_slice()
+                                } else {
+                                    br#"{"inuse":23456789,"oslimit":0}"#.as_slice()
+                                };
+                                let _ = w.write_all(&ws_text_frame(payload)).await;
+                            }
+                            let _ = w.flush().await;
+                            let mut buf = [0u8; 32];
+                            loop {
+                                tokio::select! {
+                                    _ = conn_cancel.cancelled() => break,
+                                    res = reader.read(&mut buf) => {
+                                        if matches!(res, Ok(0) | Err(_)) { break; }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let client = CoreClient::new(ControlEndpoint::Tcp(addr), None);
+        let (emit, ev_rx) = test_emitter();
+        let mut streams = StreamSupervisor::new();
+        let mut last_emitted = None;
+
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        tokio::time::timeout(Duration::from_secs(2), streams.ws_memory_ready.notified())
+            .await
+            .expect("first /memory WS frame notification");
+        sample_and_emit_memory(true, Some(1), &streams, &mut last_emitted, &emit);
+        assert_eq!(last_emitted.and_then(|m| m.core_bytes), Some(12_345_678));
+
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        let _ = drain_events(&ev_rx);
+
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        last_emitted = None;
+        sample_and_emit_memory(true, Some(1), &streams, &mut last_emitted, &emit);
+        assert_eq!(last_emitted.and_then(|m| m.core_bytes), Some(12_345_678));
+
+        tokio::time::timeout(Duration::from_secs(1), streams.ws_memory_ready.notified())
+            .await
+            .expect("reconnected /memory WS frame must wake promptly");
+        sample_and_emit_memory(true, Some(1), &streams, &mut last_emitted, &emit);
+        assert_eq!(last_emitted.and_then(|m| m.core_bytes), Some(23_456_789));
+
+        let emitted: Vec<ProcessMemorySnapshot> = drain_events(&ev_rx)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                BackendEvent::ProcessMemory(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].core_bytes, Some(12_345_678));
+        assert_eq!(emitted[1].core_bytes, Some(23_456_789));
+
+        streams.disconnect();
+        assert_eq!(streams.last_ws_memory_bytes(), None);
+
+        server_cancel.cancel();
+        let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_backend_privileged_helper_reopen_preserves_and_refreshes_core_memory() {
+        use meowoo_helper_proto::{
+            HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request,
+            encode_response,
+        };
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        if sample_os_process_memory(1) != ProcessMemorySample::PermissionDenied {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().join("app"));
+        dirs.ensure_layout().expect("layout");
+        let Ok(real_meow) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+            return;
+        };
+
+        let helper_sock = tmp.path().join("mock-helper.sock");
+        let helper_api_sock = tmp.path().join("mock-helper-api.sock");
+        let helper_dirs = AppDirs::from_root(tmp.path().join("helper-root"));
+        helper_dirs.ensure_layout().expect("helper layout");
+        let helper_secret = ensure_secret_file(&helper_dirs).expect("helper secret");
+
+        let core_slot: Arc<tokio::sync::Mutex<Option<ManagedCore>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let server_cancel = CancellationToken::new();
+        let api_proxy_task = spawn_mock_helper_api_proxy(
+            helper_api_sock.clone(),
+            helper_dirs.control_sock.clone(),
+            helper_secret,
+            server_cancel.clone(),
+        );
+
+        let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mock helper sock");
+        let srv_core = Arc::clone(&core_slot);
+        let srv_cancel = server_cancel.clone();
+        let srv_dirs = helper_dirs.clone();
+        let srv_api_sock = helper_api_sock.clone();
+        let srv_meow = real_meow.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let core_slot = Arc::clone(&srv_core);
+                        let hdirs = srv_dirs.clone();
+                        let api_sock = srv_api_sock.clone();
+                        let meow_bin = srv_meow.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let resp = match decode_request(line.as_bytes()) {
+                                Ok(HelperRequest::Ping | HelperRequest::Status) => {
+                                    let guard = core_slot.lock().await;
+                                    let running = guard.is_some();
+                                    HelperResponse::Ok {
+                                        status: HelperStatus {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            core_running: running,
+                                            core_version: Some("0.30.0".into()),
+                                            core_pid: running.then_some(1),
+                                            tun_enabled: false,
+                                            restart_count: 0,
+                                            gave_up: false,
+                                            control_socket_path: Some(
+                                                api_sock.display().to_string(),
+                                            ),
+                                        },
+                                    }
+                                }
+                                Ok(HelperRequest::ApplyCore { config_yaml, .. }) => {
+                                    let mut guard = core_slot.lock().await;
+                                    if guard.is_none() {
+                                        atomic_write_private(
+                                            &hdirs.config_yaml,
+                                            config_yaml.as_bytes(),
+                                        )
+                                        .expect("write helper config");
+                                        let child = ManagedCore::spawn(&meow_bin, &hdirs)
+                                            .expect("spawn helper meow");
+                                        let dl = std::time::Instant::now() + Duration::from_secs(5);
+                                        while !hdirs.control_sock.exists()
+                                            && std::time::Instant::now() < dl
+                                        {
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                        }
+                                        *guard = Some(child);
+                                    }
+                                    HelperResponse::Ok {
+                                        status: HelperStatus {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            core_running: true,
+                                            core_version: Some("0.30.0".into()),
+                                            core_pid: Some(1),
+                                            tun_enabled: false,
+                                            restart_count: 0,
+                                            gave_up: false,
+                                            control_socket_path: Some(
+                                                api_sock.display().to_string(),
+                                            ),
+                                        },
+                                    }
+                                }
+                                Ok(HelperRequest::StopCore) => {
+                                    if let Some(mut c) = core_slot.lock().await.take() {
+                                        c.stop_gracefully().await;
+                                    }
+                                    HelperResponse::Ok {
+                                        status: HelperStatus {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            core_running: false,
+                                            core_version: Some("0.30.0".into()),
+                                            core_pid: None,
+                                            tun_enabled: false,
+                                            restart_count: 0,
+                                            gave_up: false,
+                                            control_socket_path: Some(
+                                                api_sock.display().to_string(),
+                                            ),
+                                        },
+                                    }
+                                }
+                                _ => HelperResponse::Error {
+                                    code: "unsupported".into(),
+                                    message: "unsupported".into(),
+                                },
+                            };
+                            let encoded = encode_response(&resp).expect("encode resp");
+                            let _ = w.write_all(&encoded).await;
+                            let _ = w.flush().await;
+                        });
+                    }
+                }
+            }
+            if let Some(mut c) = srv_core.lock().await.take() {
+                c.stop_gracefully().await;
+            }
+        });
+
+        let port = pick_free_port();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let helper_bridge = HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(helper_sock),
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+
+        let actor = tokio::spawn(run_backend_with_services(
+            dirs.clone(),
+            AppSettings {
+                mixed_port: port,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy,
+            helper_bridge,
+        ));
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut initial_core_mem = None;
+        while tokio::time::Instant::now() < dl {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::ProcessMemory(m) = ev
+                    && let Some(bytes) = m.core_bytes
+                {
+                    initial_core_mem = Some(bytes);
+                }
+            }
+            if initial_core_mem.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            initial_core_mem.is_some(),
+            "expected live core memory via /memory WS fallback"
+        );
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("hibernate");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = drain_events(&ev_rx);
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            })
+            .expect("reopen");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mem_events: Vec<ProcessMemorySnapshot> = drain_events(&ev_rx)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                BackendEvent::ProcessMemory(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        let _ = tokio::time::timeout(Duration::from_secs(6), actor).await;
+        server_cancel.cancel();
+        let _ = server_task.await;
+        let _ = api_proxy_task.await;
+
+        assert!(
+            !mem_events.is_empty(),
+            "reopen must emit ProcessMemory promptly"
+        );
+        assert!(
+            mem_events.iter().all(|m| m.core_bytes.is_some()),
+            "reopening main under privileged helper must never wipe core_bytes to None: {mem_events:?}"
         );
     }
 }

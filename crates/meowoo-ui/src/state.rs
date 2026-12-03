@@ -42,6 +42,12 @@ pub(crate) struct DesktopShell {
     pub displays: Vec<DisplayBounds>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibilitySync {
+    Synced(Option<(bool, bool)>),
+    PendingRetry { last_sent: Option<(bool, bool)> },
+}
+
 /// Top-level Rune window state.
 pub struct UiState {
     pub app: AppState,
@@ -61,7 +67,7 @@ pub struct UiState {
     main_visible: bool,
     popover_visible: bool,
     popover_opened_once: bool,
-    last_reported_visibility: Option<(bool, bool)>,
+    visibility_sync: VisibilitySync,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
@@ -179,7 +185,7 @@ impl UiState {
             main_visible: true,
             popover_visible: false,
             popover_opened_once: false,
-            last_reported_visibility: None,
+            visibility_sync: VisibilitySync::Synced(None),
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -259,7 +265,11 @@ impl UiState {
 
     pub(crate) fn report_visibility(&mut self) {
         let next = (self.main_visible, self.popover_visible);
-        if self.last_reported_visibility == Some(next) {
+        let last_sent = match self.visibility_sync {
+            VisibilitySync::Synced(sent) | VisibilitySync::PendingRetry { last_sent: sent } => sent,
+        };
+        if last_sent == Some(next) {
+            self.visibility_sync = VisibilitySync::Synced(last_sent);
             return;
         }
         if let Some(bridge) = &self.bridge {
@@ -268,12 +278,25 @@ impl UiState {
                 popover_visible: next.1,
             }) {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => {
-                    self.last_reported_visibility = Some(next);
+                    self.visibility_sync = VisibilitySync::Synced(Some(next));
                 }
-                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.visibility_sync = VisibilitySync::PendingRetry { last_sent };
+                }
             }
         } else {
-            self.last_reported_visibility = Some(next);
+            self.visibility_sync = VisibilitySync::Synced(Some(next));
+        }
+    }
+
+    #[must_use]
+    pub fn has_pending_visibility_report(&self) -> bool {
+        self.bridge.is_some() && matches!(self.visibility_sync, VisibilitySync::PendingRetry { .. })
+    }
+
+    pub(crate) fn flush_pending_visibility(&mut self) {
+        if self.has_pending_visibility_report() {
+            self.report_visibility();
         }
     }
 
@@ -376,7 +399,7 @@ impl UiState {
 
     #[must_use]
     pub fn should_schedule_poll_timer(&self) -> bool {
-        if self.has_auto_dismissing_toast() {
+        if self.has_auto_dismissing_toast() || self.has_pending_visibility_report() {
             return true;
         }
         self.bridge.is_some() && (self.main_visible || self.popover_visible)
@@ -494,6 +517,16 @@ impl UiState {
         }
     }
 
+    fn should_drop_hidden_event(&self, ev: &BackendEvent) -> bool {
+        match ev {
+            BackendEvent::Connections(_)
+            | BackendEvent::LogsBatch(_)
+            | BackendEvent::DnsResults(_) => !self.main_visible,
+            BackendEvent::Traffic(_) => !self.main_visible && !self.popover_visible,
+            _ => false,
+        }
+    }
+
     pub fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
         let mut takeover_required = false;
@@ -505,6 +538,9 @@ impl UiState {
             }
         }
         for ev in events {
+            if self.should_drop_hidden_event(&ev) {
+                continue;
+            }
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_running_status =
                 matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
@@ -818,5 +854,121 @@ mod tests {
             }));
         assert!(live.sync_live_uptime_at(10_420));
         assert_eq!(live.app.uptime_secs, 420);
+    }
+
+    #[test]
+    fn hidden_ui_drops_in_flight_transient_telemetry_and_hibernating_traffic_but_keeps_control_events()
+     {
+        use crate::tray_logic::StatusBarPresentation;
+        use meowoo_model::{DnsResultEntry, LogEntry, TrafficSample};
+
+        let demo = AppState::demo_fixture(ThemePreference::Dark, true);
+        let sample_conns = demo.connections.clone();
+        let sample_logs: Vec<LogEntry> = demo.logs.iter().cloned().collect();
+        let sample_dns: Vec<DnsResultEntry> = demo.dns_results.clone();
+
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut ui = UiState::new(demo, Some(bridge));
+
+        ev_tx
+            .send(BackendEvent::Connections(sample_conns.clone()))
+            .expect("queue connections");
+        ev_tx
+            .send(BackendEvent::LogsBatch(sample_logs.clone()))
+            .expect("queue logs");
+        ev_tx
+            .send(BackendEvent::DnsResults(sample_dns.clone()))
+            .expect("queue dns");
+        ev_tx
+            .send(BackendEvent::Traffic(TrafficSample {
+                up: 180_000,
+                down: 4_500_000,
+                up_total: 10_000_000,
+                down_total: 50_000_000,
+            }))
+            .expect("queue traffic");
+
+        ui.on_main_window_closed();
+        assert!(!ui.drain_backend_events());
+        assert!(ui.app.connections.connections.is_empty());
+        assert_eq!(ui.app.connections.connections.capacity(), 0);
+        assert!(ui.app.logs.is_empty());
+        assert_eq!(ui.app.logs.capacity(), 0);
+        assert!(ui.app.dns_results.is_empty());
+        assert_eq!(ui.app.dns_results.capacity(), 0);
+        assert_eq!(ui.app.current_down_bps, 0);
+        assert_eq!(ui.app.current_up_bps, 0);
+        assert_eq!(
+            StatusBarPresentation::from_app(&ui.app),
+            StatusBarPresentation::Active {
+                up: "0B↑".into(),
+                down: "0B↓".into(),
+            }
+        );
+
+        let conflict = SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        };
+        ev_tx
+            .send(BackendEvent::SystemProxy(conflict.clone()))
+            .expect("queue sysproxy");
+        ev_tx
+            .send(BackendEvent::Toast(ToastNotice::new(
+                ToastLevel::Info,
+                "bg-notice",
+                None,
+                None,
+            )))
+            .expect("queue toast");
+        assert!(ui.drain_backend_events());
+        assert_eq!(ui.app.system_proxy, conflict);
+        assert_eq!(
+            ui.app.toast.as_ref().map(|t| t.title.as_str()),
+            Some("bg-notice")
+        );
+
+        ui.set_visibility(false, true);
+        ev_tx
+            .send(BackendEvent::Connections(sample_conns))
+            .expect("queue popover connections");
+        ev_tx
+            .send(BackendEvent::LogsBatch(sample_logs))
+            .expect("queue popover logs");
+        ev_tx
+            .send(BackendEvent::DnsResults(sample_dns))
+            .expect("queue popover dns");
+        ev_tx
+            .send(BackendEvent::Traffic(TrafficSample {
+                up: 256_000,
+                down: 8_388_608,
+                ..TrafficSample::default()
+            }))
+            .expect("queue popover traffic");
+        assert!(ui.drain_backend_events());
+        assert!(ui.app.connections.connections.is_empty());
+        assert!(ui.app.logs.is_empty());
+        assert!(ui.app.dns_results.is_empty());
+        assert_eq!(ui.app.current_down_bps, 8_388_608);
+        assert_eq!(ui.app.current_up_bps, 256_000);
+
+        ev_tx
+            .send(BackendEvent::Traffic(TrafficSample {
+                up: 512_000,
+                down: 9_000_000,
+                ..TrafficSample::default()
+            }))
+            .expect("queue late traffic");
+        ui.on_popover_hidden();
+        assert!(!ui.drain_backend_events());
+        assert_eq!(ui.app.current_down_bps, 0);
+        assert_eq!(ui.app.current_up_bps, 0);
     }
 }

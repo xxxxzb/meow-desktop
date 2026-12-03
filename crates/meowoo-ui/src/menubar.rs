@@ -143,7 +143,7 @@ enum TileVisualState {
 /// `fit_content_height()` tracks the active/inactive card height automatically).
 pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
     let dark = s.resolve_dark(cx.system_dark());
-    let p = Palette::of(dark);
+    let p = Palette::resolve(s.app.settings.color_theme, dark);
     flyout_card(s, p, FlyoutSurface::NativePopover)
 }
 
@@ -421,13 +421,22 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .child(
-                        el().size(28.0, 28.0)
+                    .child({
+                        let mut badge = el()
+                            .size(28.0, 28.0)
                             .radius(14.0)
-                            .fill(badge_bg)
                             .center()
-                            .child(icon(ic, 14.0).color(badge_fg)),
-                    )
+                            .child(icon(ic, 14.0).color(badge_fg));
+                        badge = if on && p.multi_pastel {
+                            badge.linear_gradient(
+                                std::f32::consts::FRAC_PI_2,
+                                [(0.0, p.accent_grad_start), (1.0, p.accent_grad_end)],
+                            )
+                        } else {
+                            badge.fill(badge_bg)
+                        };
+                        badge
+                    })
                     .child(switch_control_for(
                         format!("{key}-sw"),
                         on,
@@ -896,10 +905,55 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
             FlyoutSurface::NativePopover => p.pop.alpha(if p.dark { 0.82 } else { 0.80 }),
             FlyoutSurface::ScenePreview => p.pop,
         })
-        .border(1.0, p.line2)
-        .child(header)
-        .child(hero)
-        .child(tiles);
+        .border(1.0, p.line2);
+    if p.multi_pastel {
+        let a_side = if p.dark { 0.22 } else { 0.30 };
+        let a_mid = if p.dark { 0.16 } else { 0.24 };
+        card_el = card_el
+            .child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(136.0)
+                    .corners([14.0, 14.0, 0.0, 0.0])
+                    .radial_gradient(
+                        [0.14, 0.0],
+                        [180.0, 118.0],
+                        [
+                            (0.0, p.aura_stops[0].alpha(a_side)),
+                            (0.60, p.aura_stops[0].alpha(a_side * 0.30)),
+                            (1.0, p.aura_stops[0].alpha(0.0)),
+                        ],
+                    ),
+            )
+            .child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(136.0)
+                    .corners([14.0, 14.0, 0.0, 0.0])
+                    .radial_gradient(
+                        [0.52, 0.0],
+                        [165.0, 108.0],
+                        [
+                            (0.0, p.aura_stops[1].alpha(a_mid)),
+                            (0.60, p.aura_stops[1].alpha(a_mid * 0.28)),
+                            (1.0, p.aura_stops[1].alpha(0.0)),
+                        ],
+                    ),
+            )
+            .child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(136.0)
+                    .corners([14.0, 14.0, 0.0, 0.0])
+                    .radial_gradient(
+                        [0.90, 0.0],
+                        [180.0, 118.0],
+                        [
+                            (0.0, p.aura_stops[2].alpha(a_side)),
+                            (0.60, p.aura_stops[2].alpha(a_side * 0.30)),
+                            (1.0, p.aura_stops[2].alpha(0.0)),
+                        ],
+                    ),
+            );
+    }
+    card_el = card_el.child(header).child(hero).child(tiles);
     if let Some(banner) = takeover_banner {
         card_el = card_el.child(banner);
     }

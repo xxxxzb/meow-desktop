@@ -32,10 +32,11 @@ Preconditions:
 1. **Assert main toolbar has no legacy preview toggle.** Run:
    - `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature menubar --scene overview --label overview-no-toggle`
    - `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh assert-key "target/verify-proof/$RUN_ID/menubar/overview-no-toggle.tree.json" --present page-Overview --present tb-theme --absent tb-menubar-toggle --absent menubar-flyout`
-2. **Capture active, light, and off states.** Run:
+2. **Capture active, light, multi-pastel, and off states.** Run:
    - `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label menubar-dark --crop menubar-flyout`
    - `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-light --label menubar-light --crop menubar-flyout`
    - `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar-off --label menubar-off --crop menubar-flyout`
+   - Multi-pastel menubar presets (dark & light): drive `--scene menubar-aurora`, `--scene menubar-aurora-light`, `--scene menubar-cloud-iris`, `--scene menubar-cloud-iris-light`, `--scene menubar-pastel-porcelain`, and `--scene menubar-pastel-porcelain-light` with `--crop menubar-flyout` and visually inspect every PNG.
 3. **Assert flyout keys.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh assert-key "target/verify-proof/$RUN_ID/menubar/menubar-dark.tree.json" --present menubar-flyout --present mb-sysproxy-sw --present mb-tun-sw --present mb-mode-rule --present mb-open-main --present mb-quit`.
 4. **Switch outbound mode and optimistically toggle system proxy inside flyout.**
    - Write `/tmp/meowoo-verify-$RUN_ID/mb-global.json` containing `[{"t": 0.1, "type": "tap", "key": "mb-mode-global"}, {"t": 0.35, "type": "mark", "name": "end"}]` and run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh drive --run-id "$RUN_ID" --feature menubar --scene menubar --label after-mode-global --crop menubar-flyout --script "/tmp/meowoo-verify-$RUN_ID/mb-global.json" --at mark:end`. Visually inspect `after-mode-global.png` vs `menubar-dark.png` to confirm `全局` becomes active.

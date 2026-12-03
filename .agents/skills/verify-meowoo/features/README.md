@@ -41,7 +41,7 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features (100% page & surface coverage)
 
-- [Navigation and theme](./navigation-and-theme.md) covers sidebar clicks, keyboard shortcuts (`Cmd+1`..`Cmd+7`, `Cmd+,`), dark/light theme toggling, and traffic-light clearance.
+- [Navigation and theme](./navigation-and-theme.md) covers sidebar clicks, keyboard shortcuts (`Cmd+1`..`Cmd+7`, `Cmd+,`), dark/light mode toggling (`tb-theme`), topbar color-theme popover (`tb-theme-preset`, `theme-popover`, `theme-preset-*`), multi-pastel theme scenes (`overview-aurora*`, `overview-cloud-iris*`, `overview-pastel-porcelain*`), and traffic-light clearance.
 - [Proxies and subscriptions](./proxies-and-subscriptions.md) covers empty-state onboarding, inline URL validation, clipboard paste, local file import, and no-match filter reset.
 - [Connections and drawer](./connections-and-drawer.md) covers connection filtering, opening the inspector drawer on a connection row, and dismissing it with `Escape`.
 - [Rules](./rules.md) covers target chip filtering, rule search, toggle/reorder controls, rule provider refresh, and add-rule entry.

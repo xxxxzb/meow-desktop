@@ -9,8 +9,8 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, sans};
 use crate::widgets::{
-    app_avatar, button_ghost, card, country_badge_box, pill, progress_bar_fluid, seg_container,
-    seg_item,
+    app_avatar, button_ghost, card, country_badge_box, pill, progress_bar_fluid_colored,
+    seg_container, seg_item,
 };
 
 pub fn view(s: &UiState, p: Palette) -> El {
@@ -66,6 +66,18 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ],
     );
 
+    let dl_legend_dash = if p.multi_pastel {
+        el().size(12.0, 2.5).radius(1.25).linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [
+                (0.0, p.chart_stops[0]),
+                (0.5, p.chart_stops[1]),
+                (1.0, p.chart_stops[2]),
+            ],
+        )
+    } else {
+        el().size(8.0, 2.0).radius(1.0).fill(p.accent)
+    };
     let legend = row()
         .items_center()
         .gap(14.0)
@@ -73,7 +85,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
             row()
                 .items_center()
                 .gap(6.0)
-                .child(el().size(8.0, 2.0).radius(1.0).fill(p.accent))
+                .child(dl_legend_dash)
                 .child(text("下载").font(sans(11.0, 400.0)).color(p.ink3)),
         )
         .child(
@@ -459,7 +471,9 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
         ]
     } else {
         hits.into_iter()
-            .map(|h| {
+            .enumerate()
+            .map(|(idx, h)| {
+                let bar_color = p.rule_hit_bar_color(&h.policy, h.muted, idx);
                 col()
                     .w_full()
                     .gap(6.0)
@@ -490,7 +504,11 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                                 ),
                             ),
                     )
-                    .child(progress_bar_fluid(h.pct as f32 / 100.0, h.muted, p))
+                    .child(progress_bar_fluid_colored(
+                        h.pct as f32 / 100.0,
+                        bar_color,
+                        p,
+                    ))
             })
             .collect()
     };

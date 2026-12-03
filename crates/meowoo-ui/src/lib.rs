@@ -21,9 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meowoo_model::{
-    AppState, AppUpdateFailureStage, AppUpdateStatus, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT,
-    Page, Port, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyConflictKind,
-    SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, UiCommand,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, ManualUpdateReason,
+    PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter,
+    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
+    UiCommand,
 };
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker,
@@ -58,6 +59,60 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
+    }),
+    ("overview-aurora", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            ColorTheme::AuroraMist,
+            false,
+        )
+    }),
+    ("overview-aurora-light", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            ColorTheme::AuroraMist,
+            false,
+        )
+    }),
+    ("overview-cloud-iris", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            ColorTheme::CloudIris,
+            false,
+        )
+    }),
+    ("overview-cloud-iris-light", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            ColorTheme::CloudIris,
+            false,
+        )
+    }),
+    ("overview-pastel-porcelain", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            ColorTheme::PastelPorcelain,
+            false,
+        )
+    }),
+    ("overview-pastel-porcelain-light", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            ColorTheme::PastelPorcelain,
+            false,
+        )
     }),
     ("proxies", |s| {
         load_scene(s, Page::Proxies, ThemePreference::Dark, false)
@@ -248,6 +303,60 @@ static SCENES: &[SceneSpec] = &[
         load_scene(s, Page::Overview, ThemePreference::Light, false);
         s.menubar_only = true;
     }),
+    ("menubar-aurora", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            ColorTheme::AuroraMist,
+            true,
+        )
+    }),
+    ("menubar-aurora-light", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            ColorTheme::AuroraMist,
+            true,
+        )
+    }),
+    ("menubar-cloud-iris", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            ColorTheme::CloudIris,
+            true,
+        )
+    }),
+    ("menubar-cloud-iris-light", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            ColorTheme::CloudIris,
+            true,
+        )
+    }),
+    ("menubar-pastel-porcelain", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Dark,
+            ColorTheme::PastelPorcelain,
+            true,
+        )
+    }),
+    ("menubar-pastel-porcelain-light", |s| {
+        load_color_scene(
+            s,
+            Page::Overview,
+            ThemePreference::Light,
+            ColorTheme::PastelPorcelain,
+            true,
+        )
+    }),
     ("menubar-off", |s| {
         load_scene(s, Page::Overview, ThemePreference::Dark, false);
         s.app.system_proxy = SystemProxyState::Off;
@@ -321,8 +430,22 @@ fn load_app_update_scene(
 fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: bool) {
     s.app = AppState::demo_fixture(theme, dns_caps);
     s.app.page = page;
+    s.menubar_only = false;
+    s.theme_popover_open = false;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
+}
+
+fn load_color_scene(
+    s: &mut UiState,
+    page: Page,
+    theme: ThemePreference,
+    color_theme: ColorTheme,
+    menubar_only: bool,
+) {
+    load_scene(s, page, theme, false);
+    s.app.settings.color_theme = color_theme;
+    s.menubar_only = menubar_only;
 }
 
 fn load_sysproxy_conflict_scene(
@@ -811,6 +934,10 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     if matches!(ev.key, Key::Escape) {
+        if s.theme_popover_open {
+            s.theme_popover_open = false;
+            return true;
+        }
         if s.app.sysproxy_takeover.is_some() {
             s.dismiss_sysproxy_takeover();
             return true;

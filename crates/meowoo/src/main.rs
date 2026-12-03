@@ -83,7 +83,9 @@ fn main() {
     initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();
 
     if !live_headless && std::env::var_os("MEOWOO_DEMO").is_some() {
+        let color_theme = initial_state.settings.color_theme;
         initial_state = AppState::demo_fixture(initial_state.settings.theme, false);
+        initial_state.settings.color_theme = color_theme;
         run_app(initial_state, None, launch_mode);
         return;
     }

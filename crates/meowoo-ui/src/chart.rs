@@ -3,9 +3,9 @@
 use meowoo_model::format::format_rate;
 use rune::{El, LineCap, Path, Shape, canvas, col, el, row, text};
 
-use crate::theme::{Palette, mono};
+use crate::theme::{Palette, mono, sample_tri_gradient};
 
-/// Full 176pt Overview real-time traffic chart (download Mauve curve + area + upload Sapphire curve + grid + axis labels).
+/// Full 176pt Overview real-time traffic chart (download curve + translucent area + upload curve + grid + axis labels).
 pub fn traffic_chart(down: &[u64], up: &[u64], p: Palette) -> El {
     let n = down.len().max(2);
     let max_val = down
@@ -50,39 +50,72 @@ pub fn traffic_chart(down: &[u64], up: &[u64], p: Palette) -> El {
         shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
     }
 
-    // Smooth vertical top-to-bottom linear fade under the download curve via flat-cut slices.
-    let curve_d = smooth_path(&down_pts);
     let dense_down = sample_smooth_pts(&down_pts, 4);
     let baseline = vb_h - pad_bot;
     let y_min = dense_down.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-    let slices = 16usize;
-    let slice_alpha = if p.dark { 0.009 } else { 0.015 };
-    for s in 1..=slices {
-        let t = s as f32 / slices as f32;
-        let y_cut = y_min + t * (baseline - y_min);
-        let band = horizontal_fade_band(&dense_down, y_cut);
-        shape = shape.fill_path(&band, p.accent_fill.alpha(slice_alpha));
+
+    if p.multi_pastel {
+        // Multi-pastel themes: 3-stop horizontal gradient + smooth vertical fade under download curve.
+        shape = fill_tri_gradient_area(
+            shape,
+            &dense_down,
+            vb_w,
+            y_min,
+            baseline,
+            p.chart_stops,
+            28,
+            14,
+            if p.dark { 0.020 } else { 0.022 },
+        );
+
+        // Subtle translucent mint/sage wash under upload curve.
+        let dense_up = sample_smooth_pts(&up_pts, 3);
+        shape = shape.fill_path(
+            &horizontal_fade_band(&dense_up, baseline),
+            p.up.alpha(if p.dark { 0.07 } else { 0.08 }),
+        );
+
+        // Upload curve (mint teal / sea-salt mint / sage green).
+        let curve_u = smooth_path(&up_pts);
+        shape = shape.stroke_path(&curve_u, 1.35, LineCap::Round, p.up.alpha(0.92));
+
+        // Segmented 3-stop horizontal gradient download curve.
+        shape = stroke_tri_gradient_curve(shape, &dense_down, vb_w, 1.9, p.chart_stops);
+    } else {
+        // Default Catppuccin: single-color Mauve vertical fade + curve.
+        let curve_d = smooth_path(&down_pts);
+        let slices = 16usize;
+        let slice_alpha = if p.dark { 0.009 } else { 0.015 };
+        for s in 1..=slices {
+            let t = s as f32 / slices as f32;
+            let y_cut = y_min + t * (baseline - y_min);
+            let band = horizontal_fade_band(&dense_down, y_cut);
+            shape = shape.fill_path(&band, p.accent_fill.alpha(slice_alpha));
+        }
+
+        let curve_u = smooth_path(&up_pts);
+        shape = shape.stroke_path(&curve_u, 1.3, LineCap::Round, p.up.alpha(0.9));
+        shape = shape.stroke_path(&curve_d, 1.8, LineCap::Round, p.accent_fill);
     }
-
-    // Upload curve (Catppuccin Sapphire)
-    let curve_u = smooth_path(&up_pts);
-    shape = shape.stroke_path(&curve_u, 1.3, LineCap::Round, p.up.alpha(0.9));
-
-    // Download curve (Catppuccin Mauve)
-    shape = shape.stroke_path(&curve_d, 1.8, LineCap::Round, p.accent_fill);
 
     // Active endpoint marker + vertical hairline
     if let Some(&last) = down_pts.last() {
+        let (dot_core, dot_halo, hairline) = if p.multi_pastel {
+            let end_c = p.chart_stops[2];
+            (end_c, end_c.alpha(0.24), end_c.alpha(0.35))
+        } else {
+            (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35))
+        };
         shape = shape.line(
             [last[0], last[1]],
             [last[0], vb_h - pad_bot],
             1.0,
             LineCap::Butt,
-            p.accent.alpha(0.35),
+            hairline,
         );
         shape = shape
-            .fill(circle_poly(last, 6.5, 16), p.accent.alpha(0.18))
-            .fill(circle_poly(last, 3.2, 16), p.accent_2);
+            .fill(circle_poly(last, 6.5, 16), dot_halo)
+            .fill(circle_poly(last, 3.2, 16), dot_core);
     }
 
     let axis_labels: Vec<El> = (0..=3)
@@ -159,21 +192,96 @@ pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
     let baseline = vb_h - 1.0;
     let y_min = dense_d.iter().map(|pt| pt[1]).fold(baseline, f32::min);
     let mut shape = Shape::new().view_box(vb_w, vb_h);
-    let slices = 8usize;
-    let slice_alpha = if p.dark { 0.015 } else { 0.026 };
-    for s in 1..=slices {
-        let t = s as f32 / slices as f32;
-        let y_cut = y_min + t * (baseline - y_min);
-        shape = shape.fill_path(
-            &horizontal_fade_band(&dense_d, y_cut),
-            p.accent_fill.alpha(slice_alpha),
+
+    if p.multi_pastel {
+        shape = fill_tri_gradient_area(
+            shape,
+            &dense_d,
+            vb_w,
+            y_min,
+            baseline,
+            p.chart_stops,
+            18,
+            8,
+            if p.dark { 0.032 } else { 0.036 },
         );
+        shape = shape.stroke_path(&smooth_path(&u_pts), 1.15, LineCap::Round, p.up.alpha(0.88));
+        shape = stroke_tri_gradient_curve(shape, &dense_d, vb_w, 1.6, p.chart_stops);
+    } else {
+        let slices = 8usize;
+        let slice_alpha = if p.dark { 0.015 } else { 0.026 };
+        for s in 1..=slices {
+            let t = s as f32 / slices as f32;
+            let y_cut = y_min + t * (baseline - y_min);
+            shape = shape.fill_path(
+                &horizontal_fade_band(&dense_d, y_cut),
+                p.accent_fill.alpha(slice_alpha),
+            );
+        }
+        shape = shape
+            .stroke_path(&smooth_path(&u_pts), 1.1, LineCap::Round, p.up.alpha(0.8))
+            .stroke_path(&smooth_path(&d_pts), 1.5, LineCap::Round, p.accent_fill);
     }
-    shape = shape
-        .stroke_path(&smooth_path(&u_pts), 1.1, LineCap::Round, p.up.alpha(0.8))
-        .stroke_path(&smooth_path(&d_pts), 1.5, LineCap::Round, p.accent_fill);
 
     el().w_full().h(34.0).child(canvas(shape).w_full().h_full())
+}
+
+/// Fills a 2D gradient area under `dense_pts`: 3-stop horizontal pastel sweep combined with a
+/// smooth top-to-bottom vertical alpha fade down to `baseline`.
+#[allow(clippy::too_many_arguments)]
+fn fill_tri_gradient_area(
+    mut shape: Shape,
+    dense_pts: &[[f32; 2]],
+    vb_w: f32,
+    y_min: f32,
+    baseline: f32,
+    stops: [rune::Color; 3],
+    columns: usize,
+    v_slices: usize,
+    slice_alpha: f32,
+) -> Shape {
+    let total_segs = dense_pts.len().saturating_sub(1);
+    if total_segs == 0 || columns == 0 || v_slices == 0 {
+        return shape;
+    }
+    let cols = columns.min(total_segs);
+    for c in 0..cols {
+        let start = (c * total_segs) / cols;
+        let end = ((c + 1) * total_segs) / cols;
+        if end <= start {
+            continue;
+        }
+        let sub = &dense_pts[start..=end];
+        let mid_x = (sub[0][0] + sub[sub.len() - 1][0]) * 0.5;
+        let t = (mid_x / vb_w.max(1.0)).clamp(0.0, 1.0);
+        let col_color = sample_tri_gradient(stops, t).alpha(slice_alpha);
+        for s in 1..=v_slices {
+            let v_t = s as f32 / v_slices as f32;
+            let y_cut = y_min + v_t * (baseline - y_min);
+            let band = horizontal_fade_band(sub, y_cut);
+            shape = shape.fill_path(&band, col_color);
+        }
+    }
+    shape
+}
+
+/// Strokes a densely sampled polyline with a smooth 3-stop horizontal color sweep.
+fn stroke_tri_gradient_curve(
+    mut shape: Shape,
+    dense_pts: &[[f32; 2]],
+    vb_w: f32,
+    width: f32,
+    stops: [rune::Color; 3],
+) -> Shape {
+    let inv_w = 1.0 / vb_w.max(1.0);
+    for seg in dense_pts.windows(2) {
+        let p0 = seg[0];
+        let p1 = seg[1];
+        let t = ((p0[0] + p1[0]) * 0.5 * inv_w).clamp(0.0, 1.0);
+        let c = sample_tri_gradient(stops, t);
+        shape = shape.line(p0, p1, width, LineCap::Round, c);
+    }
+    shape
 }
 
 fn smooth_path(pts: &[[f32; 2]]) -> Path {

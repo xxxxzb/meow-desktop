@@ -11,6 +11,23 @@ pub const R_SM: f32 = 6.0;
 pub const R_MD: f32 = 10.0;
 pub const R_LG: f32 = 14.0;
 
+/// Soft-clip edge fade widths (in points) for scrollable list viewports.
+pub const LIST_FADE_TOP: f32 = 8.0;
+pub const LIST_FADE_BOTTOM: f32 = 10.0;
+
+/// Semantic critically damped (`bounce = 0.0`) motion springs tuned for macOS utility UI:
+/// crisp response, smooth velocity-preserving retargeting, zero overshoot, and zero idle redraws.
+pub mod motion {
+    use rune::Spring;
+
+    /// Small interactive controls answering a click: segmented pills, switches, and active fills.
+    pub const CONTROL: Spring = Spring::new(0.22, 0.0);
+    /// Active navigation indicator bar gliding smoothly between sidebar items.
+    pub const INDICATOR: Spring = Spring::new(0.24, 0.0);
+    /// Restrained surface/panel motion (drawer and panel-scale transitions).
+    pub const SURFACE: Spring = Spring::new(0.26, 0.0);
+}
+
 /// Official Catppuccin Mocha 26-color palette (sRGB bytes).
 #[allow(dead_code)]
 mod mocha {
@@ -983,5 +1000,29 @@ mod tests {
             shadow.color.b >= shadow.color.r,
             "latte card shadow should stay cool/neutral Catppuccin Text-tinted"
         );
+    }
+
+    #[test]
+    fn semantic_motion_springs_are_critically_damped_and_crisp() {
+        for (name, spring) in [
+            ("CONTROL", motion::CONTROL),
+            ("INDICATOR", motion::INDICATOR),
+            ("SURFACE", motion::SURFACE),
+        ] {
+            assert_eq!(
+                spring.bounce, 0.0,
+                "{name} spring must be critically damped (zero overshoot)"
+            );
+            assert!(
+                (spring.zeta() - 1.0).abs() < 1e-5,
+                "{name} spring damping ratio zeta={} must equal 1.0",
+                spring.zeta()
+            );
+            assert!(
+                spring.duration > 0.10 && spring.duration <= 0.35,
+                "{name} spring duration={}s should remain crisp for desktop controls",
+                spring.duration
+            );
+        }
     }
 }

@@ -17,6 +17,13 @@ use crate::widgets::{
     seg_container, seg_item_for, switch_control_for,
 };
 
+/// Backdrop material for the native macOS floating menubar popover.
+///
+/// Rune resolves `SystemMaterial::Glass` to `NSGlassEffectView` on macOS 26+ and falls back
+/// automatically to `SystemMaterial::Popover` (`NSVisualEffectView`) on earlier macOS versions
+/// or under `RUNE_SYSTEM_MATERIAL=legacy`.
+pub(crate) const NATIVE_POPOVER_MATERIAL: SystemMaterial = SystemMaterial::Glass;
+
 /// Surface host for [`flyout_card`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlyoutSurface {
@@ -521,6 +528,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
     });
 
     let mode_seg = seg_container(
+        "menubar:mode-seg",
         p,
         vec![
             seg_item_for(
@@ -531,8 +539,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                 |st: &mut S| {
                     st.dispatch_command(UiCommand::SetMode(OutboundMode::Rule));
                 },
-            )
-            .grow(1.0),
+            ),
             seg_item_for(
                 "mb-mode-global",
                 "全局",
@@ -541,8 +548,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                 |st: &mut S| {
                     st.dispatch_command(UiCommand::SetMode(OutboundMode::Global));
                 },
-            )
-            .grow(1.0),
+            ),
             seg_item_for(
                 "mb-mode-direct",
                 "直连",
@@ -551,8 +557,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
                 |st: &mut S| {
                     st.dispatch_command(UiCommand::SetMode(OutboundMode::Direct));
                 },
-            )
-            .grow(1.0),
+            ),
         ],
     )
     .w_full();
@@ -886,8 +891,9 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         .padding(14.0)
         .gap(12.0)
         .radius(14.0)
+        .continuous_corners()
         .fill(match surface {
-            FlyoutSurface::NativePopover => p.pop.alpha(if p.dark { 0.86 } else { 0.84 }),
+            FlyoutSurface::NativePopover => p.pop.alpha(if p.dark { 0.82 } else { 0.80 }),
             FlyoutSurface::ScenePreview => p.pop,
         })
         .border(1.0, p.line2)
@@ -904,12 +910,14 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         .child(footer);
 
     match surface {
-        // Rune skips `.fill()` on a `SystemMaterial` element, so keep the vibrancy layer
-        // on the outer wrapper and composite the theme tint on `card_el` inside it.
+        // Rune skips `.fill()` on a `SystemMaterial` element, so keep `SystemMaterial::Glass`
+        // (with automatic pre-macOS 26 `Popover` fallback) on the outer shell and composite the
+        // theme tint on `card_el` inside it.
         FlyoutSurface::NativePopover => el()
+            .key("menubar-glass-shell")
             .w(FLYOUT_WIDTH)
             .radius(14.0)
-            .system_material(SystemMaterial::Popover)
+            .system_material(NATIVE_POPOVER_MATERIAL)
             .child(card_el),
         FlyoutSurface::ScenePreview => {
             card_el.shadow(18.0, 48.0, p.shadow_color(if p.dark { 0.65 } else { 0.24 }))

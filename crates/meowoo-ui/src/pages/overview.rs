@@ -46,6 +46,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let (tcp_count, udp_count) = s.app.tcp_udp_counts();
 
     let window_seg = seg_container(
+        "overview:window-seg",
         p,
         vec![
             seg_item(

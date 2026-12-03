@@ -4,7 +4,8 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 
 ## Sub-features
 
-- `conn-list-filters` filters active connections via `cx-all`, `cx-proxy`, `cx-direct`, and `cx-search`, while showing the live active count (`cx-active-count`) and table container (`conn-table-card` / `conn-table-header`).
+- `conn-list-filters` filters active connections via `cx-all`, `cx-proxy`, `cx-direct` (sliding `connections:filter-seg/seg-indicator`), and `cx-search`, while showing the live active count (`cx-active-count`) and table container (`conn-table-card` / `conn-table-header`).
+- `conn-list-clip-fade` bounds the connection rows inside `conn-list-scroll` with `El::clip_fade` top/bottom soft edge masks (plus inner breathing padding so first/last rows remain crisp) and applies soft edge fading to the detail drawer scroll body.
 - `conn-drawer-open` opens the detail drawer when clicking a connection row (such as `conn-c2`).
 - `conn-drawer-escape` closes the open detail drawer when pressing `Escape`.
 - `conn-card-clip` keeps `conn-table-header` and first/last hovered or selected rows clipped cleanly inside `conn-table-card`'s 1px rounded border and unclipped outer shadow in both dark (Mocha) and light (Latte) themes.

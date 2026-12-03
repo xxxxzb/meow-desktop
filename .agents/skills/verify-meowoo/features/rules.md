@@ -5,6 +5,7 @@ Rules let a user inspect routing rules and rule providers, filter rules by targe
 ## Sub-features
 
 - `rules-filter-chip` filters the rule table by clicking target chips (`rule-chip-all`, `rule-chip-DIRECT`, `rule-chip-OpenAI`, `rule-chip-REJECT`, `rule-chip-节点选择`, etc.).
+- `rules-list-clip-fade` bounds the rule rows inside `rule-list-scroll` with `El::clip_fade` top/bottom soft edge masks and inner padding so rows glide cleanly under the table header without hard clipping.
 - `rules-search` narrows displayed rules via `rule-search` (or `Cmd+F`).
 - `rules-toggle-and-reorder` toggles rule enabled state (`rule-sw-0`, `rule-sw-1`, ...) and moves rule priority (`rule-up-0`, `rule-up-1`, ...).
 - `rules-provider-refresh` refreshes all rule providers (`rp-refresh-all`) or an individual provider (`rp-ref-openai`, `rp-ref-streaming`, etc.).

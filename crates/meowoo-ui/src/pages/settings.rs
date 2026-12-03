@@ -607,6 +607,7 @@ fn apply_port(st: &mut UiState) {
 
 fn dns_section(s: &UiState, p: Palette) -> El {
     let mode_seg = seg_container(
+        "settings:dns-mode-seg",
         p,
         vec![
             seg_item(
@@ -841,6 +842,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
     };
 
     let mut core_actions = row().items_center().gap(8.0).child(seg_container(
+        "settings:update-channel-seg",
         p,
         vec![
             seg_item(
@@ -890,6 +892,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
     }
 
     let lv_seg = seg_container(
+        "settings:log-level-seg",
         p,
         vec![
             seg_item(

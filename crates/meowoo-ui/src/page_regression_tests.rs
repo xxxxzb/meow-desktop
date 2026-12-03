@@ -13,9 +13,10 @@ use meowoo_model::{
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
     UiCommand, UpdateChannel,
 };
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial};
 
 use crate::menubar::{self, PopoverEvent, PopoverState};
+use crate::theme::SIDEBAR_WIDTH;
 use crate::{UiBridge, UiState, on_key, on_popover_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
@@ -1207,7 +1208,7 @@ fn table_cards_separate_outer_shadow_and_1px_border_from_inner_clipped_content()
         (Page::Connections, "conn-table-card", "conn-table-header"),
         (Page::Rules, "rule-table-card", "rule-table-header"),
         (Page::Dns, "dns-table-card", "dns-table-header"),
-        (Page::Logs, "log-table-card", "log-1"),
+        (Page::Logs, "log-table-card", "log-list-scroll"),
     ];
 
     for theme in themes {
@@ -1251,7 +1252,7 @@ fn table_cards_separate_outer_shadow_and_1px_border_from_inner_clipped_content()
                     cx + cw
                 );
 
-                // Verify the two-layer structure: card outer -> dedicated inner clip container -> header/row.
+                // Verify the two-layer structure: card outer -> dedicated inner clip container -> header/scroll.
                 let elements = rt.elements();
                 let card_idx = elements
                     .iter()
@@ -1283,8 +1284,30 @@ fn table_cards_separate_outer_shadow_and_1px_border_from_inner_clipped_content()
                     );
                 }
 
-                // For Connections, verify the selected last row stays strictly above the bottom 1px border.
+                // For Logs, confirm the first log row stays inset horizontally and inside the 1px frame.
+                if page == Page::Logs {
+                    let ([lx, ly, lw, _lh], _) =
+                        rt.presented("log-1").expect("log-1 presented in Logs");
+                    assert!(
+                        (lx - (cx + 1.0)).abs() <= 0.5
+                            && ((lx + lw) - (cx + cw - 1.0)).abs() <= 0.5
+                            && ly >= cy + 1.0 - 0.5,
+                        "Logs {theme:?} {size:?}: log-1 [{lx}, {ly}, {lw}] must remain inside 1pt card frame [{cx}, {cy}, {cw}, {ch}]"
+                    );
+                }
+
+                // For Connections, verify the scroll viewport ends 1pt above the card bottom and
+                // the selected last row stays strictly inside the 1px border frame.
                 if page == Page::Connections {
+                    let ([_sx, sy, _sw, sh], _) = rt
+                        .presented("conn-list-scroll")
+                        .expect("conn-list-scroll presented");
+                    assert!(
+                        ((sy + sh) - (cy + ch - 1.0)).abs() <= 0.5,
+                        "{page:?} {theme:?} {size:?}: conn-list-scroll bottom ({}) must sit 1pt above {card_key} bottom ({})",
+                        sy + sh,
+                        cy + ch
+                    );
                     let last_id = rt
                         .state
                         .app
@@ -1295,17 +1318,409 @@ fn table_cards_separate_outer_shadow_and_1px_border_from_inner_clipped_content()
                         .id
                         .clone();
                     let last_key = format!("conn-{last_id}");
-                    let ([_lx, ly, _lw, lh], _) = rt
+                    let ([lx, ly, lw, lh], _) = rt
                         .presented(&last_key)
                         .unwrap_or_else(|| panic!("missing {last_key}"));
                     assert!(
-                        ((ly + lh) - (cy + ch - 1.0)).abs() <= 0.5,
-                        "{page:?} {theme:?} {size:?}: last row bottom ({}) must sit 1pt above {card_key} bottom ({})",
-                        ly + lh,
-                        cy + ch
+                        (lx - (cx + 1.0)).abs() <= 0.5
+                            && ((lx + lw) - (cx + cw - 1.0)).abs() <= 0.5
+                            && ly + lh <= cy + ch - 1.0 + 0.5,
+                        "{page:?} {theme:?} {size:?}: selected last row [{lx}, {ly}, {lw}, {lh}] must remain inside 1pt frame of {card_key} [{cx}, {cy}, {cw}, {ch}]"
                     );
                 }
             }
         }
     }
+}
+
+fn rect_max_delta(a: [f32; 4], b: [f32; 4]) -> f32 {
+    (0..4).map(|k| (a[k] - b[k]).abs()).fold(0.0_f32, f32::max)
+}
+
+fn find_rect_by_suffix<S: 'static>(rt: &Runtime<S>, suffix: &str) -> Option<([f32; 4], bool)> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.path.ends_with(suffix))
+        .map(|e| (e.rect, e.moving))
+}
+
+#[test]
+fn sidebar_indicator_flies_smoothly_on_rapid_page_clicks_and_settles_at_rest() {
+    let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
+    let (start_rect, start_moving) = find_rect_by_suffix(&rt, "/nav-Overview/nav-active-indicator")
+        .expect("initial sidebar indicator on nav-Overview");
+    assert!(!start_moving, "initial frame must be settled");
+    assert!((start_rect[2] - 2.5).abs() < 0.5 && (start_rect[3] - 16.0).abs() < 0.5);
+
+    // Rapidly interrupt page switches mid-flight: Overview -> Proxies -> Settings -> Connections.
+    let mut last_rect = start_rect;
+    let mut saw_mid_flight = false;
+    let mut max_step = 0.0_f32;
+    for (target_key, suffix, step_frames) in [
+        ("nav-Proxies", "/nav-Proxies/nav-active-indicator", 6usize),
+        ("nav-Settings", "/nav-Settings/nav-active-indicator", 6usize),
+        (
+            "nav-Connections",
+            "/nav-Connections/nav-active-indicator",
+            120usize,
+        ),
+    ] {
+        let (x, y) = rt.find(target_key).expect("sidebar nav target present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for f in 0..step_frames {
+            rt.frame(1.0 / 120.0);
+            let (rect, moving) = find_rect_by_suffix(&rt, suffix)
+                .unwrap_or_else(|| panic!("expected {suffix} on frame {f}"));
+            max_step = max_step.max(rect_max_delta(rect, last_rect));
+            assert!(
+                rect[0] >= 0.0 && rect[0] + rect[2] <= SIDEBAR_WIDTH,
+                "sidebar indicator overflowed sidebar horizontally: {rect:?}"
+            );
+            saw_mid_flight |= moving;
+            last_rect = rect;
+        }
+    }
+
+    assert!(
+        saw_mid_flight,
+        "sidebar indicator must animate via El::matched during page transitions"
+    );
+    assert!(
+        max_step < 24.0,
+        "sidebar indicator jumped abruptly during rapid retargeting: max_step={max_step:.2}pt"
+    );
+
+    let (nav_conn_rect, _) = rt
+        .presented("nav-Connections")
+        .expect("nav-Connections presented");
+    let (final_rect, final_moving) =
+        find_rect_by_suffix(&rt, "/nav-Connections/nav-active-indicator")
+            .expect("final indicator on nav-Connections");
+    assert!(
+        !final_moving && !rt.animating,
+        "sidebar indicator must settle cleanly with zero residual animation"
+    );
+    assert!(
+        (final_rect[0] - nav_conn_rect[0]).abs() < 1.0
+            && (final_rect[1] - (nav_conn_rect[1] + 9.0)).abs() < 1.0,
+        "indicator did not land cleanly on nav-Connections: indicator={final_rect:?}, nav={nav_conn_rect:?}"
+    );
+}
+
+#[test]
+fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_scopes() {
+    // 1) Main window toolbar mode segmented control ("main:mode-seg").
+    let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
+    let (rule_rect, _) = rt.presented("tb-rule").expect("tb-rule presented");
+    let (direct_rect, _) = rt.presented("tb-direct").expect("tb-direct presented");
+    let min_x = rule_rect[0];
+    let max_right = direct_rect[0] + direct_rect[2];
+
+    let (mut last_pill, _) = find_rect_by_suffix(&rt, "/main:mode-seg/seg-indicator")
+        .expect("initial main seg-indicator on tb-rule");
+    let mut saw_moving = false;
+
+    for (target, frames) in [
+        ("tb-global", 6usize),
+        ("tb-direct", 6usize),
+        ("tb-rule", 6usize),
+        ("tb-direct", 120usize),
+    ] {
+        let (x, y) = rt.find(target).expect("toolbar mode target present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..frames {
+            rt.frame(1.0 / 120.0);
+            let (rect, moving) = find_rect_by_suffix(&rt, "/main:mode-seg/seg-indicator")
+                .expect("expected main seg-indicator while switching toolbar mode");
+            assert!(
+                rect[0] >= min_x - 0.5 && rect[0] + rect[2] <= max_right + 0.5,
+                "main seg-indicator overshot/overflowed segmented container: pill={rect:?}, bounds=[{min_x}, {max_right}]"
+            );
+            assert!(
+                rect_max_delta(rect, last_pill) < 20.0,
+                "main seg-indicator jumped during rapid click retarget: {last_pill:?} -> {rect:?}"
+            );
+            saw_moving |= moving;
+            last_pill = rect;
+        }
+    }
+    assert!(
+        saw_moving,
+        "main mode segmented indicator must animate smoothly"
+    );
+    assert!(
+        !rt.animating,
+        "main mode segmented control must reach zero-redraw rest state"
+    );
+    assert!(
+        (last_pill[0] - direct_rect[0]).abs() < 1.0,
+        "main seg-indicator did not land on tb-direct: pill={last_pill:?}, tb-direct={direct_rect:?}"
+    );
+
+    // 2) Menubar popover mode segmented control ("menubar:mode-seg") is independently scoped.
+    let app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut pop_rt = Runtime::new(
+        PopoverState::new(app, None),
+        menubar::popover_view,
+        (340.0, 800.0),
+        Env::new(true, 2.0),
+    );
+    pop_rt.frame(0.0);
+    let (mb_rule_rect, _) = pop_rt
+        .presented("mb-mode-rule")
+        .expect("mb-mode-rule presented");
+    let (mb_direct_rect, _) = pop_rt
+        .presented("mb-mode-direct")
+        .expect("mb-mode-direct presented");
+    let (mut pop_last, _) = find_rect_by_suffix(&pop_rt, "/menubar:mode-seg/seg-indicator")
+        .expect("initial popover seg-indicator on mb-mode-rule");
+    let mut pop_moving = false;
+
+    for (target, frames) in [("mb-mode-global", 6usize), ("mb-mode-direct", 120usize)] {
+        let (x, y) = pop_rt.find(target).expect("popover mode target present");
+        pop_rt.pointer_down(x, y);
+        pop_rt.pointer_up(x, y);
+        for _ in 0..frames {
+            pop_rt.frame(1.0 / 120.0);
+            let (rect, moving) = find_rect_by_suffix(&pop_rt, "/menubar:mode-seg/seg-indicator")
+                .expect("expected popover seg-indicator");
+            assert!(
+                rect[0] >= mb_rule_rect[0] - 0.5
+                    && rect[0] + rect[2] <= mb_direct_rect[0] + mb_direct_rect[2] + 0.5,
+                "popover seg-indicator overflowed container: {rect:?}"
+            );
+            assert!(
+                rect_max_delta(rect, pop_last) < 20.0,
+                "popover seg-indicator jumped during rapid retarget: {pop_last:?} -> {rect:?}"
+            );
+            pop_moving |= moving;
+            pop_last = rect;
+        }
+    }
+    assert!(
+        pop_moving,
+        "popover mode seg-indicator must animate smoothly"
+    );
+    assert!(
+        !pop_rt.animating,
+        "popover mode segmented control must settle cleanly at rest"
+    );
+    assert!(
+        (pop_last[0] - mb_direct_rect[0]).abs() < 1.0,
+        "popover seg-indicator did not land on mb-mode-direct: pill={pop_last:?}, target={mb_direct_rect:?}"
+    );
+}
+
+#[test]
+fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
+    let (mut rt, _cmd_rx) = make_runtime(Page::Settings);
+    let (track, _) = rt.presented("set-lan").expect("set-lan switch rendered");
+    let (initial_knob, _) =
+        find_rect_by_suffix(&rt, "/set-lan/knob").expect("set-lan knob rendered");
+    let knob_w = initial_knob[2];
+    let min_x = track[0] + 2.0;
+    let max_x = track[0] + track[2] - knob_w - 2.0;
+
+    let mut saw_mid_position = false;
+    let mut last_x = initial_knob[0];
+    // Rapidly toggle off -> on -> off -> on mid-flight, then let settle.
+    for frames in [5usize, 5usize, 120usize] {
+        let (cx, cy) = rt.find("set-lan").expect("set-lan hit target");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        for _ in 0..frames {
+            rt.frame(1.0 / 120.0);
+            let (knob, _) = find_rect_by_suffix(&rt, "/set-lan/knob").expect("knob mounted");
+            assert!(
+                knob[0] >= min_x - 0.5 && knob[0] <= max_x + 0.5,
+                "switch knob overshot track bounds: x={}, allowed=[{min_x}, {max_x}]",
+                knob[0]
+            );
+            assert!(
+                (knob[0] - last_x).abs() < 6.0,
+                "switch knob jumped unexpectedly: {last_x} -> {}",
+                knob[0]
+            );
+            if knob[0] > min_x + 1.0 && knob[0] < max_x - 1.0 {
+                saw_mid_position = true;
+            }
+            last_x = knob[0];
+        }
+    }
+
+    assert!(
+        saw_mid_position,
+        "switch knob should pass smoothly through intermediate positions"
+    );
+    assert!(
+        !rt.animating,
+        "switch animation must settle to zero-redraw rest state"
+    );
+    // Odd number of toggles from initial false -> true: lands on right side.
+    assert!(
+        (last_x - max_x).abs() < 1.0,
+        "switch knob did not land on right edge after 3 toggles: x={last_x}, max_x={max_x}"
+    );
+}
+
+#[test]
+fn menubar_uses_glass_material_natively_and_preserves_dual_theme_scene_preview() {
+    assert_eq!(
+        menubar::NATIVE_POPOVER_MATERIAL,
+        SystemMaterial::Glass,
+        "native macOS popover must opt into SystemMaterial::Glass (with automatic legacy Popover fallback)"
+    );
+
+    // Native popover mounts the SystemMaterial::Glass wrapper around menubar-flyout.
+    let app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut native_rt = Runtime::new(
+        PopoverState::new(app, None),
+        menubar::popover_view,
+        (340.0, 800.0),
+        Env::new(true, 2.0),
+    );
+    native_rt.frame(0.0);
+    assert!(
+        native_rt.find("menubar-glass-shell").is_some(),
+        "NativePopover must mount menubar-glass-shell"
+    );
+    assert!(native_rt.find("menubar-flyout").is_some());
+    assert!(!native_rt.animating);
+
+    // ScenePreview renders opaque dual-theme card without native glass shell.
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let mut state = UiState::new(AppState::demo_fixture(theme, false), None);
+        state.menubar_only = true;
+        let mut preview_rt = Runtime::new(state, shell::view, (480.0, 820.0), Env::new(dark, 2.0));
+        preview_rt.frame(0.0);
+        assert!(
+            preview_rt.find("menubar-glass-shell").is_none(),
+            "ScenePreview must keep opaque fallback without native glass shell"
+        );
+        assert!(preview_rt.find("menubar-flyout").is_some());
+        assert!(!preview_rt.animating);
+    }
+}
+
+#[test]
+fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
+    for (page, page_key, scroll_key, first_row_key) in [
+        (
+            Page::Connections,
+            "page-Connections",
+            "conn-list-scroll",
+            "conn-c2",
+        ),
+        (Page::Logs, "page-Logs", "log-list-scroll", "log-1"),
+        (Page::Rules, "page-Rules", "rule-list-scroll", "rule-0"),
+    ] {
+        for size in [(1280.0, 820.0), (960.0, 640.0)] {
+            let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+            app.page = page;
+            // Expand lists so wheel scrolling actually exercises overflow across all three pages.
+            if page == Page::Connections {
+                let template = app.connections.connections[0].clone();
+                for idx in 0..24 {
+                    let mut extra = template.clone();
+                    extra.id = format!("extra-conn-{idx}");
+                    app.connections.connections.push(extra);
+                }
+            } else if page == Page::Logs {
+                let template = app.logs[0].clone();
+                for idx in 100..135 {
+                    let mut extra = template.clone();
+                    extra.id = idx;
+                    app.logs.push_back(extra);
+                }
+            } else if page == Page::Rules {
+                app.add_rule_open = size == (960.0, 640.0);
+            }
+
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+
+            // Page root fits strictly within the viewport with zero outer scroll overflow
+            // (preventing nested vertical scroll trapping in Rune).
+            let ([_px, py, _pw, ph], _) = rt
+                .presented(page_key)
+                .unwrap_or_else(|| panic!("{page:?} at {size:?}: missing {page_key}"));
+            assert!(
+                py + ph <= size.1 + 1.0,
+                "{page:?} at {size:?}: {page_key} overflowed viewport (bottom={}, viewport_h={})",
+                py + ph,
+                size.1
+            );
+
+            let ([sx, sy, sw, sh], _) = rt
+                .presented(scroll_key)
+                .unwrap_or_else(|| panic!("{page:?} at {size:?}: missing {scroll_key}"));
+            assert!(
+                sw > 400.0 && sh >= 120.0 && sy + sh <= size.1 + 1.0,
+                "{page:?} at {size:?}: {scroll_key} out of bounds rect=[{sx}, {sy}, {sw}, {sh}]"
+            );
+            let before_y = rt
+                .presented(first_row_key)
+                .unwrap_or_else(|| panic!("{page:?} at {size:?}: missing {first_row_key}"))
+                .0[1];
+            assert!(
+                !rt.animating,
+                "{page:?} at {size:?}: static list must settle with zero idle animation"
+            );
+
+            // Wheel scroll inside the bounded list viewport moves rows smoothly without trapping.
+            rt.wheel(sx + sw * 0.5, sy + sh * 0.5, -180.0);
+            for _ in 0..45 {
+                rt.frame(1.0 / 60.0);
+            }
+            let after_y = rt
+                .presented(first_row_key)
+                .map(|(r, _)| r[1])
+                .unwrap_or(-1000.0);
+            assert!(
+                after_y < before_y - 20.0,
+                "{page:?} at {size:?}: wheel scroll did not advance {scroll_key} (before_y={before_y}, after_y={after_y})"
+            );
+
+            // Empty filtered state renders cleanly with zero layout overflow.
+            rt.update(|s, _| match page {
+                Page::Connections => s.app.conn_search = "__no_match_xyz__".into(),
+                Page::Logs => s.app.log_search = "__no_match_xyz__".into(),
+                Page::Rules => s.app.rule_search = "__no_match_xyz__".into(),
+                _ => {}
+            });
+            rt.frame(1.0 / 60.0);
+            if page == Page::Rules {
+                assert!(
+                    rt.find("rule-empty-state").is_some(),
+                    "Rules page must show rule-empty-state when filter matches 0 rows"
+                );
+            }
+        }
+    }
+
+    // Connections detail drawer mounts its keyed clip_fade scroll body cleanly.
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Connections;
+    app.selected_conn_id = Some("c2".into());
+    let mut drawer_rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    drawer_rt.frame(0.0);
+    assert!(
+        drawer_rt.find("drawer-body-scroll").is_some(),
+        "conn-drawer must mount drawer-body-scroll"
+    );
 }

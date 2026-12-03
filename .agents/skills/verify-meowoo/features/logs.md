@@ -4,7 +4,8 @@ Logs let a user stream and inspect runtime core logs, filter by severity level (
 
 ## Sub-features
 
-- `logs-level-filter` filters log rows using `lv-all`, `lv-dbg`, `lv-inf`, `lv-wrn`, and `lv-err`.
+- `logs-level-filter` filters log rows using `lv-all`, `lv-dbg`, `lv-inf`, `lv-wrn`, and `lv-err` (sliding `logs:level-seg/seg-indicator`).
+- `logs-list-clip-fade` bounds the log stream inside `log-list-scroll` with `El::clip_fade` top/bottom soft edge masks and inner padding so top/bottom rows stay high-contrast at rest.
 - `logs-search` narrows visible rows via `log-search` (or `Cmd+F`).
 - `logs-pause` toggles log stream pause via `log-pause`.
 - `logs-open-folder` triggers revealing the logs directory via `log-open-folder`.

@@ -6,7 +6,7 @@ use rune::{Color, Cursor, El, Icon, Shadow, TextEdit, col, el, icon, row, text, 
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, R_LG, R_MD, R_SM, mono, sans};
+use crate::theme::{Palette, R_LG, R_MD, R_SM, mono, motion, sans};
 
 /// Two-layer rounded card container that separates outer surface decoration from inner clipping.
 ///
@@ -44,6 +44,12 @@ impl Card {
 
     pub fn min_w(mut self, width: f32) -> Self {
         self.outer = self.outer.min_w(width);
+        self
+    }
+
+    pub fn min_h(mut self, height: f32) -> Self {
+        self.outer = self.outer.min_h(height);
+        self.inner = self.inner.min_h(height);
         self
     }
 
@@ -153,24 +159,55 @@ pub fn switch_control_for<S: 'static>(
         .size(w, h)
         .radius(h * 0.5)
         .fill(if on { p.accent_fill } else { p.switch_off })
+        .motion(motion::CONTROL)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .child(
-            el().size(knob, knob)
+            el().key("knob")
+                .size(knob, knob)
                 .radius(knob * 0.5)
                 .fill(if on { p.knob_on } else { p.knob })
                 .absolute(left, 2.0)
-                .shadow(1.0, 2.0, p.shadow_color(0.28)),
+                .shadow(1.0, 2.0, p.shadow_color(0.28))
+                .motion(motion::CONTROL)
+                .a11y_hidden(),
         )
 }
 
-pub fn seg_container(p: Palette, items: Vec<El>) -> El {
-    row()
+/// A single option built by [`seg_item`] / [`seg_item_for`] for [`seg_container`].
+pub struct SegItem {
+    el: El,
+    active: bool,
+}
+
+pub fn seg_container(scope: &str, p: Palette, items: Vec<SegItem>) -> El {
+    let count = items.len().max(1);
+    let active_idx = items.iter().position(|item| item.active);
+    let mut root = row()
+        .key(scope)
+        .equal_columns(count)
         .padding(2.0)
         .radius(8.0)
         .fill(p.seg_bg)
-        .border(1.0, p.line)
-        .children(items)
+        .border(1.0, p.line);
+    if let Some(sel) = active_idx {
+        // Persistent indicator in the active grid cell paints under all segment labels so it
+        // glides cleanly on `motion::CONTROL` with zero text occlusion or duplicate labels.
+        root = root.child(
+            el().key("seg-indicator")
+                .grid_cell(sel)
+                .h(26.0)
+                .radius(6.0)
+                .fill(p.seg_on)
+                .shadow(1.0, 2.0, p.shadow_color(if p.dark { 0.35 } else { 0.14 }))
+                .motion(motion::CONTROL)
+                .a11y_hidden(),
+        );
+    }
+    for (idx, item) in items.into_iter().enumerate() {
+        root = root.child(item.el.grid_cell(idx));
+    }
+    root
 }
 
 pub fn seg_item(
@@ -179,7 +216,7 @@ pub fn seg_item(
     active: bool,
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
+) -> SegItem {
     seg_item_for(key, label, active, p, on_press)
 }
 
@@ -189,13 +226,14 @@ pub fn seg_item_for<S: 'static>(
     active: bool,
     p: Palette,
     on_press: impl Fn(&mut S) + 'static,
-) -> El {
+) -> SegItem {
     let mut b = el()
         .key(key)
         .h(26.0)
         .px(12.0)
         .radius(6.0)
         .center()
+        .motion(motion::CONTROL)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .child(
@@ -203,14 +241,10 @@ pub fn seg_item_for<S: 'static>(
                 .font(sans(12.0, 500.0))
                 .color(if active { p.ink } else { p.ink2 }),
         );
-    if active {
-        b = b
-            .fill(p.seg_on)
-            .shadow(1.0, 2.0, p.shadow_color(if p.dark { 0.35 } else { 0.14 }));
-    } else {
+    if !active {
         b = b.hover(p.nav_hover);
     }
-    b
+    SegItem { el: b, active }
 }
 
 pub fn pill(label: impl Into<String>, fg: Color, bg: Color, is_mono: bool) -> El {

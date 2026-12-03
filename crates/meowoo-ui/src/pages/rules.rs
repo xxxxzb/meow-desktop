@@ -12,8 +12,8 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
 use crate::widgets::{
-    button_ghost, button_primary, button_tonal, card, chip, progress_bar, search_box,
-    switch_control, tag,
+    TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip, progress_bar,
+    quoted_search_filter, search_box, switch_control, table_empty_state, tag,
 };
 
 pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
@@ -113,6 +113,48 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         );
     }
 
+    let trimmed_search = s.app.rule_search.trim();
+    let query = trimmed_search.to_ascii_lowercase();
+    let mut filter_parts = Vec::new();
+    if let Some(pol) = &s.app.rule_policy_filter {
+        filter_parts.push(pol.clone());
+    }
+    if !trimmed_search.is_empty() {
+        filter_parts.push(quoted_search_filter(trimmed_search));
+    }
+    let is_filtered = !filter_parts.is_empty();
+
+    let max_hits = s
+        .app
+        .rules
+        .rules
+        .iter()
+        .map(|r| r.extra.hit_count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let total_rules = s.app.rules.rules.len();
+
+    let filtered: Vec<&RuleEntry> = s
+        .app
+        .rules
+        .rules
+        .iter()
+        .filter(|r| {
+            let pol_ok = s
+                .app
+                .rule_policy_filter
+                .as_deref()
+                .is_none_or(|f| r.proxy == f);
+            let q_ok = query.is_empty()
+                || r.rule_type.to_ascii_lowercase().contains(&query)
+                || r.payload.to_ascii_lowercase().contains(&query)
+                || r.proxy.to_ascii_lowercase().contains(&query);
+            pol_ok && q_ok
+        })
+        .collect();
+    let filtered_count = filtered.len();
+
     // Policy filter chips
     let mut policies = BTreeSet::new();
     for r in &s.app.rules.rules {
@@ -123,7 +165,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     let mut chips = vec![chip(
         "rule-chip-all",
         "全部",
-        Some(s.app.rules.rules.len()),
+        Some(total_rules),
         s.app.rule_policy_filter.is_none(),
         p,
         |st| st.app.rule_policy_filter = None,
@@ -141,20 +183,41 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         ));
     }
 
+    let mut chips_row = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(6.0)
+        .children(chips);
+    if is_filtered && total_rules > 0 {
+        chips_row = chips_row.child(
+            row()
+                .key("rule-count-summary")
+                .pl(4.0)
+                .items_center()
+                .gap(4.0)
+                .child(text("匹配").font(sans(11.0, 400.0)).color(p.ink3))
+                .child(
+                    text(format!("{filtered_count} / {total_rules}"))
+                        .key("rule-filtered-count")
+                        .font(mono(11.0, 500.0))
+                        .color(if filtered_count == 0 {
+                            p.ink3
+                        } else {
+                            p.accent_text
+                        }),
+                ),
+        );
+    }
+
     let tools = row()
         .w_full()
         .flex_wrap()
         .items_center()
         .justify_between()
         .gap(10.0)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .flex_wrap()
-                .gap(6.0)
-                .children(chips),
-        )
+        .child(chips_row)
         .child(
             row()
                 .items_center()
@@ -228,38 +291,6 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         );
     }
 
-    let query = s.app.rule_search.trim().to_ascii_lowercase();
-    let max_hits = s
-        .app
-        .rules
-        .rules
-        .iter()
-        .map(|r| r.extra.hit_count)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let total_rules = s.app.rules.rules.len();
-
-    let filtered: Vec<&RuleEntry> = s
-        .app
-        .rules
-        .rules
-        .iter()
-        .filter(|r| {
-            let pol_ok = s
-                .app
-                .rule_policy_filter
-                .as_deref()
-                .is_none_or(|f| r.proxy == f);
-            let q_ok = query.is_empty()
-                || r.rule_type.to_ascii_lowercase().contains(&query)
-                || r.payload.to_ascii_lowercase().contains(&query)
-                || r.proxy.to_ascii_lowercase().contains(&query);
-            pol_ok && q_ok
-        })
-        .collect();
-
-    let is_filtered = s.app.rule_policy_filter.is_some() || !query.is_empty();
     let type_w = if narrow { 98.0 } else { 128.0 };
     let pol_w = if narrow { 94.0 } else { 124.0 };
     let hit_w = if narrow { 92.0 } else { 148.0 };
@@ -305,13 +336,21 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         is_filtered,
     };
     let rows: Vec<El> = if visible.is_empty() {
-        vec![
-            el().key("rule-empty-state")
-                .w_full()
-                .py(36.0)
-                .center()
-                .child(text("暂无匹配规则").font(sans(13.0, 400.0)).color(p.ink3)),
-        ]
+        let reason = if total_rules == 0 {
+            TableEmptyReason::NoData("暂无规则")
+        } else {
+            TableEmptyReason::NoMatch {
+                total: total_rules,
+                item_noun: "规则",
+                filter_parts: &filter_parts,
+                clear_btn_key: "rule-clear-filter",
+            }
+        };
+        vec![table_empty_state("rule-empty-state", reason, p, |st| {
+            st.app.rule_policy_filter = None;
+            st.app.rule_search.clear();
+            st.rule_search_edit.clear();
+        })]
     } else {
         visible
             .into_iter()

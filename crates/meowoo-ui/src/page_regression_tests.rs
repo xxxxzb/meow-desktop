@@ -3195,3 +3195,375 @@ fn settings_add_subscription_empty_shows_inline_error_and_clears_on_edit() {
     click_key(&mut rt, "sub-cancel", 0.20);
     assert!(rt.find("sub-add-form").is_none());
 }
+
+#[test]
+fn connections_empty_vs_filtered_no_match_and_clear_filter() {
+    // 1. Truly empty (0 active connections): shows empty copy and no clear-filter button.
+    let mut empty_app = AppState::default();
+    empty_app.page = Page::Connections;
+    let mut empty_rt = Runtime::new(
+        UiState::new(empty_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    empty_rt.frame(0.0);
+    assert_eq!(texts_under_key(&empty_rt, "cx-active-count"), vec!["0"]);
+    assert!(empty_rt.find("cx-filtered-count").is_none());
+    assert!(empty_rt.find("conn-empty-state").is_some());
+    assert!(empty_rt.find("cx-clear-filter").is_none());
+    assert_eq!(
+        texts_under_key(&empty_rt, "conn-empty-state"),
+        vec!["暂无活跃连接"]
+    );
+
+    // Truly empty even with an active filter/search still reports empty data without `0 / 0` noise.
+    click_key(&mut empty_rt, "cx-direct", 0.05);
+    empty_rt.update(|s, _| {
+        s.conn_search_edit.replace_text("chatgpt");
+        s.app.conn_search = "chatgpt".into();
+    });
+    empty_rt.frame(0.10);
+    assert_eq!(texts_under_key(&empty_rt, "cx-active-count"), vec!["0"]);
+    assert!(empty_rt.find("cx-filtered-count").is_none());
+    assert!(empty_rt.find("cx-clear-filter").is_none());
+    assert_eq!(
+        texts_under_key(&empty_rt, "conn-empty-state"),
+        vec!["暂无活跃连接"]
+    );
+
+    // 2. Populated connections: search no-match distinguishes active total vs 0 matches and resets.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
+    let total = rt.state.app.connections.connections.len();
+    assert!(total > 0);
+    assert_eq!(
+        texts_under_key(&rt, "cx-active-count"),
+        vec![total.to_string()]
+    );
+    assert!(rt.find("cx-filtered-count").is_none());
+
+    // Whitespace-only search does not count as an active filter.
+    rt.update(|s, _| {
+        s.conn_search_edit.replace_text("   ");
+        s.app.conn_search = "   ".into();
+    });
+    rt.frame(0.02);
+    assert!(rt.find("cx-filtered-count").is_none());
+    assert!(rt.find("conn-empty-state").is_none());
+    assert!(rt.find("conn-c2").is_some());
+
+    // Search with no matching active connection.
+    rt.update(|s, _| {
+        s.conn_search_edit.replace_text("no-such-domain");
+        s.app.conn_search = "no-such-domain".into();
+    });
+    rt.frame(0.05);
+    assert_eq!(
+        texts_under_key(&rt, "cx-active-count"),
+        vec![total.to_string()]
+    );
+    assert_eq!(texts_under_key(&rt, "cx-filtered-count"), vec!["0"]);
+    assert!(rt.find("conn-empty-state").is_some());
+    assert!(rt.find("cx-clear-filter").is_some());
+    let empty_texts = texts_under_key(&rt, "conn-empty-state");
+    assert!(
+        !empty_texts.iter().any(|t| t == "暂无活跃连接"),
+        "filtered no-match must not claim there are no active connections: {empty_texts:?}"
+    );
+    assert!(
+        empty_texts
+            .iter()
+            .any(|t| t == "没有符合 「no-such-domain」 的活跃连接"),
+        "expected search no-match headline, got: {empty_texts:?}"
+    );
+    assert!(
+        empty_texts
+            .iter()
+            .any(|t| t == &format!("当前共有 {total} 条活跃连接")),
+        "expected active total subtitle, got: {empty_texts:?}"
+    );
+
+    click_key(&mut rt, "cx-clear-filter", 0.10);
+    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::All);
+    assert!(rt.state.app.conn_search.is_empty());
+    assert!(rt.state.conn_search_edit.text.is_empty());
+    assert!(rt.find("conn-empty-state").is_none());
+    assert!(rt.find("cx-filtered-count").is_none());
+    assert!(rt.find("conn-c2").is_some());
+
+    // 3. Segmented filter no-match: retain only proxy connections, then tap Direct (`cx-direct`).
+    rt.update(|s, _| {
+        s.app.connections.connections.retain(|c| !c.is_direct());
+    });
+    rt.frame(0.15);
+    let proxy_total = rt.state.app.connections.connections.len();
+    assert!(proxy_total > 0);
+
+    click_key(&mut rt, "cx-direct", 0.20);
+    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::Direct);
+    assert_eq!(
+        texts_under_key(&rt, "cx-active-count"),
+        vec![proxy_total.to_string()]
+    );
+    assert_eq!(texts_under_key(&rt, "cx-filtered-count"), vec!["0"]);
+    let seg_empty_texts = texts_under_key(&rt, "conn-empty-state");
+    assert!(!seg_empty_texts.iter().any(|t| t == "暂无活跃连接"));
+    assert!(
+        seg_empty_texts
+            .iter()
+            .any(|t| t == "没有符合 直连 的活跃连接"),
+        "expected segment no-match headline, got: {seg_empty_texts:?}"
+    );
+    assert!(
+        seg_empty_texts
+            .iter()
+            .any(|t| t == &format!("当前共有 {proxy_total} 条活跃连接")),
+        "expected proxy total subtitle, got: {seg_empty_texts:?}"
+    );
+
+    // Combined segment + search filter shows joined condition and resets both in one click.
+    rt.update(|s, _| {
+        s.conn_search_edit.replace_text("chatgpt");
+        s.app.conn_search = "chatgpt".into();
+    });
+    rt.frame(0.25);
+    let combined_texts = texts_under_key(&rt, "conn-empty-state");
+    assert!(
+        combined_texts
+            .iter()
+            .any(|t| t == "没有符合 直连 · 「chatgpt」 的活跃连接"),
+        "expected combined filter headline, got: {combined_texts:?}"
+    );
+
+    click_key(&mut rt, "cx-clear-filter", 0.30);
+    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::All);
+    assert!(rt.state.app.conn_search.is_empty());
+    assert!(rt.state.conn_search_edit.text.is_empty());
+    assert!(rt.find("conn-empty-state").is_none());
+    assert!(rt.find("cx-filtered-count").is_none());
+    assert!(rt.find("conn-c2").is_some());
+
+    // 4. Long full-width CJK search query + segment filter truncates with ellipsis and keeps
+    // every child inside conn-table-card bounds at 960x640.
+    let long_query = "测".repeat(50);
+    let mut narrow_app = AppState::demo_fixture(ThemePreference::Dark, false);
+    narrow_app.page = Page::Connections;
+    narrow_app.conn_filter = ConnectionFilter::Direct;
+    narrow_app.conn_search = long_query.clone();
+    let mut narrow_state = UiState::new(narrow_app, None);
+    narrow_state.conn_search_edit.replace_text(long_query);
+    let mut narrow_rt = Runtime::new(
+        narrow_state,
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    narrow_rt.frame(0.0);
+    let narrow_texts = texts_under_key(&narrow_rt, "conn-empty-state");
+    assert!(
+        narrow_texts.iter().any(|t| t.contains("…")),
+        "long CJK search query should be truncated with ellipsis: {narrow_texts:?}"
+    );
+    let ([card_x, _, card_w, _], _) = narrow_rt
+        .presented("conn-table-card")
+        .expect("conn-table-card rendered");
+    let empty_children: Vec<_> = narrow_rt
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting && el.path.contains("/conn-empty-state/"))
+        .collect();
+    assert!(!empty_children.is_empty());
+    for el in &empty_children {
+        let [ex, _, ew, _] = el.target;
+        assert!(
+            ex >= card_x - 0.5 && ex + ew <= card_x + card_w + 0.5,
+            "conn-empty-state child {} ({:?}) overflows conn-table-card [{card_x}, {}]: [{ex}, {}]",
+            el.path,
+            el.text,
+            card_x + card_w,
+            ex + ew
+        );
+    }
+}
+
+#[test]
+fn rules_empty_vs_filtered_no_match_and_clear_filter() {
+    // 1. Truly empty rules list.
+    let mut empty_app = AppState::default();
+    empty_app.page = Page::Rules;
+    let mut empty_rt = Runtime::new(
+        UiState::new(empty_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    empty_rt.frame(0.0);
+    assert!(empty_rt.find("rule-empty-state").is_some());
+    assert!(empty_rt.find("rule-clear-filter").is_none());
+    assert!(empty_rt.find("rule-count-summary").is_none());
+    assert_eq!(
+        texts_under_key(&empty_rt, "rule-empty-state"),
+        vec!["暂无规则"]
+    );
+
+    // 2. Populated rules with policy chip + search no-match and one-click clear.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Rules);
+    let total = rt.state.app.rules.rules.len();
+    assert!(total > 0);
+    assert!(rt.find("rule-count-summary").is_none());
+
+    click_key(&mut rt, "rule-chip-OpenAI", 0.05);
+    let openai_count = rt
+        .state
+        .app
+        .rules
+        .rules
+        .iter()
+        .filter(|r| r.proxy == "OpenAI")
+        .count();
+    assert!(openai_count > 0);
+    assert_eq!(
+        texts_under_key(&rt, "rule-filtered-count"),
+        vec![format!("{openai_count} / {total}")]
+    );
+    rt.update(|s, _| {
+        s.rule_search_edit.replace_text("bilibili");
+        s.app.rule_search = "bilibili".into();
+    });
+    rt.frame(0.10);
+    assert_eq!(
+        texts_under_key(&rt, "rule-filtered-count"),
+        vec![format!("0 / {total}")]
+    );
+    let empty_texts = texts_under_key(&rt, "rule-empty-state");
+    assert!(
+        empty_texts
+            .iter()
+            .any(|t| t == "没有符合 OpenAI · 「bilibili」 的规则"),
+        "expected rule no-match headline, got: {empty_texts:?}"
+    );
+    assert!(
+        empty_texts
+            .iter()
+            .any(|t| t == &format!("当前共有 {total} 条规则")),
+        "expected total rules subtitle, got: {empty_texts:?}"
+    );
+
+    click_key(&mut rt, "rule-clear-filter", 0.15);
+    assert!(rt.state.app.rule_policy_filter.is_none());
+    assert!(rt.state.app.rule_search.is_empty());
+    assert!(rt.state.rule_search_edit.text.is_empty());
+    assert!(rt.find("rule-empty-state").is_none());
+    assert!(rt.find("rule-count-summary").is_none());
+    assert!(rt.find("rule-0").is_some());
+}
+
+#[test]
+fn logs_empty_vs_filtered_no_match_and_clear_filter() {
+    // 1. Truly empty logs stream.
+    let mut empty_app = AppState::default();
+    empty_app.page = Page::Logs;
+    let mut empty_rt = Runtime::new(
+        UiState::new(empty_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    empty_rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&empty_rt, "log-count-summary"),
+        vec!["显示 0 条 · 最新在上"]
+    );
+    assert!(empty_rt.find("log-empty-state").is_some());
+    assert!(empty_rt.find("log-clear-filter").is_none());
+    assert_eq!(
+        texts_under_key(&empty_rt, "log-empty-state"),
+        vec!["暂无日志输出"]
+    );
+
+    // 2. Populated logs with default Info filter, then All + search no-match.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Logs);
+    let total = rt.state.app.logs.len();
+    assert!(total > 0);
+    let default_info_count = rt
+        .state
+        .app
+        .logs
+        .iter()
+        .filter(|e| e.level >= LogLevel::Info)
+        .count();
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        vec![format!("匹配 {default_info_count} / {total} 条 · 最新在上")]
+    );
+
+    // Switch to All -> shows unfiltered total count.
+    click_key(&mut rt, "lv-all", 0.02);
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        vec![format!("显示 {total} 条 · 最新在上")]
+    );
+
+    rt.update(|s, _| {
+        s.log_search_edit.replace_text("no-such-log");
+        s.app.log_search = "no-such-log".into();
+    });
+    rt.frame(0.05);
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        vec![format!("匹配 0 / {total} 条 · 最新在上")]
+    );
+    let search_texts = texts_under_key(&rt, "log-empty-state");
+    assert!(!search_texts.iter().any(|t| t == "暂无日志输出"));
+    assert!(
+        search_texts
+            .iter()
+            .any(|t| t == "没有符合 「no-such-log」 的日志"),
+        "expected log search no-match headline, got: {search_texts:?}"
+    );
+
+    click_key(&mut rt, "log-clear-filter", 0.10);
+    assert!(rt.state.app.log_level_filter.is_none());
+    assert!(rt.state.app.log_search.is_empty());
+    assert!(rt.state.log_search_edit.text.is_empty());
+    assert!(rt.find("log-empty-state").is_none());
+    assert!(rt.find("log-1").is_some());
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        vec![format!("显示 {total} 条 · 最新在上")]
+    );
+
+    // 3. Level segment no-match: retain only Info logs, then filter by Error (`lv-err`).
+    rt.update(|s, _| {
+        s.app.logs.retain(|entry| entry.level == LogLevel::Info);
+    });
+    rt.frame(0.15);
+    let info_total = rt.state.app.logs.len();
+    assert!(info_total > 0);
+
+    click_key(&mut rt, "lv-err", 0.20);
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        vec![format!("匹配 0 / {info_total} 条 · 最新在上")]
+    );
+    let level_texts = texts_under_key(&rt, "log-empty-state");
+    assert!(!level_texts.iter().any(|t| t == "暂无日志输出"));
+    assert!(
+        level_texts.iter().any(|t| t == "没有符合 错误 的日志"),
+        "expected level no-match headline, got: {level_texts:?}"
+    );
+    assert!(
+        level_texts
+            .iter()
+            .any(|t| t == &format!("当前共有 {info_total} 条日志")),
+        "expected info total subtitle, got: {level_texts:?}"
+    );
+
+    click_key(&mut rt, "log-clear-filter", 0.25);
+    assert!(rt.state.app.log_level_filter.is_none());
+    assert!(rt.find("log-empty-state").is_none());
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        vec![format!("显示 {info_total} 条 · 最新在上")]
+    );
+}

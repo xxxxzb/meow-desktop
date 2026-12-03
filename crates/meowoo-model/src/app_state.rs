@@ -21,6 +21,7 @@ use crate::types::{
 };
 
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 300;
+pub const POPOVER_SPARKLINE_HISTORY_CAPACITY: usize = 40;
 pub const MAX_LOG_ENTRIES: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +174,10 @@ pub enum UiCommand {
     OpenLogFolder,
     RevealConfigFile,
     SaveSettings(AppSettings),
+    SetUiVisibility {
+        main_visible: bool,
+        popover_visible: bool,
+    },
     Quit,
 }
 
@@ -386,6 +391,7 @@ impl AppState {
                 }
                 if !status.is_running() {
                     self.core_memory_bytes = None;
+                    self.uptime_secs = 0;
                 }
                 self.core_status = status;
             }
@@ -413,9 +419,6 @@ impl AppState {
                 }
                 self.down_history.push_back(sample.down);
                 self.up_history.push_back(sample.up);
-                if self.core_status.is_running() {
-                    self.uptime_secs = self.uptime_secs.saturating_add(1);
-                }
             }
             BackendEvent::ProcessMemory(mem) => {
                 self.client_memory_bytes = mem.client_bytes;
@@ -595,6 +598,76 @@ impl AppState {
     #[must_use]
     pub fn active_mixed_port(&self) -> Port {
         self.active_port.unwrap_or(self.settings.mixed_port)
+    }
+
+    /// Calibrates `uptime_secs` from `CoreStatus::Running { started_at_unix, .. }` against `now_unix`.
+    /// Returns `true` when `uptime_secs` changed.
+    pub fn sync_uptime_at(&mut self, now_unix: u64) -> bool {
+        let next = match &self.core_status {
+            CoreStatus::Running {
+                started_at_unix, ..
+            } if *started_at_unix > 0 => now_unix.saturating_sub(*started_at_unix),
+            _ => 0,
+        };
+        if self.uptime_secs == next {
+            return false;
+        }
+        self.uptime_secs = next;
+        true
+    }
+
+    /// Releases transient large buffers (connections, logs, DNS records) while keeping cumulative
+    /// totals, settings, and page drafts intact across main-window close/reopen.
+    pub fn release_transient_buffers(&mut self) {
+        self.connections.connections.clear();
+        self.connections.connections.shrink_to_fit();
+        self.prev_conn_bytes.clear();
+        self.logs.clear();
+        self.logs.shrink_to_fit();
+        self.dns_results.clear();
+        self.dns_results.shrink_to_fit();
+    }
+
+    /// Builds a trimmed snapshot for the menu bar popover, skipping connections, logs, rules,
+    /// rule providers, and DNS tables.
+    #[must_use]
+    pub fn popover_snapshot(&self) -> Self {
+        let take_tail = |src: &VecDeque<u64>| -> VecDeque<u64> {
+            let skip = src.len().saturating_sub(POPOVER_SPARKLINE_HISTORY_CAPACITY);
+            src.iter().skip(skip).copied().collect()
+        };
+        Self {
+            mode: self.mode,
+            settings: self.settings.clone(),
+            app_update: self.app_update.clone(),
+            core_status: self.core_status.clone(),
+            active_port: self.active_port,
+            system_proxy: self.system_proxy.clone(),
+            sysproxy_takeover: self.sysproxy_takeover.clone(),
+            tun_status: self.tun_status.clone(),
+            helper_service: self.helper_service,
+            current_down_bps: self.current_down_bps,
+            current_up_bps: self.current_up_bps,
+            down_history: take_tail(&self.down_history),
+            up_history: take_tail(&self.up_history),
+            proxies: self.proxies.clone(),
+            exit_ip: self.exit_ip.clone(),
+            exit_location: self.exit_location.clone(),
+            ..Self::empty_popover()
+        }
+    }
+
+    /// Minimal zero-buffer state used for a dismissed or not-yet-opened popover.
+    #[must_use]
+    pub fn empty_popover() -> Self {
+        Self {
+            down_history: VecDeque::new(),
+            up_history: VecDeque::new(),
+            config_path_display: String::new(),
+            dns_query_draft: String::new(),
+            port_draft: String::new(),
+            ..Self::default()
+        }
     }
 
     #[must_use]
@@ -1749,5 +1822,157 @@ mod tests {
 
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
         assert_eq!(state.core_version_display(), "—");
+    }
+
+    #[test]
+    fn release_transient_buffers_clears_and_shrinks_while_preserving_totals_and_drafts() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, true);
+        state.dns_query_draft = "openai.com".into();
+        state.add_rule_draft = "DOMAIN-SUFFIX,rust-lang.org,节点选择".into();
+        state.page = Page::Dns;
+
+        let snapshot = state.connections.clone();
+        state.apply_event(BackendEvent::Connections(snapshot));
+
+        assert!(!state.connections.connections.is_empty());
+        assert!(!state.logs.is_empty());
+        assert!(!state.dns_results.is_empty());
+        assert!(!state.prev_conn_bytes.is_empty());
+
+        let expected_down = state.session_down_bytes;
+        let expected_up = state.session_up_bytes;
+        let expected_proxies = state.proxies.proxies.len();
+        let expected_rules = state.rules.rules.len();
+        let expected_hist = state.down_history.len();
+
+        state.release_transient_buffers();
+
+        assert!(state.connections.connections.is_empty());
+        assert_eq!(state.connections.connections.capacity(), 0);
+        assert!(state.logs.is_empty());
+        assert_eq!(state.logs.capacity(), 0);
+        assert!(state.dns_results.is_empty());
+        assert_eq!(state.dns_results.capacity(), 0);
+        assert!(state.prev_conn_bytes.is_empty());
+
+        assert_eq!(state.session_down_bytes, expected_down);
+        assert_eq!(state.session_up_bytes, expected_up);
+        assert_eq!(state.proxies.proxies.len(), expected_proxies);
+        assert_eq!(state.rules.rules.len(), expected_rules);
+        assert_eq!(state.down_history.len(), expected_hist);
+        assert_eq!(state.dns_query_draft, "openai.com");
+        assert_eq!(state.add_rule_draft, "DOMAIN-SUFFIX,rust-lang.org,节点选择");
+        assert_eq!(state.page, Page::Dns);
+    }
+
+    #[test]
+    fn popover_snapshot_trims_heavy_tables_and_empty_popover_holds_zero_capacity() {
+        let state = AppState::demo_fixture(ThemePreference::Dark, true);
+        assert!(state.down_history.len() > POPOVER_SPARKLINE_HISTORY_CAPACITY);
+        assert!(!state.connections.connections.is_empty());
+        assert!(!state.logs.is_empty());
+        assert!(!state.rules.rules.is_empty());
+        assert!(!state.rule_providers.providers.is_empty());
+        assert!(!state.dns_results.is_empty());
+
+        let snap = state.popover_snapshot();
+
+        assert!(snap.connections.connections.is_empty());
+        assert_eq!(snap.connections.connections.capacity(), 0);
+        assert!(snap.logs.is_empty());
+        assert_eq!(snap.logs.capacity(), 0);
+        assert!(snap.rules.rules.is_empty());
+        assert!(snap.rule_providers.providers.is_empty());
+        assert!(snap.dns_results.is_empty());
+        assert!(snap.dns_answer.is_none());
+        assert!(snap.prev_conn_bytes.is_empty());
+
+        assert_eq!(snap.down_history.len(), POPOVER_SPARKLINE_HISTORY_CAPACITY);
+        assert_eq!(snap.up_history.len(), POPOVER_SPARKLINE_HISTORY_CAPACITY);
+        let expected_tail: Vec<u64> = state
+            .down_history
+            .iter()
+            .skip(state.down_history.len() - POPOVER_SPARKLINE_HISTORY_CAPACITY)
+            .copied()
+            .collect();
+        let actual_tail: Vec<u64> = snap.down_history.iter().copied().collect();
+        assert_eq!(actual_tail, expected_tail);
+
+        assert_eq!(snap.resolved_exit(), state.resolved_exit());
+        assert_eq!(snap.quick_switch_nodes(), state.quick_switch_nodes());
+        assert_eq!(snap.system_proxy, state.system_proxy);
+        assert_eq!(snap.tun_status, state.tun_status);
+        assert_eq!(snap.mode, state.mode);
+        assert_eq!(snap.current_down_bps, state.current_down_bps);
+        assert_eq!(snap.current_up_bps, state.current_up_bps);
+
+        let empty = AppState::empty_popover();
+        assert!(empty.proxies.proxies.is_empty());
+        assert_eq!(empty.down_history.capacity(), 0);
+        assert_eq!(empty.up_history.capacity(), 0);
+        assert_eq!(empty.connections.connections.capacity(), 0);
+        assert_eq!(empty.logs.capacity(), 0);
+        assert_eq!(empty.dns_results.capacity(), 0);
+    }
+
+    #[test]
+    fn uptime_calibrates_from_wall_clock_across_disconnected_intervals_and_preserves_demo_fixture()
+    {
+        let mut state = AppState::default();
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(4242),
+            started_at_unix: 1_000,
+            under_helper: false,
+        }));
+
+        for _ in 0..10 {
+            state.apply_event(BackendEvent::Traffic(TrafficSample {
+                up: 100,
+                down: 200,
+                ..TrafficSample::default()
+            }));
+        }
+        assert_eq!(state.uptime_secs, 0);
+
+        assert!(state.sync_uptime_at(1_005));
+        assert_eq!(state.uptime_secs, 5);
+        assert!(!state.sync_uptime_at(1_005));
+
+        assert!(state.sync_uptime_at(2_805));
+        assert_eq!(state.uptime_secs, 1_805);
+
+        assert!(state.sync_uptime_at(900));
+        assert_eq!(state.uptime_secs, 0);
+
+        state.sync_uptime_at(1_250);
+        assert_eq!(state.uptime_secs, 250);
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
+        assert_eq!(state.uptime_secs, 0);
+        assert!(!state.sync_uptime_at(5_000));
+        assert_eq!(state.uptime_secs, 0);
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(9001),
+            started_at_unix: 5_000,
+            under_helper: false,
+        }));
+        assert!(state.sync_uptime_at(5_012));
+        assert_eq!(state.uptime_secs, 12);
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(9002),
+            started_at_unix: 0,
+            under_helper: false,
+        }));
+        assert!(state.sync_uptime_at(9_999));
+        assert_eq!(state.uptime_secs, 0);
+        assert!(!state.sync_uptime_at(10_050));
+        assert_eq!(state.uptime_secs, 0);
+
+        let demo = AppState::demo_fixture(ThemePreference::Dark, false);
+        assert_eq!(demo.uptime_secs, 3 * 3600 + 12 * 60 + 49);
     }
 }

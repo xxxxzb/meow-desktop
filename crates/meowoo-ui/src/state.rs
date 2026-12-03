@@ -1,18 +1,19 @@
 //! UI state wrapper (holds pure `AppState`, Rune `TextEdit` controllers, backend bridge,
 //! and multi-window handles for coordinating the native menu bar popover and Dock icon).
 
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::{
-    AppState, AppUpdateStatus, BackendEvent, ColorTheme, OutboundMode, Page, SystemProxyState,
-    ThemePreference, ToastLevel, ToastNotice, UiCommand,
+    AppState, AppUpdateStatus, BackendEvent, ColorTheme, CoreStatus, OutboundMode, Page,
+    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, UiCommand,
 };
 use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit};
 
-use crate::menubar::PopoverState;
+use crate::menubar::{PopoverState, measure_popover_height};
 use crate::native_tray;
+use crate::theme::FLYOUT_WIDTH;
 use crate::tray_logic::{
     DisplayBounds, PopoverAction, PopoverToggleGate, RawTrayRect, compute_popover_anchor,
 };
@@ -57,6 +58,10 @@ pub struct UiState {
     pending_tray_sysproxy_toggle: bool,
     /// Set when the backend has spawned the detached updater helper and requests clean app exit.
     pub(crate) pending_quit_for_update: bool,
+    main_visible: bool,
+    popover_visible: bool,
+    popover_opened_once: bool,
+    last_reported_visibility: Option<(bool, bool)>,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
@@ -143,6 +148,20 @@ pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     }
 }
 
+pub(crate) fn hide_and_clear_popover(popover_handle: &AppHandle<PopoverState>) {
+    popover_handle.hide();
+    popover_handle.update(|p, _| {
+        p.clear_snapshot();
+    });
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl UiState {
     #[must_use]
     pub fn new(app: AppState, bridge: Option<UiBridge>) -> Self {
@@ -157,6 +176,10 @@ impl UiState {
             toast_shown_at: None,
             pending_tray_sysproxy_toggle: false,
             pending_quit_for_update: false,
+            main_visible: true,
+            popover_visible: false,
+            popover_opened_once: false,
+            last_reported_visibility: None,
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -175,6 +198,11 @@ impl UiState {
 
     pub(crate) fn with_desktop(mut self, desktop: DesktopShell) -> Self {
         self.desktop = Some(desktop);
+        self
+    }
+
+    pub(crate) fn with_initial_main_visible(mut self, main_visible: bool) -> Self {
+        self.main_visible = main_visible;
         self
     }
 
@@ -207,67 +235,162 @@ impl UiState {
     pub(crate) fn sync_external_surfaces(&self, force_tray_checks: bool) {
         native_tray::sync(&self.app, force_tray_checks);
         if let Some(desk) = &self.desktop
-            && desk.popover_handle.is_visible()
+            && self.popover_visible
         {
-            let snapshot = self.app.clone();
+            let snapshot = self.app.popover_snapshot();
             desk.popover_handle.update(move |p, _| {
                 p.app = snapshot;
             });
         }
     }
 
-    pub(crate) fn handle_tray_left_click(&mut self, rect: RawTrayRect) {
-        let Some(desk) = &self.desktop else {
+    pub(crate) fn set_visibility(&mut self, main_visible: bool, popover_visible: bool) {
+        let was_hibernating = !self.main_visible && !self.popover_visible;
+        let now_hibernating = !main_visible && !popover_visible;
+        self.main_visible = main_visible;
+        self.popover_visible = popover_visible;
+        if !was_hibernating && now_hibernating {
+            self.app.current_down_bps = 0;
+            self.app.current_up_bps = 0;
+            native_tray::sync(&self.app, false);
+        }
+        self.report_visibility();
+    }
+
+    pub(crate) fn report_visibility(&mut self) {
+        let next = (self.main_visible, self.popover_visible);
+        if self.last_reported_visibility == Some(next) {
             return;
+        }
+        if let Some(bridge) = &self.bridge {
+            match bridge.command_tx.try_send(UiCommand::SetUiVisibility {
+                main_visible: next.0,
+                popover_visible: next.1,
+            }) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => {
+                    self.last_reported_visibility = Some(next);
+                }
+                Err(TrySendError::Full(_)) => {}
+            }
+        } else {
+            self.last_reported_visibility = Some(next);
+        }
+    }
+
+    pub(crate) fn on_main_window_closed(&mut self) {
+        self.theme_popover_open = false;
+        self.hide_dock_icon_for_close();
+        self.app.release_transient_buffers();
+        self.set_visibility(false, self.popover_visible);
+    }
+
+    pub(crate) fn on_popover_hidden(&mut self) {
+        self.set_visibility(self.main_visible, false);
+    }
+
+    pub(crate) fn dismiss_popover(&mut self) {
+        if let Some(desk) = &self.desktop {
+            if let Ok(mut guard) = desk.toggle_gate.lock() {
+                let _ = guard.on_explicit_dismiss();
+            }
+            hide_and_clear_popover(&desk.popover_handle);
+        }
+        self.on_popover_hidden();
+    }
+
+    pub(crate) fn handle_tray_left_click(&mut self, rect: RawTrayRect) {
+        let action = {
+            let Some(desk) = &self.desktop else {
+                return;
+            };
+            let action = desk
+                .toggle_gate
+                .lock()
+                .map(|mut g| g.on_tray_left_down(Instant::now()))
+                .unwrap_or(PopoverAction::None);
+
+            match action {
+                PopoverAction::None => {}
+                PopoverAction::Hide => {
+                    hide_and_clear_popover(&desk.popover_handle);
+                }
+                PopoverAction::Open => {
+                    let live_displays = native_tray::current_displays();
+                    let displays = if live_displays.is_empty() {
+                        &desk.displays
+                    } else {
+                        &live_displays
+                    };
+                    let anchor =
+                        compute_popover_anchor(rect, displays, self.app.is_taking_over_traffic());
+                    let snapshot = self.app.popover_snapshot();
+                    let first_open_height = (!self.popover_opened_once).then(|| {
+                        let scale = displays
+                            .iter()
+                            .find(|d| d.primary)
+                            .or_else(|| displays.first())
+                            .map_or(2.0, |d| d.scale as f32);
+                        measure_popover_height(snapshot.clone(), scale)
+                    });
+                    desk.popover_handle.update(move |p, tx| {
+                        p.app = snapshot;
+                        if let Some(height) = first_open_height {
+                            tx.resize_window_instant((FLYOUT_WIDTH, height));
+                        }
+                    });
+                    desk.popover_handle.place(
+                        DisplayTarget::Primary,
+                        OverlayPlacement::Edge {
+                            edge: ScreenEdge::Top,
+                            margin: anchor.top_y,
+                            align: Align::Start,
+                            inset: anchor.left_x,
+                        },
+                    );
+                    desk.popover_handle.open();
+                    desk.main_handle.wake();
+                }
+            }
+            action
         };
-        let action = desk
-            .toggle_gate
-            .lock()
-            .map(|mut g| g.on_tray_left_down(Instant::now()))
-            .unwrap_or(PopoverAction::None);
 
         match action {
             PopoverAction::None => {}
-            PopoverAction::Hide => {
-                desk.popover_handle.hide();
-            }
+            PopoverAction::Hide => self.on_popover_hidden(),
             PopoverAction::Open => {
-                let live_displays = native_tray::current_displays();
-                let displays = if live_displays.is_empty() {
-                    &desk.displays
-                } else {
-                    &live_displays
-                };
-                let anchor =
-                    compute_popover_anchor(rect, displays, self.app.is_taking_over_traffic());
-                let snapshot = self.app.clone();
-                desk.popover_handle.update(move |p, _| {
-                    p.app = snapshot;
-                });
-                desk.popover_handle.place(
-                    DisplayTarget::Primary,
-                    OverlayPlacement::Edge {
-                        edge: ScreenEdge::Top,
-                        margin: anchor.top_y,
-                        align: Align::Start,
-                        inset: anchor.left_x,
-                    },
-                );
-                desk.popover_handle.open();
+                self.popover_opened_once = true;
+                self.set_visibility(self.main_visible, true);
             }
         }
     }
 
-    pub(crate) fn is_main_window_visible(&self) -> bool {
-        self.desktop
-            .as_ref()
-            .is_some_and(|desk| desk.main_handle.is_visible())
+    #[must_use]
+    pub fn is_main_window_visible(&self) -> bool {
+        self.main_visible
     }
 
-    pub(crate) fn is_popover_visible(&self) -> bool {
-        self.desktop
-            .as_ref()
-            .is_some_and(|desk| desk.popover_handle.is_visible())
+    #[must_use]
+    pub fn is_popover_visible(&self) -> bool {
+        self.popover_visible
+    }
+
+    #[must_use]
+    pub fn should_schedule_poll_timer(&self) -> bool {
+        if self.has_auto_dismissing_toast() {
+            return true;
+        }
+        self.bridge.is_some() && (self.main_visible || self.popover_visible)
+    }
+
+    pub fn sync_live_uptime(&mut self) -> bool {
+        self.sync_live_uptime_at(unix_now())
+    }
+
+    pub fn sync_live_uptime_at(&mut self, now_unix: u64) -> bool {
+        if self.bridge.is_none() {
+            return false;
+        }
+        self.app.sync_uptime_at(now_unix)
     }
 
     pub fn dismiss_sysproxy_takeover(&mut self) {
@@ -291,12 +414,18 @@ impl UiState {
                 .lock()
                 .map(|mut g| g.on_explicit_dismiss())
                 .unwrap_or(PopoverAction::Hide);
-            if dismiss == PopoverAction::Hide || desk.popover_handle.is_visible() {
-                desk.popover_handle.hide();
+            if dismiss == PopoverAction::Hide
+                || self.popover_visible
+                || desk.popover_handle.is_visible()
+            {
+                hide_and_clear_popover(&desk.popover_handle);
             }
             desk.main_handle.set_dock_icon(true);
             desk.main_handle.open();
+            desk.main_handle.wake();
         }
+        self.sync_live_uptime();
+        self.set_visibility(true, false);
     }
 
     pub(crate) fn hide_dock_icon_for_close(&self) {
@@ -377,6 +506,8 @@ impl UiState {
         }
         for ev in events {
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
+            let is_running_status =
+                matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
             let is_toast = matches!(&ev, BackendEvent::Toast(_));
             let import_succeeded = matches!(
                 &ev,
@@ -405,6 +536,9 @@ impl UiState {
                 _ => {}
             }
             self.app.apply_event(ev);
+            if is_running_status {
+                self.sync_live_uptime();
+            }
             if sync_port {
                 self.port_edit.replace_text(&self.app.port_draft);
                 self.port_error = None;
@@ -561,5 +695,128 @@ mod tests {
         assert!(!ui.pending_tray_sysproxy_toggle);
         assert!(ui.app.sysproxy_takeover.is_none());
         assert_eq!(ui.app.page, Page::Overview);
+    }
+
+    #[test]
+    fn visibility_reporting_dedups_and_suppresses_idle_poll_timer_unless_toast_active() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(bridge),
+        )
+        .with_initial_main_visible(false);
+
+        assert!(!ui.should_schedule_poll_timer());
+
+        ui.set_visibility(false, false);
+        assert_eq!(
+            cmd_rx.try_recv().expect("initial background visibility"),
+            UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            }
+        );
+        ui.set_visibility(false, false);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "duplicate visibility suppressed"
+        );
+
+        ui.app.toast = Some(ToastNotice {
+            level: ToastLevel::Info,
+            title: "info".into(),
+            summary: None,
+            detail: None,
+        });
+        ui.toast_shown_at = Some(Instant::now());
+        assert!(ui.should_schedule_poll_timer());
+
+        ui.app.toast = Some(ToastNotice {
+            level: ToastLevel::Error,
+            title: "err".into(),
+            summary: None,
+            detail: None,
+        });
+        assert!(!ui.should_schedule_poll_timer());
+        ui.app.toast = None;
+        ui.toast_shown_at = None;
+
+        ui.set_visibility(false, true);
+        assert!(ui.should_schedule_poll_timer());
+        assert_eq!(
+            cmd_rx.try_recv().expect("popover visibility"),
+            UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: true,
+            }
+        );
+
+        ui.set_visibility(true, false);
+        assert!(ui.should_schedule_poll_timer());
+        assert_eq!(
+            cmd_rx.try_recv().expect("main visibility"),
+            UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            }
+        );
+
+        assert!(!ui.app.connections.connections.is_empty());
+        assert!(!ui.app.logs.is_empty());
+        assert!(!ui.app.dns_results.is_empty());
+        ui.on_main_window_closed();
+
+        assert!(ui.app.connections.connections.is_empty());
+        assert_eq!(ui.app.connections.connections.capacity(), 0);
+        assert!(ui.app.logs.is_empty());
+        assert_eq!(ui.app.logs.capacity(), 0);
+        assert!(ui.app.dns_results.is_empty());
+        assert_eq!(ui.app.dns_results.capacity(), 0);
+        assert_eq!(ui.app.current_down_bps, 0);
+        assert_eq!(ui.app.current_up_bps, 0);
+        assert!(!ui.should_schedule_poll_timer());
+        assert_eq!(
+            cmd_rx.try_recv().expect("closed visibility"),
+            UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            }
+        );
+    }
+
+    #[test]
+    fn live_uptime_syncs_from_wall_clock_for_bridged_state_and_stays_frozen_in_demo_scene() {
+        let mut demo = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        let original = demo.app.uptime_secs;
+        assert!(!demo.sync_live_uptime_at(2_000_000_000));
+        assert_eq!(demo.app.uptime_secs, original);
+
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut live = UiState::new(AppState::default(), Some(bridge));
+        live.app
+            .apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+                version: "0.30.0".into(),
+                pid: Some(77),
+                started_at_unix: 10_000,
+                under_helper: false,
+            }));
+        assert!(live.sync_live_uptime_at(10_420));
+        assert_eq!(live.app.uptime_secs, 420);
     }
 }

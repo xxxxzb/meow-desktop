@@ -7,7 +7,7 @@ use meowoo_model::{
     AppState, AppUpdateStatus, HelperServiceState, OutboundMode, Page, SystemProxyState,
     ThemePreference, TunStatus, UiCommand,
 };
-use rune::{Cursor, Cx, El, SystemMaterial, Tx, col, el, icon, row, text};
+use rune::{Cursor, Cx, El, Env, Runtime, SystemMaterial, Tx, col, el, icon, row, text};
 
 use crate::chart::mini_sparkline;
 use crate::icons;
@@ -72,6 +72,10 @@ impl PopoverState {
         if let Some(handler) = &self.on_event {
             handler(event);
         }
+    }
+
+    pub fn clear_snapshot(&mut self) {
+        self.app = AppState::empty_popover();
     }
 }
 
@@ -147,6 +151,25 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
     let dark = s.resolve_dark(cx.system_dark());
     let p = Palette::resolve(s.app.settings.color_theme, dark);
     flyout_card(s, p, FlyoutSurface::NativePopover)
+}
+
+/// Measures the popover's natural content height for a snapshot before its very first native
+/// window creation, where Rune's `.windowless().fit_content_height()` skips `build_for_show()`.
+#[must_use]
+pub(crate) fn measure_popover_height(snapshot: AppState, scale: f32) -> f32 {
+    fn measure_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
+        col().w(FLYOUT_WIDTH).child(popover_view(s, cx))
+    }
+    let mut rt = Runtime::new(
+        PopoverState::new(snapshot, None),
+        measure_view,
+        (FLYOUT_WIDTH, 1200.0),
+        Env::new(true, scale.max(1.0)),
+    );
+    rt.set_font_families("Inter", "ui-monospace");
+    rt.frame(0.0);
+    rt.presented("menubar-flyout")
+        .map_or(462.0, |(rect, _)| rect[3].ceil())
 }
 
 pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSurface) -> El {

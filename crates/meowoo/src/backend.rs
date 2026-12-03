@@ -55,8 +55,11 @@ use tracing::{info, warn};
 
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TIMEOUT_MS: u16 = 5000;
-/// 10 ticks × 250 ms = 2.5 s low-frequency OS `phys_footprint` sampling cadence.
-const MEMORY_POLL_TICKS: u32 = 10;
+const MEMORY_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const SYSPROXY_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const HELPER_SUPERVISE_INTERVAL: Duration = Duration::from_secs(2);
+const CHILD_SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
 const APP_UPDATE_INITIAL_CHECK_DELAY: Duration = Duration::from_secs(10);
 const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -235,11 +238,177 @@ impl Emitter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UiVisibility {
+    main_visible: bool,
+    popover_visible: bool,
+}
+
+impl UiVisibility {
+    const FOREGROUND_DEFAULT: Self = Self {
+        main_visible: true,
+        popover_visible: false,
+    };
+
+    const fn stream_profile(self) -> StreamProfile {
+        if self.main_visible {
+            StreamProfile::Full
+        } else if self.popover_visible {
+            StreamProfile::TrafficOnly
+        } else {
+            StreamProfile::Hibernate
+        }
+    }
+
+    const fn is_hibernating(self) -> bool {
+        !self.main_visible && !self.popover_visible
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamProfile {
+    Hibernate,
+    TrafficOnly,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisibilityTransition {
+    main_became_visible: bool,
+    popover_became_visible_alone: bool,
+}
+
+struct StreamSupervisor {
+    visibility: UiVisibility,
+    active: Option<ActiveStreams>,
+    full_bootstrap_done: bool,
+}
+
+impl StreamSupervisor {
+    const fn new() -> Self {
+        Self {
+            visibility: UiVisibility::FOREGROUND_DEFAULT,
+            active: None,
+            full_bootstrap_done: false,
+        }
+    }
+
+    const fn is_main_visible(&self) -> bool {
+        self.visibility.main_visible
+    }
+
+    const fn is_hibernating(&self) -> bool {
+        self.visibility.is_hibernating()
+    }
+
+    #[cfg(test)]
+    fn active_profile(&self) -> StreamProfile {
+        self.active
+            .as_ref()
+            .map_or(StreamProfile::Hibernate, |s| s.profile)
+    }
+
+    fn last_ws_memory_bytes(&self) -> Option<u64> {
+        self.active
+            .as_ref()
+            .and_then(ActiveStreams::last_ws_memory_bytes)
+    }
+
+    fn disconnect(&mut self) {
+        self.active = None;
+    }
+
+    fn reconcile(
+        &mut self,
+        client: Option<&CoreClient>,
+        core_running: bool,
+        log_level: meowoo_model::LogLevel,
+        emit: &Arc<Emitter>,
+    ) {
+        let desired = if core_running && client.is_some() {
+            self.visibility.stream_profile()
+        } else {
+            StreamProfile::Hibernate
+        };
+        match desired {
+            StreamProfile::Hibernate => {
+                self.active = None;
+            }
+            StreamProfile::TrafficOnly => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.profile == StreamProfile::TrafficOnly)
+                {
+                    return;
+                }
+                if let Some(c) = client {
+                    self.active = Some(connect_streams(
+                        c,
+                        StreamProfile::TrafficOnly,
+                        log_level,
+                        Arc::clone(emit),
+                    ));
+                }
+            }
+            StreamProfile::Full => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.profile == StreamProfile::Full && s.log_level == log_level)
+                {
+                    return;
+                }
+                if let Some(c) = client {
+                    self.active = Some(connect_streams(
+                        c,
+                        StreamProfile::Full,
+                        log_level,
+                        Arc::clone(emit),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn reconnect(
+        &mut self,
+        client: Option<&CoreClient>,
+        core_running: bool,
+        log_level: meowoo_model::LogLevel,
+        emit: &Arc<Emitter>,
+    ) {
+        self.disconnect();
+        self.reconcile(client, core_running, log_level, emit);
+    }
+
+    fn set_visibility(
+        &mut self,
+        next: UiVisibility,
+        client: Option<&CoreClient>,
+        core_running: bool,
+        log_level: meowoo_model::LogLevel,
+        emit: &Arc<Emitter>,
+    ) -> VisibilityTransition {
+        let prev = self.visibility;
+        self.visibility = next;
+        self.reconcile(client, core_running, log_level, emit);
+        VisibilityTransition {
+            main_became_visible: !prev.main_visible && next.main_visible,
+            popover_became_visible_alone: !next.main_visible
+                && !prev.popover_visible
+                && next.popover_visible,
+        }
+    }
+}
+
 struct ActiveStreams {
-    _traffic: StreamHandle,
-    _memory: StreamHandle,
-    _connections: StreamHandle,
-    _logs: StreamHandle,
+    profile: StreamProfile,
+    log_level: meowoo_model::LogLevel,
+    _traffic: Option<StreamHandle>,
+    _memory: Option<StreamHandle>,
+    _connections: Option<StreamHandle>,
+    _logs: Option<StreamHandle>,
     ws_memory_bytes: Arc<AtomicU64>,
     _pump_cancel: CancellationToken,
 }
@@ -345,7 +514,7 @@ async fn run_backend_with_services<
     let mut managed_core: Option<ManagedCore> = None;
     let mut pending_under_helper = false;
     let mut client: Option<CoreClient> = None;
-    let mut streams: Option<ActiveStreams> = None;
+    let mut streams = StreamSupervisor::new();
     let mut delay_cancel: Option<CancellationToken> = None;
     let mut backoff_deadline: Option<tokio::time::Instant> = None;
     let mut last_emitted_memory: Option<ProcessMemorySnapshot> = None;
@@ -367,9 +536,30 @@ async fn run_backend_with_services<
     };
     let mut sysproxy_coord = SysproxyCoordinator::new(sysproxy, initial_sysproxy_state);
 
+    let mut initial_cmds = Vec::new();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let UiCommand::SetUiVisibility {
+            main_visible,
+            popover_visible,
+        } = cmd
+        {
+            streams.visibility = UiVisibility {
+                main_visible,
+                popover_visible,
+            };
+        } else {
+            initial_cmds.push(cmd);
+        }
+    }
+
     // Bridge blocking UI command receiver onto an async channel so UI commands wake the backend
-    // immediately instead of waiting for the 250ms housekeeping ticker.
+    // immediately without polling.
     let (async_cmd_tx, mut async_cmd_rx) = async_mpsc::channel::<UiCommand>(128);
+    for cmd in initial_cmds {
+        if async_cmd_tx.try_send(cmd).is_err() {
+            break;
+        }
+    }
     if let Err(err) = std::thread::Builder::new()
         .name("meowoo-cmd-bridge".into())
         .spawn(move || {
@@ -407,16 +597,21 @@ async fn run_backend_with_services<
         &internal_tx,
     )
     .await;
-    sample_and_emit_memory(
-        machine.status.is_running(),
-        active_core_pid(managed_core.as_ref(), &helper),
-        streams.as_ref(),
-        &mut last_emitted_memory,
-        &emit,
-    );
+    if streams.is_main_visible() {
+        sample_and_emit_memory(
+            machine.status.is_running(),
+            active_core_pid(managed_core.as_ref(), &helper),
+            &streams,
+            &mut last_emitted_memory,
+            &emit,
+        );
+    }
 
-    let mut ticker = tokio::time::interval(Duration::from_millis(250));
-    let mut slow_poll_ticks: u32 = 0;
+    let mut memory_ticker = delayed_interval(MEMORY_POLL_INTERVAL);
+    let mut snapshot_ticker = delayed_interval(SNAPSHOT_POLL_INTERVAL);
+    let mut sysproxy_ticker = delayed_interval(SYSPROXY_POLL_INTERVAL);
+    let mut helper_supervise_ticker = delayed_interval(HELPER_SUPERVISE_INTERVAL);
+    let mut child_supervise_ticker = delayed_interval(CHILD_SUPERVISE_INTERVAL);
 
     loop {
         tokio::select! {
@@ -431,6 +626,7 @@ async fn run_backend_with_services<
 
                 let mut should_quit = false;
                 let mut should_sample_memory = false;
+                let mut force_memory_sample = false;
                 for cmd in batch {
                     if matches!(cmd, UiCommand::Quit) {
                         should_quit = true;
@@ -465,7 +661,8 @@ async fn run_backend_with_services<
                         }
                         continue;
                     }
-                    should_sample_memory = true;
+                    let was_main_visible = streams.is_main_visible();
+                    let is_visibility_cmd = matches!(cmd, UiCommand::SetUiVisibility { .. });
                     handle_command(
                         cmd,
                         &dirs,
@@ -487,15 +684,28 @@ async fn run_backend_with_services<
                         &mut app_updater,
                         &emit,
                     ).await;
+                    if is_visibility_cmd {
+                        if !was_main_visible && streams.is_main_visible() {
+                            force_memory_sample = true;
+                            memory_ticker.reset();
+                            snapshot_ticker.reset();
+                        }
+                    } else if streams.is_main_visible() {
+                        should_sample_memory = true;
+                    }
                 }
                 if should_quit {
                     break;
                 }
-                if should_sample_memory {
+                if force_memory_sample {
+                    last_emitted_memory = None;
+                    should_sample_memory = true;
+                }
+                if should_sample_memory && streams.is_main_visible() {
                     sample_and_emit_memory(
                         machine.status.is_running(),
                         active_core_pid(managed_core.as_ref(), &helper),
-                        streams.as_ref(),
+                        &streams,
                         &mut last_emitted_memory,
                         &emit,
                     );
@@ -505,114 +715,107 @@ async fn run_backend_with_services<
                 sysproxy_coord.on_task_done(done, &emit);
             }
             Some((started_gen, observed)) = sysproxy_coord.inspect_rx.recv() => {
+                let policy = if streams.is_hibernating() {
+                    InspectEmitPolicy::OnChangeOnly
+                } else {
+                    InspectEmitPolicy::Always
+                };
                 sysproxy_coord.on_periodic_inspect_done(
                     started_gen,
                     observed,
                     !async_cmd_rx.is_empty(),
+                    policy,
                     &emit,
                 );
             }
-            _ = ticker.tick() => {
-                let mut should_sample_memory = false;
-
-                // Periodic silent background app update check when enabled
-                if let Some(due) = app_updater.next_auto_check
-                    && tokio::time::Instant::now() >= due
-                {
-                    app_updater.set_auto_check(settings.auto_check_app_update);
-                    if settings.auto_check_app_update {
-                        let _ = step_app_update(
-                            AppUpdateEvent::CheckRequested { manual: false },
-                            &dirs,
-                            &store,
-                            &mut sysproxy_coord,
-                            &settings,
-                            active_port,
-                            mode,
-                            &mut machine,
-                            &mut managed_core,
-                            &mut pending_under_helper,
-                            &mut helper,
-                            &mut client,
-                            &mut streams,
-                            &mut delay_cancel,
-                            &mut backoff_deadline,
-                            &internal_tx,
-                            &mut app_updater,
-                            &emit,
-                        )
-                        .await;
-                    }
-                }
-
-                // Supervise running user-mode core child process BEFORE sampling memory so exited children
-                // are reaped and never fall back to stale memory readings.
-                if let Some(core) = managed_core.as_mut()
-                    && let Ok(Some(exit)) = core.try_wait()
-                {
-                    managed_core = None;
-                    let fx = machine.step(CoreEvent::ProcessExited {
-                        code: exit.code(),
-                        reason: format!("核心进程意外退出 ({exit})"),
-                    });
-                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                    let eff = effective_settings(&settings, active_port);
-                    execute_effects(
-                        fx,
+            _ = sleep_until_opt(app_updater.next_auto_check), if app_updater.next_auto_check.is_some() => {
+                app_updater.set_auto_check(settings.auto_check_app_update);
+                if settings.auto_check_app_update {
+                    let _ = step_app_update(
+                        AppUpdateEvent::CheckRequested { manual: false },
                         &dirs,
                         &store,
-                        &eff,
+                        &mut sysproxy_coord,
+                        &settings,
+                        active_port,
                         mode,
-                        &emit,
+                        &mut machine,
                         &mut managed_core,
                         &mut pending_under_helper,
                         &mut helper,
                         &mut client,
                         &mut streams,
+                        &mut delay_cancel,
                         &mut backoff_deadline,
                         &internal_tx,
-                    ).await;
-                    should_sample_memory = true;
-                }
-
-                // Fire backoff timer if due
-                if let Some(due) = backoff_deadline
-                    && tokio::time::Instant::now() >= due
-                {
-                    backoff_deadline = None;
-                    let fx = machine.step(CoreEvent::BackoffElapsed);
-                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                    let eff = effective_settings(&settings, active_port);
-                    execute_effects(
-                        fx,
-                        &dirs,
-                        &store,
-                        &eff,
-                        mode,
+                        &mut app_updater,
                         &emit,
-                        &mut managed_core,
-                        &mut pending_under_helper,
-                        &mut helper,
-                        &mut client,
-                        &mut streams,
-                        &mut backoff_deadline,
-                        &internal_tx,
-                    ).await;
-                    should_sample_memory = true;
+                    )
+                    .await;
                 }
-
-                // Low-frequency OS memory sampling (every 2.5s regardless of core status so client memory stays live)
-                slow_poll_ticks = slow_poll_ticks.wrapping_add(1);
-                if slow_poll_ticks.is_multiple_of(MEMORY_POLL_TICKS) {
-                    should_sample_memory = true;
+            }
+            _ = sleep_until_opt(backoff_deadline), if backoff_deadline.is_some() => {
+                backoff_deadline = None;
+                let fx = machine.step(CoreEvent::BackoffElapsed);
+                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                let eff = effective_settings(&settings, active_port);
+                execute_effects(
+                    fx,
+                    &dirs,
+                    &store,
+                    &eff,
+                    mode,
+                    &emit,
+                    &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
+                    &mut client,
+                    &mut streams,
+                    &mut backoff_deadline,
+                    &internal_tx,
+                )
+                .await;
+                if streams.is_main_visible() {
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        active_core_pid(managed_core.as_ref(), &helper),
+                        &streams,
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
                 }
-
-                // Supervise helper-managed core every 2s (detect unexpected core exit or helper disconnect)
-                if slow_poll_ticks.is_multiple_of(8)
-                    && machine.status.is_under_helper()
-                    && !helper.op_in_flight
-                    && let Some(exit_reason) = supervise_helper_core(&mut helper, &emit).await
+            }
+            _ = child_supervise_ticker.tick(), if managed_core.is_some() => {
+                if reap_exited_user_core(
+                    &dirs,
+                    &store,
+                    &settings,
+                    active_port,
+                    mode,
+                    &mut machine,
+                    &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
+                    &mut client,
+                    &mut streams,
+                    &mut backoff_deadline,
+                    &internal_tx,
+                    &emit,
+                )
+                .await
+                    && streams.is_main_visible()
                 {
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        active_core_pid(managed_core.as_ref(), &helper),
+                        &streams,
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
+                }
+            }
+            _ = helper_supervise_ticker.tick(), if machine.status.is_under_helper() && !helper.op_in_flight => {
+                if let Some(exit_reason) = supervise_helper_core(&mut helper, &emit).await {
                     let fx = machine.step(CoreEvent::ProcessExited {
                         code: None,
                         reason: exit_reason,
@@ -635,28 +838,51 @@ async fn run_backend_with_services<
                         &internal_tx,
                     )
                     .await;
-                    should_sample_memory = true;
-                }
-
-                if should_sample_memory {
-                    sample_and_emit_memory(
-                        machine.status.is_running(),
-                        active_core_pid(managed_core.as_ref(), &helper),
-                        streams.as_ref(),
-                        &mut last_emitted_memory,
-                        &emit,
-                    );
-                }
-
-                // Periodic light refresh (every 4s while core is running)
-                if slow_poll_ticks.is_multiple_of(16)
-                    && machine.status.is_running()
-                    && let Some(c) = client.as_ref()
-                {
-                    refresh_snapshots(c, &emit).await;
-                    if async_cmd_rx.is_empty() {
-                        sysproxy_coord.request_periodic_inspect(active_port.get());
+                    if streams.is_main_visible() {
+                        sample_and_emit_memory(
+                            machine.status.is_running(),
+                            active_core_pid(managed_core.as_ref(), &helper),
+                            &streams,
+                            &mut last_emitted_memory,
+                            &emit,
+                        );
                     }
+                }
+            }
+            _ = memory_ticker.tick(), if streams.is_main_visible() => {
+                let _ = reap_exited_user_core(
+                    &dirs,
+                    &store,
+                    &settings,
+                    active_port,
+                    mode,
+                    &mut machine,
+                    &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
+                    &mut client,
+                    &mut streams,
+                    &mut backoff_deadline,
+                    &internal_tx,
+                    &emit,
+                )
+                .await;
+                sample_and_emit_memory(
+                    machine.status.is_running(),
+                    active_core_pid(managed_core.as_ref(), &helper),
+                    &streams,
+                    &mut last_emitted_memory,
+                    &emit,
+                );
+            }
+            _ = snapshot_ticker.tick(), if streams.is_main_visible() && machine.status.is_running() => {
+                if let Some(c) = client.as_ref() {
+                    refresh_snapshots(c, &emit).await;
+                }
+            }
+            _ = sysproxy_ticker.tick(), if machine.status.is_running() => {
+                if async_cmd_rx.is_empty() {
+                    sysproxy_coord.request_periodic_inspect(active_port.get());
                 }
             }
             Some(ev) = internal_rx.recv() => {
@@ -678,13 +904,15 @@ async fn run_backend_with_services<
                     &mut backoff_deadline,
                     &internal_tx,
                 ).await;
-                sample_and_emit_memory(
-                    machine.status.is_running(),
-                    active_core_pid(managed_core.as_ref(), &helper),
-                    streams.as_ref(),
-                    &mut last_emitted_memory,
-                    &emit,
-                );
+                if streams.is_main_visible() {
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        active_core_pid(managed_core.as_ref(), &helper),
+                        &streams,
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
+                }
             }
             Some(helper_msg) = helper.rx.recv() => {
                 handle_helper_async_msg(
@@ -705,13 +933,15 @@ async fn run_backend_with_services<
                     &emit,
                 )
                 .await;
-                sample_and_emit_memory(
-                    machine.status.is_running(),
-                    active_core_pid(managed_core.as_ref(), &helper),
-                    streams.as_ref(),
-                    &mut last_emitted_memory,
-                    &emit,
-                );
+                if streams.is_main_visible() {
+                    sample_and_emit_memory(
+                        machine.status.is_running(),
+                        active_core_pid(managed_core.as_ref(), &helper),
+                        &streams,
+                        &mut last_emitted_memory,
+                        &emit,
+                    );
+                }
             }
             Some(msg) = app_updater.rx.recv() => {
                 let quit_for_update = handle_app_update_internal(
@@ -758,6 +988,75 @@ async fn run_backend_with_services<
     }
 }
 
+fn delayed_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_opt<T>(rx: &mut Option<async_mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reap_exited_user_core<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut StreamSupervisor,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) -> bool {
+    let Some(core) = managed_core.as_mut() else {
+        return false;
+    };
+    let Ok(Some(exit)) = core.try_wait() else {
+        return false;
+    };
+    *managed_core = None;
+    let fx = machine.step(CoreEvent::ProcessExited {
+        code: exit.code(),
+        reason: format!("核心进程意外退出 ({exit})"),
+    });
+    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+    let eff = effective_settings(settings, active_port);
+    execute_effects(
+        fx,
+        dirs,
+        store,
+        &eff,
+        mode,
+        emit,
+        managed_core,
+        pending_under_helper,
+        helper,
+        client,
+        streams,
+        backoff_deadline,
+        internal_tx,
+    )
+    .await;
+    true
+}
+
 async fn teardown_core_and_proxy<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
@@ -767,7 +1066,7 @@ async fn teardown_core_and_proxy<
     machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     delay_cancel: &mut Option<CancellationToken>,
 ) {
     info!("shutting down Meowoo backend");
@@ -778,7 +1077,7 @@ async fn teardown_core_and_proxy<
     if let Ok(st) = disable_sysproxy_if_ours(sysproxy_coord.service(), active_port.get()).await {
         sysproxy_coord.note_observed_state(st);
     }
-    drop(streams.take());
+    streams.disconnect();
     if let Some(mut core) = managed_core.take() {
         core.stop_gracefully().await;
     }
@@ -811,7 +1110,7 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
 ) {
@@ -899,29 +1198,26 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                 }
             }
             CoreEffect::DisconnectStreams => {
-                *streams = None;
+                streams.disconnect();
             }
             CoreEffect::ConnectStreams => {
                 if let Some(c) = client.clone() {
                     replay_active_disabled_rules(&c, dirs, settings).await;
-                    *streams = Some(connect_streams(&c, settings.log_level, Arc::clone(emit)));
+                    streams.reconnect(Some(&c), true, settings.log_level, emit);
+                    let full_bootstrap = streams.is_main_visible();
+                    streams.full_bootstrap_done = full_bootstrap;
                     let emit_c = Arc::clone(emit);
                     let mixed_port = settings.mixed_port.get();
                     tokio::spawn(async move {
-                        let (caps, dns_stats) = c.probe_capabilities().await;
-                        emit_c.send(BackendEvent::Capabilities {
-                            capabilities: caps,
-                            dns_stats,
-                        });
-                        refresh_snapshots(&c, &emit_c).await;
-                        if let Ok(cfg) = c.configs().await {
-                            emit_c.send(BackendEvent::Config(cfg));
-                        }
-                        if let Some(exit) = lookup_exit_ip(mixed_port).await {
-                            emit_c.send(BackendEvent::ExitIp {
-                                ip: exit.ip,
-                                location: exit.location_label,
-                            });
+                        if full_bootstrap {
+                            bootstrap_main_visible_state(&c, mixed_port, &emit_c, true).await;
+                        } else {
+                            if let Ok(cfg) = c.configs().await {
+                                emit_c.send(BackendEvent::Config(cfg));
+                            }
+                            if let Ok(proxies) = c.proxies().await {
+                                emit_c.send(BackendEvent::Proxies(proxies));
+                            }
                         }
                     });
                 }
@@ -1236,7 +1532,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
 ) {
     if helper.should_supervise_under_helper() {
@@ -1339,7 +1635,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     }
 
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
-    *streams = None;
+    streams.disconnect();
     if let Some(mut old) = managed_core.take() {
         old.stop_gracefully().await;
     }
@@ -1405,7 +1701,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     delay_cancel: &mut Option<CancellationToken>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -1758,7 +2054,9 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                         if let Ok(cfg) = c.configs().await {
                             emit.send(BackendEvent::Config(cfg));
                         }
-                        refresh_snapshots(c, emit).await;
+                        if streams.is_main_visible() {
+                            refresh_snapshots(c, emit).await;
+                        }
                     }
                     emit.toast(
                         ToastLevel::Success,
@@ -1851,7 +2149,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 if let Err(e) = c.set_log_level(level).await {
                     emit.toast_formatted_error("切换日志级别失败", format_client_error(&e));
                 } else {
-                    *streams = Some(connect_streams(c, level, Arc::clone(emit)));
+                    streams.reconcile(Some(c), machine.status.is_running(), level, emit);
                 }
             }
         }
@@ -2560,6 +2858,45 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             settings.color_theme = next.color_theme;
             save_settings(dirs, settings);
         }
+        UiCommand::SetUiVisibility {
+            main_visible,
+            popover_visible,
+        } => {
+            let transition = streams.set_visibility(
+                UiVisibility {
+                    main_visible,
+                    popover_visible,
+                },
+                client.as_ref(),
+                machine.status.is_running(),
+                settings.log_level,
+                emit,
+            );
+            if transition.main_became_visible {
+                if machine.status.is_running()
+                    && let Some(c) = client.clone()
+                {
+                    let need_initial_probes = !streams.full_bootstrap_done;
+                    streams.full_bootstrap_done = true;
+                    let emit_c = Arc::clone(emit);
+                    let mixed_port = active_port.get();
+                    tokio::spawn(async move {
+                        bootstrap_main_visible_state(&c, mixed_port, &emit_c, need_initial_probes)
+                            .await;
+                    });
+                }
+            } else if transition.popover_became_visible_alone
+                && machine.status.is_running()
+                && let Some(c) = client.clone()
+            {
+                let emit_c = Arc::clone(emit);
+                tokio::spawn(async move {
+                    if let Ok(proxies) = c.proxies().await {
+                        emit_c.send(BackendEvent::Proxies(proxies));
+                    }
+                });
+            }
+        }
         UiCommand::Quit => {}
     }
 }
@@ -2581,7 +2918,7 @@ async fn handle_app_update_internal<
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     delay_cancel: &mut Option<CancellationToken>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -2723,7 +3060,7 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     delay_cancel: &mut Option<CancellationToken>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -3219,6 +3556,12 @@ impl SysproxyIntent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectEmitPolicy {
+    Always,
+    OnChangeOnly,
+}
+
 enum SysproxyExecOutcome {
     Enable(Result<EnableSystemProxyOutcome, SystemProxyError>),
     ForceTakeover(Result<SystemProxyState, SystemProxyError>),
@@ -3304,6 +3647,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         started_gen: u64,
         observed: Option<SystemProxyState>,
         has_queued_ui_cmds: bool,
+        policy: InspectEmitPolicy,
         emit: &Emitter,
     ) {
         self.periodic_inspect_in_flight = false;
@@ -3313,8 +3657,11 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             return;
         }
         if let Some(sp) = observed {
+            let changed = self.known_state != sp;
             self.known_state = sp.clone();
-            emit.send(BackendEvent::SystemProxy(sp));
+            if changed || policy == InspectEmitPolicy::Always {
+                emit.send(BackendEvent::SystemProxy(sp));
+            }
         }
     }
 
@@ -4076,7 +4423,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     emit: &Arc<Emitter>,
 ) -> Result<(), String> {
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
@@ -4089,7 +4436,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     if machine.status.is_under_helper()
         && let Some(hc) = helper.client()
     {
-        *streams = None;
+        streams.disconnect();
         match hc.apply_core(new_yaml.clone(), tun_req).await {
             Ok(status) => {
                 let _ = atomic_write_private(&dirs.config_yaml, new_yaml.as_bytes());
@@ -4102,7 +4449,12 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                     let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
                     let _ = step_supervision_running(machine, ver, status.core_pid, true);
                     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                    *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+                    streams.reconnect(
+                        Some(c),
+                        machine.status.is_running(),
+                        settings.log_level,
+                        emit,
+                    );
                 }
                 return Ok(());
             }
@@ -4120,7 +4472,12 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                     }
                     if let Some(c) = client.as_ref() {
                         replay_active_disabled_rules(c, dirs, settings).await;
-                        *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+                        streams.reconnect(
+                            Some(c),
+                            machine.status.is_running(),
+                            settings.log_level,
+                            emit,
+                        );
                     }
                 }
                 return Err(err.to_string());
@@ -4137,7 +4494,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     }
     let _ = std::fs::remove_file(&candidate_path);
 
-    *streams = None;
+    streams.disconnect();
     if let Some(mut old_core) = managed_core.take() {
         old_core.stop_gracefully().await;
     }
@@ -4177,7 +4534,12 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                 if let Some(c) = client.as_ref() {
                     let _ = health_check(c, old_port.get(), Duration::from_secs(5)).await;
                     replay_active_disabled_rules(c, dirs, settings).await;
-                    *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+                    streams.reconnect(
+                        Some(c),
+                        machine.status.is_running(),
+                        settings.log_level,
+                        emit,
+                    );
                 }
             }
             return Err(err);
@@ -4194,7 +4556,12 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
     if let Some(c) = client.as_ref() {
         replay_active_disabled_rules(c, dirs, settings).await;
-        *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
+        streams.reconnect(
+            Some(c),
+            machine.status.is_running(),
+            settings.log_level,
+            emit,
+        );
     }
     Ok(())
 }
@@ -4374,7 +4741,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -4670,7 +5037,7 @@ async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -4787,7 +5154,7 @@ async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -4936,7 +5303,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -4964,7 +5331,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
     };
 
     // Release user-mode core before helper binds the same mixed port & control socket.
-    *streams = None;
+    streams.disconnect();
     if let Some(mut old) = managed_core.take() {
         old.stop_gracefully().await;
     }
@@ -5131,14 +5498,14 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
     pending_under_helper: &mut bool,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
-    streams: &mut Option<ActiveStreams>,
+    streams: &mut StreamSupervisor,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
 ) {
     let eff = effective_settings(settings, active_port);
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
-    *streams = None;
+    streams.disconnect();
     let _ = std::fs::remove_file(&dirs.control_sock);
 
     let Ok(secret) = ensure_secret_file(dirs) else {
@@ -5294,76 +5661,153 @@ fn emit_memory_if_changed(
 fn sample_and_emit_memory(
     core_running: bool,
     core_pid: Option<u32>,
-    streams: Option<&ActiveStreams>,
+    streams: &StreamSupervisor,
     last_emitted: &mut Option<ProcessMemorySnapshot>,
     emit: &Emitter,
 ) {
-    let snapshot = sample_process_memory(
-        core_running,
-        core_pid,
-        streams.and_then(ActiveStreams::last_ws_memory_bytes),
-    );
+    let snapshot = sample_process_memory(core_running, core_pid, streams.last_ws_memory_bytes());
     emit_memory_if_changed(last_emitted, snapshot, emit);
 }
 
 fn connect_streams(
     client: &CoreClient,
+    profile: StreamProfile,
     log_level: meowoo_model::LogLevel,
     emit: Arc<Emitter>,
 ) -> ActiveStreams {
-    let (traffic_tx, mut traffic_rx) = async_mpsc::channel(8);
-    let (memory_tx, mut memory_rx) = async_mpsc::channel(8);
-    let (conn_tx, mut conn_rx) = async_mpsc::channel(4);
-    let (log_tx, mut log_rx) = async_mpsc::channel::<LogEntry>(128);
-
-    let h_traffic = client.spawn_traffic_stream(traffic_tx);
-    let h_memory = client.spawn_memory_stream(memory_tx);
-    let h_conn = client.spawn_connections_stream(1000, conn_tx);
-    let h_logs = client.spawn_logs_stream(log_level, log_tx);
+    let (h_traffic, traffic_rx) = match profile {
+        StreamProfile::Hibernate => (None, None),
+        StreamProfile::TrafficOnly | StreamProfile::Full => {
+            let (tx, rx) = async_mpsc::channel(8);
+            (Some(client.spawn_traffic_stream(tx)), Some(rx))
+        }
+    };
+    let (h_memory, memory_rx, h_conn, conn_rx, h_logs, log_rx) = match profile {
+        StreamProfile::Hibernate | StreamProfile::TrafficOnly => {
+            (None, None, None, None, None, None)
+        }
+        StreamProfile::Full => {
+            let (memory_tx, memory_rx) = async_mpsc::channel(8);
+            let (conn_tx, conn_rx) = async_mpsc::channel(4);
+            let (log_tx, log_rx) = async_mpsc::channel::<LogEntry>(128);
+            (
+                Some(client.spawn_memory_stream(memory_tx)),
+                Some(memory_rx),
+                Some(client.spawn_connections_stream(1000, conn_tx)),
+                Some(conn_rx),
+                Some(client.spawn_logs_stream(log_level, log_tx)),
+                Some(log_rx),
+            )
+        }
+    };
 
     let ws_memory_bytes = Arc::new(AtomicU64::new(0));
     let ws_memory_sink = Arc::clone(&ws_memory_bytes);
 
     let cancel = CancellationToken::new();
     let pump_cancel = cancel.clone();
-    tokio::spawn(async move {
-        let mut log_batch = Vec::with_capacity(32);
-        let mut flush = tokio::time::interval(Duration::from_millis(500));
-        loop {
-            tokio::select! {
-                _ = pump_cancel.cancelled() => break,
-                Some(sample) = traffic_rx.recv() => {
-                    emit.send(BackendEvent::Traffic(sample));
-                }
-                Some(mem) = memory_rx.recv() => {
-                    // Cache `/memory` WS only as a fallback when OS `phys_footprint` cannot inspect the core PID.
-                    ws_memory_sink.store(mem.inuse, Ordering::Relaxed);
-                }
-                Some(conns) = conn_rx.recv() => {
-                    emit.send(BackendEvent::Connections(conns));
-                }
-                Some(entry) = log_rx.recv() => {
-                    log_batch.push(entry);
-                    if log_batch.len() >= 32 {
-                        emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
-                    }
-                }
-                _ = flush.tick() => {
-                    if !log_batch.is_empty() {
-                        emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
-                    }
-                }
-            }
-        }
-    });
+    tokio::spawn(run_stream_pump(
+        pump_cancel,
+        traffic_rx,
+        memory_rx,
+        conn_rx,
+        log_rx,
+        ws_memory_sink,
+        emit,
+    ));
 
     ActiveStreams {
+        profile,
+        log_level,
         _traffic: h_traffic,
         _memory: h_memory,
         _connections: h_conn,
         _logs: h_logs,
         ws_memory_bytes,
         _pump_cancel: cancel,
+    }
+}
+
+async fn run_stream_pump(
+    pump_cancel: CancellationToken,
+    mut traffic_rx: Option<async_mpsc::Receiver<meowoo_model::TrafficSample>>,
+    mut memory_rx: Option<async_mpsc::Receiver<meowoo_model::MemorySample>>,
+    mut conn_rx: Option<async_mpsc::Receiver<meowoo_model::ConnectionsSnapshot>>,
+    mut log_rx: Option<async_mpsc::Receiver<LogEntry>>,
+    ws_memory_sink: Arc<AtomicU64>,
+    emit: Arc<Emitter>,
+) {
+    let mut log_batch = Vec::with_capacity(32);
+    let mut flush = delayed_interval(Duration::from_millis(500));
+    loop {
+        if traffic_rx.is_none() && memory_rx.is_none() && conn_rx.is_none() && log_rx.is_none() {
+            break;
+        }
+        tokio::select! {
+            _ = pump_cancel.cancelled() => break,
+            res = recv_opt(&mut traffic_rx), if traffic_rx.is_some() => match res {
+                Some(sample) => emit.send(BackendEvent::Traffic(sample)),
+                None => traffic_rx = None,
+            },
+            res = recv_opt(&mut memory_rx), if memory_rx.is_some() => match res {
+                Some(mem) => {
+                    // Cache `/memory` WS only as a fallback when OS `phys_footprint` cannot inspect the core PID.
+                    ws_memory_sink.store(mem.inuse, Ordering::Relaxed);
+                }
+                None => memory_rx = None,
+            },
+            res = recv_opt(&mut conn_rx), if conn_rx.is_some() => match res {
+                Some(conns) => emit.send(BackendEvent::Connections(conns)),
+                None => conn_rx = None,
+            },
+            res = recv_opt(&mut log_rx), if log_rx.is_some() => match res {
+                Some(entry) => {
+                    log_batch.push(entry);
+                    if log_batch.len() >= 32 {
+                        emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
+                    }
+                }
+                None => {
+                    if !log_batch.is_empty() {
+                        emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
+                    }
+                    log_rx = None;
+                }
+            },
+            _ = flush.tick(), if log_rx.is_some() => {
+                if !log_batch.is_empty() {
+                    emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
+                }
+            }
+        }
+    }
+}
+
+async fn bootstrap_main_visible_state(
+    client: &CoreClient,
+    mixed_port: u16,
+    emit: &Arc<Emitter>,
+    include_initial_probes: bool,
+) {
+    if include_initial_probes {
+        let (caps, dns_stats) = client.probe_capabilities().await;
+        emit.send(BackendEvent::Capabilities {
+            capabilities: caps,
+            dns_stats,
+        });
+    }
+    refresh_snapshots(client, emit).await;
+    if let Ok(conns) = client.connections().await {
+        emit.send(BackendEvent::Connections(conns));
+    }
+    if let Ok(cfg) = client.configs().await {
+        emit.send(BackendEvent::Config(cfg));
+    }
+    if include_initial_probes && let Some(exit) = lookup_exit_ip(mixed_port).await {
+        emit.send(BackendEvent::ExitIp {
+            ip: exit.ip,
+            location: exit.location_label,
+        });
     }
 }
 
@@ -6115,7 +6559,13 @@ mod tests {
                 .await
                 .expect("inspect timed out")
                 .expect("inspect channel closed");
-        coord.on_periodic_inspect_done(started_gen, observed, true, &emit);
+        coord.on_periodic_inspect_done(
+            started_gen,
+            observed,
+            true,
+            InspectEmitPolicy::Always,
+            &emit,
+        );
         assert!(
             drain_events(&ev_rx).is_empty(),
             "periodic inspect must not emit stale SystemProxy while UI commands are queued"
@@ -6129,7 +6579,13 @@ mod tests {
                 .expect("inspect timed out")
                 .expect("inspect channel closed");
         coord.request_toggle(17890);
-        coord.on_periodic_inspect_done(started_gen, observed, false, &emit);
+        coord.on_periodic_inspect_done(
+            started_gen,
+            observed,
+            false,
+            InspectEmitPolicy::Always,
+            &emit,
+        );
         assert!(
             drain_events(&ev_rx).is_empty(),
             "stale periodic inspect must not overwrite an in-flight user toggle"
@@ -6149,7 +6605,13 @@ mod tests {
                 .await
                 .expect("inspect timed out")
                 .expect("inspect channel closed");
-        coord.on_periodic_inspect_done(started_gen, observed, false, &emit);
+        coord.on_periodic_inspect_done(
+            started_gen,
+            observed,
+            false,
+            InspectEmitPolicy::Always,
+            &emit,
+        );
         assert!(matches!(
             drain_events(&ev_rx).as_slice(),
             [BackendEvent::SystemProxy(SystemProxyState::Ours {
@@ -9350,5 +9812,696 @@ rules:
             .await
             .expect("shutdown timeout")
             .expect("actor panic");
+    }
+
+    fn sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut padded = data.to_vec();
+        padded.push(0x80);
+        while padded.len() % 64 != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in padded.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(*word);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let tmp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = tmp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn ws_text_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.push(0x81);
+        assert!(payload.len() < 126);
+        frame.push(payload.len() as u8);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn stream_supervisor_converges_three_visibility_states_and_reconciles_restarts_and_log_level()
+     {
+        use std::collections::BTreeMap;
+
+        use base64::Engine as _;
+        use meowoo_model::LogLevel;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws server");
+        let addr = listener.local_addr().expect("mock ws local addr");
+        let active_by_route: Arc<Mutex<BTreeMap<String, usize>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_cancel = CancellationToken::new();
+
+        let srv_active = Arc::clone(&active_by_route);
+        let srv_paths = Arc::clone(&seen_paths);
+        let srv_cancel = server_cancel.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let active = Arc::clone(&srv_active);
+                        let paths = Arc::clone(&srv_paths);
+                        let conn_cancel = srv_cancel.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let full_path = request_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .to_string();
+                            let route = full_path
+                                .split('?')
+                                .next()
+                                .unwrap_or("/")
+                                .to_string();
+                            let mut ws_key = String::new();
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let trimmed = hdr.trim();
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':')
+                                    && k.eq_ignore_ascii_case("sec-websocket-key")
+                                {
+                                    ws_key = v.trim().to_string();
+                                }
+                            }
+                            if ws_key.is_empty() {
+                                return;
+                            }
+                            let accept_input = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                            let accept = base64::engine::general_purpose::STANDARD
+                                .encode(sha1_digest(accept_input.as_bytes()));
+                            let response = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if w.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+
+                            paths.lock().expect("lock paths").push(full_path);
+                            {
+                                let mut map = active.lock().expect("lock active");
+                                *map.entry(route.clone()).or_insert(0) += 1;
+                            }
+
+                            if route == "/traffic" {
+                                let _ = w.write_all(&ws_text_frame(br#"{"up":123,"down":456}"#)).await;
+                            } else if route == "/memory" {
+                                let _ = w.write_all(&ws_text_frame(br#"{"inuse":4096,"oslimit":0}"#)).await;
+                            }
+                            let _ = w.flush().await;
+
+                            let mut drain = [0u8; 64];
+                            loop {
+                                tokio::select! {
+                                    _ = conn_cancel.cancelled() => break,
+                                    res = reader.read(&mut drain) => {
+                                        match res {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            let mut map = active.lock().expect("lock active");
+                            if let Some(count) = map.get_mut(&route) {
+                                *count = count.saturating_sub(1);
+                                if *count == 0 {
+                                    map.remove(&route);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        async fn wait_for_routes(
+            active: &Arc<Mutex<BTreeMap<String, usize>>>,
+            expected: &[(&str, usize)],
+        ) {
+            let target: BTreeMap<String, usize> = expected
+                .iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|(k, c)| ((*k).to_string(), *c))
+                .collect();
+            let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < dl {
+                let current = active.lock().expect("lock active").clone();
+                if current == target {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let actual = active.lock().expect("lock active").clone();
+            panic!("timed out waiting for routes {target:?}; actual={actual:?}");
+        }
+
+        let client = CoreClient::new(ControlEndpoint::Tcp(addr), Some("test-secret".into()));
+        let (emit, ev_rx) = test_emitter();
+        let mut streams = StreamSupervisor::new();
+
+        let t_bg = streams.set_visibility(
+            UiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        assert!(!t_bg.main_became_visible);
+        assert!(!t_bg.popover_became_visible_alone);
+        assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+        wait_for_routes(&active_by_route, &[]).await;
+
+        let t_pop = streams.set_visibility(
+            UiVisibility {
+                main_visible: false,
+                popover_visible: true,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        assert!(!t_pop.main_became_visible);
+        assert!(t_pop.popover_became_visible_alone);
+        assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+        wait_for_routes(&active_by_route, &[("/traffic", 1)]).await;
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_traffic = false;
+        while tokio::time::Instant::now() < dl {
+            if let Ok(BackendEvent::Traffic(s)) = ev_rx.try_recv()
+                && s.up == 123
+                && s.down == 456
+            {
+                saw_traffic = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_traffic,
+            "popover-only profile must deliver /traffic frames"
+        );
+
+        streams.reconcile(Some(&client), true, LogLevel::Warning, &emit);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_for_routes(&active_by_route, &[("/traffic", 1)]).await;
+
+        streams.reconnect(Some(&client), true, LogLevel::Warning, &emit);
+        wait_for_routes(&active_by_route, &[("/traffic", 1)]).await;
+
+        let t_main = streams.set_visibility(
+            UiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        assert!(t_main.main_became_visible);
+        assert!(!t_main.popover_became_visible_alone);
+        assert_eq!(streams.active_profile(), StreamProfile::Full);
+        wait_for_routes(
+            &active_by_route,
+            &[
+                ("/traffic", 1),
+                ("/memory", 1),
+                ("/connections", 1),
+                ("/logs", 1),
+            ],
+        )
+        .await;
+
+        streams.reconcile(Some(&client), true, LogLevel::Debug, &emit);
+        let debug_dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_debug_logs = false;
+        while tokio::time::Instant::now() < debug_dl {
+            if seen_paths
+                .lock()
+                .expect("lock paths")
+                .iter()
+                .any(|p| p == "/logs?level=debug&format=structured")
+            {
+                saw_debug_logs = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_debug_logs, "expected /logs reconnect with level=debug");
+        wait_for_routes(
+            &active_by_route,
+            &[
+                ("/traffic", 1),
+                ("/memory", 1),
+                ("/connections", 1),
+                ("/logs", 1),
+            ],
+        )
+        .await;
+
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Debug,
+            &emit,
+        );
+        assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+        wait_for_routes(&active_by_route, &[]).await;
+
+        streams.reconnect(Some(&client), true, LogLevel::Debug, &emit);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_for_routes(&active_by_route, &[]).await;
+
+        server_cancel.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn stream_pump_never_busy_waits_when_receivers_are_disabled_or_closed() {
+        let (emit, ev_rx) = test_emitter();
+
+        let (traffic_tx, traffic_rx) = async_mpsc::channel(4);
+        let cancel_a = CancellationToken::new();
+        let sink_a = Arc::new(AtomicU64::new(0));
+        let handle_a = tokio::spawn(run_stream_pump(
+            cancel_a.clone(),
+            Some(traffic_rx),
+            None,
+            None,
+            None,
+            Arc::clone(&sink_a),
+            Arc::clone(&emit),
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !handle_a.is_finished(),
+            "pump must remain alive while traffic_rx is open"
+        );
+        traffic_tx
+            .send(meowoo_model::TrafficSample {
+                up: 11,
+                down: 22,
+                ..meowoo_model::TrafficSample::default()
+            })
+            .await
+            .expect("send traffic");
+        let dl = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut delivered = false;
+        while tokio::time::Instant::now() < dl {
+            if let Ok(BackendEvent::Traffic(s)) = ev_rx.try_recv()
+                && s.up == 11
+                && s.down == 22
+            {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered, "expected traffic sample from pump");
+        cancel_a.cancel();
+        tokio::time::timeout(Duration::from_secs(1), handle_a)
+            .await
+            .expect("pump cancel timeout")
+            .expect("pump panic");
+
+        let (traffic_tx2, traffic_rx2) = async_mpsc::channel(4);
+        let (mem_tx2, mem_rx2) = async_mpsc::channel(4);
+        let cancel_b = CancellationToken::new();
+        let sink_b = Arc::new(AtomicU64::new(0));
+        let handle_b = tokio::spawn(run_stream_pump(
+            cancel_b,
+            Some(traffic_rx2),
+            Some(mem_rx2),
+            None,
+            None,
+            Arc::clone(&sink_b),
+            Arc::clone(&emit),
+        ));
+
+        drop(traffic_tx2);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !handle_b.is_finished(),
+            "pump must stay alive while memory_rx is open"
+        );
+        mem_tx2
+            .send(meowoo_model::MemorySample {
+                inuse: 8192,
+                oslimit: 0,
+            })
+            .await
+            .expect("send memory");
+        let dl = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < dl && sink_b.load(Ordering::Relaxed) != 8192 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sink_b.load(Ordering::Relaxed), 8192);
+
+        drop(mem_tx2);
+        tokio::time::timeout(Duration::from_secs(1), handle_b)
+            .await
+            .expect("pump must exit promptly once all receivers close")
+            .expect("pump panic");
+    }
+
+    #[tokio::test]
+    async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refresh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        let port1 = pick_free_port();
+        let port2 = pick_free_port();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let waker: SharedWaker = Arc::new(Mutex::new(Some(Box::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        }))));
+
+        struct SharedMockSystemProxy(Arc<MockSystemProxy>);
+        impl SystemProxyBackend for SharedMockSystemProxy {
+            fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
+                self.0.current()
+            }
+            fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
+                self.0.set(host, port, bypass)
+            }
+            fn clear(&self) -> Result<(), SystemProxyError> {
+                self.0.clear()
+            }
+            fn is_loopback_endpoint_alive(&self, host: &str, port: u16) -> bool {
+                self.0.is_loopback_endpoint_alive(host, port)
+            }
+        }
+
+        let mock_sysproxy = Arc::new(MockSystemProxy::new(OsProxySnapshot::default(), vec![]));
+        let sysproxy_svc = Arc::new(SystemProxyService::new(SharedMockSystemProxy(Arc::clone(
+            &mock_sysproxy,
+        ))));
+        let helper_bridge = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "hibernation integration test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("queue initial background visibility");
+
+        let actor = tokio::spawn(run_backend_with_services(
+            dirs.clone(),
+            AppSettings {
+                mixed_port: port1,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy_svc,
+            helper_bridge,
+        ));
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_running = false;
+        while tokio::time::Instant::now() < dl {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    saw_running = true;
+                }
+            }
+            if saw_running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_running,
+            "core failed to start in background hibernation"
+        );
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = drain_events(&ev_rx);
+        let wakes_before_idle = wake_count.load(Ordering::Relaxed);
+
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        let idle_events = drain_events(&ev_rx);
+        for ev in &idle_events {
+            assert!(
+                !matches!(
+                    ev,
+                    BackendEvent::Traffic(_)
+                        | BackendEvent::ProcessMemory(_)
+                        | BackendEvent::Connections(_)
+                        | BackendEvent::Rules(_)
+                        | BackendEvent::LogsBatch(_)
+                ),
+                "hibernating backend must not emit telemetry event: {ev:?}"
+            );
+        }
+        assert_eq!(
+            wake_count.load(Ordering::Relaxed),
+            wakes_before_idle,
+            "unchanged idle sysproxy polls must not spuriously wake hidden UI"
+        );
+
+        let other_ep = ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 9999,
+        };
+        mock_sysproxy.set_snapshot(OsProxySnapshot {
+            http: other_ep.clone(),
+            https: other_ep.clone(),
+            socks: other_ep,
+            auto_config: false,
+        });
+        let conflict_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut saw_other_app = false;
+        while tokio::time::Instant::now() < conflict_dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(
+                    ev,
+                    BackendEvent::SystemProxy(SystemProxyState::OtherApp { .. })
+                ) {
+                    saw_other_app = true;
+                }
+            }
+            if saw_other_app {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            saw_other_app,
+            "external system proxy conflict polling must remain active while hibernating"
+        );
+
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: true,
+            })
+            .expect("send popover visible");
+        let pop_dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_pop_proxies = false;
+        let mut saw_pop_traffic = false;
+        while tokio::time::Instant::now() < pop_dl {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::Proxies(_) => saw_pop_proxies = true,
+                    BackendEvent::Traffic(_) => saw_pop_traffic = true,
+                    BackendEvent::Connections(_)
+                    | BackendEvent::ProcessMemory(_)
+                    | BackendEvent::LogsBatch(_) => {
+                        panic!("popover-only visibility must not emit heavy telemetry: {ev:?}");
+                    }
+                    _ => {}
+                }
+            }
+            if saw_pop_proxies && saw_pop_traffic {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_pop_proxies, "popover open must refresh proxies");
+        assert!(saw_pop_traffic, "popover open must stream /traffic");
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("send hide popover");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = drain_events(&ev_rx);
+
+        cmd_tx
+            .send(UiCommand::SetMixedPort(port2))
+            .expect("change mixed port while hibernating");
+        let port_dl = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut saw_port2 = false;
+        while tokio::time::Instant::now() < port_dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(ev, BackendEvent::ActivePort(p) if p == port2) {
+                    saw_port2 = true;
+                }
+            }
+            if saw_port2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_port2,
+            "SetMixedPort did not update ActivePort while hibernating"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = drain_events(&ev_rx);
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        for ev in drain_events(&ev_rx) {
+            assert!(
+                !matches!(
+                    ev,
+                    BackendEvent::Traffic(_)
+                        | BackendEvent::Connections(_)
+                        | BackendEvent::ProcessMemory(_)
+                ),
+                "port restart while hibernating must keep streams closed: {ev:?}"
+            );
+        }
+
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            })
+            .expect("reopen main window");
+        let reopen_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_mem = false;
+        let mut saw_conns = false;
+        let mut saw_rules = false;
+        let mut saw_reopen_traffic = false;
+        while tokio::time::Instant::now() < reopen_dl {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::ProcessMemory(m)
+                        if m.client_bytes.is_some() && m.core_bytes.is_some() =>
+                    {
+                        saw_mem = true;
+                    }
+                    BackendEvent::Connections(_) => saw_conns = true,
+                    BackendEvent::Rules(_) => saw_rules = true,
+                    BackendEvent::Traffic(_) => saw_reopen_traffic = true,
+                    _ => {}
+                }
+            }
+            if saw_mem && saw_conns && saw_rules && saw_reopen_traffic {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_mem,
+            "reopen must trigger immediate dual ProcessMemory sample"
+        );
+        assert!(saw_conns, "reopen must refresh connections immediately");
+        assert!(saw_rules, "reopen must refresh rules immediately");
+        assert!(saw_reopen_traffic, "reopen must reconnect /traffic stream");
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+        assert!(
+            !dirs.pid_file.exists(),
+            "meow.pid should be cleaned up on quit"
+        );
+        assert!(
+            !dirs.control_sock.exists(),
+            "controller.sock should be cleaned up on quit"
+        );
     }
 }

@@ -27,13 +27,13 @@ use meowoo_model::{
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TunStatus, UiCommand,
 };
 use rune::{
-    AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker,
-    WindowOptions, WindowSpec,
+    AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, MacWindowOptions, RunOptions,
+    Tx, Waker, WindowOptions, WindowSpec,
 };
 
 use crate::menubar::{FlyoutTarget, PopoverEvent, PopoverEventHandler, PopoverState};
 use crate::native_tray::NativeTrayEvent;
-use crate::state::DesktopShell;
+use crate::state::{DesktopShell, hide_and_clear_popover};
 use crate::theme::FLYOUT_WIDTH;
 use crate::tray_logic::{DisplayBounds, PopoverAction, PopoverToggleGate};
 
@@ -854,9 +854,16 @@ pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mod
         };
 
         let start_for_main = Arc::clone(&start_services);
-        let start_for_popover = Arc::clone(&start_services);
+        let initial_main_visible = launch_mode == LaunchMode::Foreground;
 
-        let popover_initial_state = initial_state.clone();
+        if launch_mode == LaunchMode::Background {
+            let start_for_bg = Arc::clone(&start_services);
+            main_handle.update(move |s, _| {
+                s.set_visibility(false, false);
+                start_for_bg();
+            });
+        }
+
         let desktop_shell = DesktopShell {
             main_handle,
             popover_handle,
@@ -872,35 +879,46 @@ pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mod
             })
             .standard_menus()
             .keep_running()
+            .release_gpu_when_closed()
             .on_close(on_main_close)
             .on_quit(on_main_quit)
             .on_reopen(on_main_reopen)
             .on_ready(move |_| {
                 start_for_main();
             })
-            .init(move || UiState::new(initial_state, bridge).with_desktop(desktop_shell));
+            .init(move || {
+                UiState::new(initial_state, bridge)
+                    .with_initial_main_visible(initial_main_visible)
+                    .with_desktop(desktop_shell)
+            });
 
         if launch_mode == LaunchMode::Background {
             main_app = main_app.windowless();
         }
 
-        // `WindowOptions::launcher_panel()` gives a retained non-activating NSPanel with
-        // `fit_content_height()`, continuous `corner_radius(14.0)`, native window shadow, and
-        // `Reveal::Cached` (revealing without `settle_all()`). In Rune 3993b5c, `animate_reveal()`
-        // exists only on `ConfiguredOverlay`, which lacks `fit_content_height()` and native panel
-        // corners/shadows, so the menubar popover stays on `launcher_panel()`.
+        let popover_options = WindowOptions {
+            visible: false,
+            borderless: true,
+            transparent: true,
+            resizable: false,
+            min_size: Some((0.0, 0.0)),
+            ..Default::default()
+        }
+        .macos(
+            MacWindowOptions::default()
+                .nonactivating_panel(true)
+                .corner_radius(14.0)
+                .shadow(true)
+                .level(25),
+        );
         popover_app = popover_app
-            .configured_options(
-                WindowOptions::launcher_panel()
-                    .macos(|m| m.corner_radius(14.0).shadow(true).level(25)),
-            )
+            .configured_options(popover_options)
             .fit_content_height()
+            .windowless()
             .keep_running()
+            .release_gpu_when_closed()
             .on_focus(on_popover_focus)
-            .on_ready(move |_| {
-                start_for_popover();
-            })
-            .init(move || PopoverState::new(popover_initial_state, Some(popover_events)));
+            .init(move || PopoverState::new(AppState::empty_popover(), Some(popover_events)));
 
         // Keep `"main"` first so Rune headless tooling targets it by default.
         vec![
@@ -937,7 +955,10 @@ fn build_popover_event_handler(
             if let Ok(mut guard) = toggle_gate.lock() {
                 let _ = guard.on_explicit_dismiss();
             }
-            popover_handle.hide();
+            hide_and_clear_popover(&popover_handle);
+            main_handle.update(|s, _| {
+                s.on_popover_hidden();
+            });
         }
         PopoverEvent::FocusLost => {
             let action = toggle_gate
@@ -945,14 +966,17 @@ fn build_popover_event_handler(
                 .map(|mut g| g.on_focus_lost(Instant::now()))
                 .unwrap_or(PopoverAction::Hide);
             if action == PopoverAction::Hide {
-                popover_handle.hide();
+                hide_and_clear_popover(&popover_handle);
+                main_handle.update(|s, _| {
+                    s.on_popover_hidden();
+                });
             }
         }
         PopoverEvent::Quit => {
             if let Ok(mut guard) = toggle_gate.lock() {
                 let _ = guard.on_explicit_dismiss();
             }
-            popover_handle.hide();
+            hide_and_clear_popover(&popover_handle);
             main_handle.quit();
         }
     })
@@ -976,7 +1000,10 @@ fn install_live_tray(
                 .map(|mut g| g.on_tray_right_down())
                 .unwrap_or(PopoverAction::None);
             if action == PopoverAction::Hide {
-                popover_handle.hide();
+                hide_and_clear_popover(&popover_handle);
+                main_handle.update(|s, _| {
+                    s.on_popover_hidden();
+                });
             }
         }
         NativeTrayEvent::ToggleSystemProxy => {
@@ -1022,20 +1049,21 @@ fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
     if s.pending_quit_for_update {
         s.pending_quit_for_update = false;
         native_tray::teardown();
-        if let Some(desk) = &s.desktop {
-            desk.popover_handle.hide();
-        }
+        s.dismiss_popover();
         tx.quit();
         return true;
+    }
+    let mut changed = backend_changed;
+    if s.is_main_window_visible() && s.sync_live_uptime() {
+        changed = true;
     }
     if backend_changed {
         s.sync_external_surfaces(false);
     }
-    let mut changed = backend_changed;
     if s.maybe_auto_dismiss_toast() {
         changed = true;
     }
-    if s.bridge.is_some() || s.has_auto_dismissing_toast() {
+    if s.should_schedule_poll_timer() {
         tx.wake_after(POLL_INTERVAL);
     }
     changed
@@ -1044,7 +1072,7 @@ fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
 fn on_main_close(s: &mut UiState, _tx: &mut Tx) {
     s.theme_popover_open = false;
     if !rune::quitting() {
-        s.hide_dock_icon_for_close();
+        s.on_main_window_closed();
     }
 }
 

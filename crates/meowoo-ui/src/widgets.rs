@@ -721,6 +721,7 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                         .center()
                         .on_press(|st: &mut UiState| {
                             st.app.toast = None;
+                            st.app.toast_details_open = false;
                             st.toast_shown_at = None;
                         })
                         .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),

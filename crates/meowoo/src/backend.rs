@@ -2417,9 +2417,16 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 .await;
                 return;
             }
-            let Ok(Some(url)) = keychain.load(&format!("subscription:{id}")) else {
-                emit.toast(ToastLevel::Error, "钥匙串中未找到该订阅链接", None);
-                return;
+            let url = match keychain.load(&format!("subscription:{id}")) {
+                Ok(Some(url)) => url,
+                Ok(None) => {
+                    emit.toast(ToastLevel::Error, "钥匙串中未找到该订阅链接", None);
+                    return;
+                }
+                Err(e) => {
+                    emit.toast_formatted_error("读取系统钥匙串失败", format_keychain_error(&e));
+                    return;
+                }
             };
             let fetcher = match SubscriptionFetcher::new() {
                 Ok(f) => f,

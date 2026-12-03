@@ -230,7 +230,7 @@ pub fn is_fake_ip(ip: &str) -> bool {
 pub fn redact_subscription_url(url: &str) -> String {
     let trimmed = url.trim();
     if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or(authority);
         if !host.is_empty() {
             return format!("{}://{host}", scheme.to_ascii_lowercase());
@@ -267,14 +267,10 @@ pub fn redact_urls_in_text(input: &str) -> String {
 fn find_http_scheme(haystack: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     for i in 0..bytes.len() {
-        if !haystack.is_char_boundary(i) {
-            continue;
-        }
-        let rest = &haystack[i..];
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+        if bytes.len() - i >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
             return Some(i);
         }
-        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+        if bytes.len() - i >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
             return Some(i);
         }
     }
@@ -284,12 +280,36 @@ fn find_http_scheme(haystack: &str) -> Option<usize> {
 fn scan_url_end(input: &str, start: usize) -> usize {
     let mut end = start;
     let mut open_brackets = 0usize;
+    let mut open_parens = 0usize;
     for (offset, ch) in input[start..].char_indices() {
         if ch.is_whitespace()
             || matches!(
                 ch,
-                ')' | '}' | '>' | '"' | '\'' | '`' | '）' | '】' | '》' | '」'
+                '}' | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '、'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
             )
+            || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
         {
             break;
         }
@@ -301,6 +321,13 @@ fn scan_url_end(input: &str, start: usize) -> usize {
                 }
                 open_brackets -= 1;
             }
+            '(' => open_parens += 1,
+            ')' => {
+                if open_parens == 0 {
+                    break;
+                }
+                open_parens -= 1;
+            }
             _ => {}
         }
         end = start + offset + ch.len_utf8();
@@ -310,7 +337,7 @@ fn scan_url_end(input: &str, start: usize) -> usize {
         let Some(last) = input[start..end].chars().next_back() else {
             break;
         };
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '。' | '，' | '；') {
+        if matches!(last, '.' | ',' | ';' | ':' | '!') {
             end -= last.len_utf8();
         } else {
             break;
@@ -485,6 +512,21 @@ mod tests {
                 "redirect from http://[::1]:19999/path?key=abc to HTTPS://cdn.example.com/sub/xyz."
             ),
             "redirect from http://[::1]:19999 to https://cdn.example.com."
+        );
+        // Multi-byte UTF-8 Chinese text, balanced parens in query, backslash authority, and Chinese prose after URL.
+        assert_eq!(
+            redact_urls_in_text("特权助手未运行或套接字不存在: /var/run/meowoo-helper.sock"),
+            "特权助手未运行或套接字不存在: /var/run/meowoo-helper.sock"
+        );
+        assert_eq!(
+            redact_urls_in_text(
+                "请检查 https://sub.example.com/api?note=(test)&token=secret123，请重试"
+            ),
+            "请检查 https://sub.example.com，请重试"
+        );
+        assert_eq!(
+            redact_urls_in_text("“https://sub.example.com\\secret?token=1”请重试"),
+            "“https://sub.example.com”请重试"
         );
     }
 

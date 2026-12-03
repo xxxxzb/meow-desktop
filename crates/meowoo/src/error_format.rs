@@ -174,9 +174,71 @@ fn is_clean_chinese_message(text: &str) -> bool {
         "networksetup",
         "level=fatal",
         "level=error",
+        "http ",
         "://",
     ];
-    !TECHNICAL_MARKERS.iter().any(|m| lower.contains(m))
+    if TECHNICAL_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    if has_machine_code_or_unix_path(text) || has_consecutive_ascii_words(text) {
+        return false;
+    }
+    true
+}
+
+/// Detects bracketed machine error codes like `[config_policy_rejected]` or Unix paths like `/var/run/...`.
+fn has_machine_code_or_unix_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'['
+            && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b']')
+            && rel_end >= 2
+            && bytes[i + 1..i + 1 + rel_end]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return true;
+        }
+        if bytes[i] == b'/'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_alphabetic()
+            && bytes[i + 2..].contains(&b'/')
+        {
+            // Distinguish filesystem paths (`/var/run/...`) from short Chinese slash lists (`Clash / mihomo`).
+            let prev_is_space = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let next_seg_len = bytes[i + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            if prev_is_space && next_seg_len >= 2 && bytes.get(i + 1 + next_seg_len) == Some(&b'/')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rejects strings containing 2+ consecutive space-separated ASCII English words
+/// (e.g. `"not found"`, `"expected value"`, `"Broken pipe"`, `"code object is not signed"`),
+/// which almost always indicate raw English library/OS error messages appended to a Chinese prefix.
+fn has_consecutive_ascii_words(text: &str) -> bool {
+    let mut consecutive = 0usize;
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let is_english_word = trimmed.len() >= 2
+            && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+            && trimmed.bytes().any(|b| b.is_ascii_lowercase());
+        if is_english_word {
+            consecutive += 1;
+            if consecutive >= 2 {
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -281,5 +343,46 @@ mod tests {
         let detail = raw_tech.detail.expect("raw technical detail preserved");
         assert!(detail.contains("level=fatal"));
         assert!(!detail.contains("token=leak"));
+
+        // Mixed Chinese-prefix + raw English library/helper errors must never leak into collapsed summary,
+        // and Chinese helper errors must not panic inside UTF-8 URL redaction.
+        let helper_err = format_helper_error(&HelperClientError::SocketMissing(
+            "/var/run/meowoo-helper.sock".into(),
+        ));
+        assert!(helper_err.summary.contains("特权助手服务未运行"));
+        assert!(
+            helper_err
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("特权助手")
+        );
+
+        for leaked_candidate in [
+            "特权助手拒绝请求 [config_policy_rejected]: disallowed top-level key: geodata",
+            "HTTP 400: proxy group '节点选择' not found",
+            "解析更新清单失败: expected value at line 1 column 1",
+            "代码签名校验失败: code object is not signed at all",
+            "准备更新暂存任务中断: task 12 was cancelled",
+            "连接特权助手失败: /var/run/meowoo-helper.sock Broken pipe",
+        ] {
+            let res = format_text_error("操作失败，请展开详情查看原因。", leaked_candidate);
+            assert_eq!(
+                res.summary, "操作失败，请展开详情查看原因。",
+                "mixed raw error leaked into summary: {leaked_candidate}"
+            );
+            assert_eq!(res.detail.as_deref(), Some(leaked_candidate));
+        }
+
+        // Pure user-facing Chinese messages (even with a single technical acronym like TUN/utun4) stay clean.
+        let tun_conflict = format_text_error(
+            "回退文案",
+            "检测到其他程序正在使用 TUN（utun4），请先关闭冲突客户端。",
+        );
+        assert_eq!(
+            tun_conflict.summary,
+            "检测到其他程序正在使用 TUN（utun4），请先关闭冲突客户端。"
+        );
+        assert!(tun_conflict.detail.is_none());
     }
 }

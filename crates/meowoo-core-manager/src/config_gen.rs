@@ -167,7 +167,9 @@ pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> DownloadErrorKind 
         if !chain_lower.is_empty() {
             chain_lower.push('\n');
         }
-        chain_lower.push_str(&source.to_string().to_ascii_lowercase());
+        // Strip embedded URLs before keyword matching so query/path words like `?timeout=` or `tls`
+        // never pollute error classification.
+        chain_lower.push_str(&redact_urls_in_text(&source.to_string()).to_ascii_lowercase());
         current = source.source();
     }
 
@@ -494,8 +496,9 @@ impl SubscriptionFetcher {
     pub async fn fetch(&self, url: &str) -> Result<SubscriptionFetchResult, ConfigGenError> {
         let host = redact_subscription_url(url);
         let resp = self.client.get(url).send().await.map_err(|e| {
+            let e = e.without_url();
             let kind = classify_reqwest_error(&e);
-            let reason = format_reqwest_diagnostic(&e.without_url());
+            let reason = format_reqwest_diagnostic(&e);
             ConfigGenError::DownloadFailed {
                 host: host.clone(),
                 kind,
@@ -758,7 +761,10 @@ rules:
         drop(sock);
 
         let fetcher = SubscriptionFetcher::with_timeout(Duration::from_secs(3)).expect("fetcher");
-        let url = format!("http://127.0.0.1:{port}/api/v1/subscribe?token=secret-refused-123");
+        // Include `timeout` and `tls` inside the URL path/query to verify URL text never pollutes classification.
+        let url = format!(
+            "http://127.0.0.1:{port}/api/v1/tls/subscribe?timeout=10&token=secret-refused-123"
+        );
         let err = fetcher
             .fetch(&url)
             .await

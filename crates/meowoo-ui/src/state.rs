@@ -74,8 +74,21 @@ pub struct UiState {
 pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     match cmd {
         UiCommand::SetMode(m) => app.mode = *m,
+        UiCommand::ToggleSystemProxy => {
+            app.sysproxy_takeover = None;
+            app.system_proxy = if app.system_proxy.is_ours() {
+                SystemProxyState::Off
+            } else {
+                SystemProxyState::Ours {
+                    port: app.active_mixed_port().get(),
+                }
+            };
+        }
         UiCommand::ForceTakeoverSystemProxy => {
             app.sysproxy_takeover = None;
+            app.system_proxy = SystemProxyState::Ours {
+                port: app.active_mixed_port().get(),
+            };
         }
         UiCommand::SelectProxy { group, node } => {
             if let Some(g) = app.proxies.proxies.get_mut(group) {

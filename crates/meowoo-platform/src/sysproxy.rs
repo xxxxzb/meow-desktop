@@ -8,10 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meowoo_model::{PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind, SystemProxyState};
+use serde_json::Value;
 use thiserror::Error;
+use tracing::debug;
 
 /// Short timeout for probing whether a local loopback proxy port still has an active listener.
 const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
@@ -381,6 +383,192 @@ impl<B: SystemProxyBackend> SystemProxyService<B> {
     }
 }
 
+const SYSTEM_PREFERENCES_PLIST_PATH: &str =
+    "/Library/Preferences/SystemConfiguration/preferences.plist";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ServiceProxySnapshot {
+    http: ProxyEndpoint,
+    https: ProxyEndpoint,
+    socks: ProxyEndpoint,
+    auto_config: bool,
+    bypass_domains: Vec<String>,
+}
+
+fn read_plist_bool(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+        _ => false,
+    }
+}
+
+fn read_plist_str(obj: &serde_json::Map<String, Value>, key: &str) -> String {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn read_plist_port(obj: &serde_json::Map<String, Value>, key: &str) -> u16 {
+    obj.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn read_plist_endpoint(obj: &serde_json::Map<String, Value>, prefix: &str) -> ProxyEndpoint {
+    ProxyEndpoint {
+        enabled: read_plist_bool(obj, &format!("{prefix}Enable")),
+        host: read_plist_str(obj, &format!("{prefix}Proxy")),
+        port: read_plist_port(obj, &format!("{prefix}Port")),
+    }
+}
+
+fn parse_preferences_plist_json(json_str: &str) -> HashMap<String, ServiceProxySnapshot> {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(json_str) else {
+        return HashMap::new();
+    };
+    let Some(Value::Object(services)) = root.get("NetworkServices") else {
+        return HashMap::new();
+    };
+
+    let mut out = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for entry in services.values() {
+        let Some(svc_obj) = entry.as_object() else {
+            continue;
+        };
+        if read_plist_bool(svc_obj, "__INACTIVE__") {
+            continue;
+        }
+        let Some(name) = svc_obj
+            .get("UserDefinedName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        if duplicates.contains(name) {
+            continue;
+        }
+        if out.contains_key(name) {
+            out.remove(name);
+            duplicates.insert(name.to_string());
+            continue;
+        }
+
+        let snap = svc_obj
+            .get("Proxies")
+            .and_then(Value::as_object)
+            .map(|proxies| {
+                let bypass_domains = proxies
+                    .get("ExceptionsList")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ServiceProxySnapshot {
+                    http: read_plist_endpoint(proxies, "HTTP"),
+                    https: read_plist_endpoint(proxies, "HTTPS"),
+                    socks: read_plist_endpoint(proxies, "SOCKS"),
+                    auto_config: read_plist_bool(proxies, "ProxyAutoConfigEnable"),
+                    bypass_domains,
+                }
+            })
+            .unwrap_or_default();
+        out.insert(name.to_string(), snap);
+    }
+    out
+}
+
+fn endpoint_matches_target(ep: &ProxyEndpoint, host: &str, port: u16) -> bool {
+    ep.enabled && ep.host == host && ep.port == port
+}
+
+fn bypass_domains_match(existing: &[String], desired: &[&str]) -> bool {
+    existing.len() == desired.len() && existing.iter().zip(desired).all(|(a, b)| a == b)
+}
+
+/// Runs per-service command lists in parallel across distinct network services while keeping
+/// commands for each individual service strictly sequential to prevent macOS SCPreferences
+/// lost-update races within a single service's Proxies dictionary.
+///
+/// If any service fails during the parallel pass (for example due to transient macOS
+/// `SCPreferencesLock` contention across services), all parallel workers finish first so the
+/// database lock is released, and failed services are retried once serially to prevent partial
+/// half-applied proxy state.
+fn execute_service_command_plans<F>(
+    plans: Vec<Vec<Vec<String>>>,
+    runner: &F,
+) -> Result<(), SystemProxyError>
+where
+    F: Fn(&[String]) -> Result<(), SystemProxyError> + Sync,
+{
+    let active: Vec<Vec<Vec<String>>> = plans.into_iter().filter(|p| !p.is_empty()).collect();
+    match active.len() {
+        0 => Ok(()),
+        1 => {
+            for cmd in &active[0] {
+                runner(cmd)?;
+            }
+            Ok(())
+        }
+        _ => {
+            let mut failed_indices: Vec<usize> = std::thread::scope(|scope| {
+                let handles: Vec<_> = active
+                    .iter()
+                    .map(|cmds| {
+                        scope.spawn(move || -> Result<(), SystemProxyError> {
+                            for cmd in cmds {
+                                runner(cmd)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+
+                let mut failed = Vec::new();
+                for (idx, handle) in handles.into_iter().enumerate() {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => failed.push(idx),
+                    }
+                }
+                failed
+            });
+
+            if failed_indices.is_empty() {
+                return Ok(());
+            }
+
+            // Serial fallback pass after all concurrent writers have exited cleanly.
+            failed_indices.sort_unstable();
+            let mut first_err: Option<SystemProxyError> = None;
+            for idx in failed_indices {
+                for cmd in &active[idx] {
+                    if let Err(err) = runner(cmd) {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct MacSystemProxy;
 
@@ -403,6 +591,40 @@ impl MacSystemProxy {
             .map(String::from)
             .collect();
         Ok(services)
+    }
+
+    fn read_service_proxy_snapshots() -> HashMap<String, ServiceProxySnapshot> {
+        let out = match Command::new("plutil")
+            .args(["-convert", "json", "-o", "-", SYSTEM_PREFERENCES_PLIST_PATH])
+            .output()
+        {
+            Ok(out) if out.status.success() => out,
+            Ok(out) => {
+                debug!(
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "plutil failed to read preferences.plist; falling back to full networksetup commands"
+                );
+                return HashMap::new();
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "failed to spawn plutil; falling back to full networksetup commands"
+                );
+                return HashMap::new();
+            }
+        };
+        parse_preferences_plist_json(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn load_services_and_snapshots()
+    -> Result<(Vec<String>, HashMap<String, ServiceProxySnapshot>), SystemProxyError> {
+        std::thread::scope(|scope| {
+            let snap_handle = scope.spawn(Self::read_service_proxy_snapshots);
+            let services = Self::enabled_network_services()?;
+            let snapshots = snap_handle.join().unwrap_or_default();
+            Ok((services, snapshots))
+        })
     }
 
     fn run_networksetup(args: &[String]) -> Result<(), SystemProxyError> {
@@ -452,6 +674,57 @@ impl MacSystemProxy {
         ]
     }
 
+    fn plan_set_commands(
+        svc: &str,
+        host: &str,
+        port: u16,
+        bypass: &[&str],
+        current: Option<&ServiceProxySnapshot>,
+    ) -> Vec<Vec<String>> {
+        let Some(cur) = current else {
+            return Self::build_set_commands(svc, host, port, bypass);
+        };
+        let port_s = port.to_string();
+        let mut cmds = Vec::with_capacity(5);
+        if cur.auto_config {
+            cmds.push(vec![
+                "-setautoproxystate".to_string(),
+                svc.to_string(),
+                "off".to_string(),
+            ]);
+        }
+        if !endpoint_matches_target(&cur.http, host, port) {
+            cmds.push(vec![
+                "-setwebproxy".to_string(),
+                svc.to_string(),
+                host.to_string(),
+                port_s.clone(),
+            ]);
+        }
+        if !endpoint_matches_target(&cur.https, host, port) {
+            cmds.push(vec![
+                "-setsecurewebproxy".to_string(),
+                svc.to_string(),
+                host.to_string(),
+                port_s.clone(),
+            ]);
+        }
+        if !endpoint_matches_target(&cur.socks, host, port) {
+            cmds.push(vec![
+                "-setsocksfirewallproxy".to_string(),
+                svc.to_string(),
+                host.to_string(),
+                port_s,
+            ]);
+        }
+        if !bypass_domains_match(&cur.bypass_domains, bypass) {
+            let mut bypass_args = vec!["-setproxybypassdomains".to_string(), svc.to_string()];
+            bypass_args.extend(bypass.iter().map(|d| (*d).to_string()));
+            cmds.push(bypass_args);
+        }
+        cmds
+    }
+
     fn build_clear_commands(svc: &str) -> Vec<Vec<String>> {
         vec![
             vec![
@@ -470,6 +743,35 @@ impl MacSystemProxy {
                 "off".to_string(),
             ],
         ]
+    }
+
+    fn plan_clear_commands(svc: &str, current: Option<&ServiceProxySnapshot>) -> Vec<Vec<String>> {
+        let Some(cur) = current else {
+            return Self::build_clear_commands(svc);
+        };
+        let mut cmds = Vec::with_capacity(3);
+        if cur.http.enabled {
+            cmds.push(vec![
+                "-setwebproxystate".to_string(),
+                svc.to_string(),
+                "off".to_string(),
+            ]);
+        }
+        if cur.https.enabled {
+            cmds.push(vec![
+                "-setsecurewebproxystate".to_string(),
+                svc.to_string(),
+                "off".to_string(),
+            ]);
+        }
+        if cur.socks.enabled {
+            cmds.push(vec![
+                "-setsocksfirewallproxystate".to_string(),
+                svc.to_string(),
+                "off".to_string(),
+            ]);
+        }
+        cmds
     }
 }
 
@@ -494,24 +796,44 @@ impl SystemProxyBackend for MacSystemProxy {
         if !cfg!(target_os = "macos") {
             return Ok(());
         }
-        for svc in Self::enabled_network_services()? {
-            for cmd in Self::build_set_commands(&svc, host, port, bypass) {
-                Self::run_networksetup(&cmd)?;
-            }
-        }
-        Ok(())
+        let started = Instant::now();
+        let (services, snapshots) = Self::load_services_and_snapshots()?;
+        let plans: Vec<Vec<Vec<String>>> = services
+            .iter()
+            .map(|svc| Self::plan_set_commands(svc, host, port, bypass, snapshots.get(svc)))
+            .collect();
+        let total_cmds: usize = plans.iter().map(Vec::len).sum();
+        let res = execute_service_command_plans(plans, &Self::run_networksetup);
+        debug!(
+            services = services.len(),
+            commands = total_cmds,
+            elapsed_ms = started.elapsed().as_millis(),
+            ok = res.is_ok(),
+            "MacSystemProxy::set completed"
+        );
+        res
     }
 
     fn clear(&self) -> Result<(), SystemProxyError> {
         if !cfg!(target_os = "macos") {
             return Ok(());
         }
-        for svc in Self::enabled_network_services()? {
-            for cmd in Self::build_clear_commands(&svc) {
-                Self::run_networksetup(&cmd)?;
-            }
-        }
-        Ok(())
+        let started = Instant::now();
+        let (services, snapshots) = Self::load_services_and_snapshots()?;
+        let plans: Vec<Vec<Vec<String>>> = services
+            .iter()
+            .map(|svc| Self::plan_clear_commands(svc, snapshots.get(svc)))
+            .collect();
+        let total_cmds: usize = plans.iter().map(Vec::len).sum();
+        let res = execute_service_command_plans(plans, &Self::run_networksetup);
+        debug!(
+            services = services.len(),
+            commands = total_cmds,
+            elapsed_ms = started.elapsed().as_millis(),
+            ok = res.is_ok(),
+            "MacSystemProxy::clear completed"
+        );
+        res
     }
 }
 
@@ -959,5 +1281,286 @@ mod tests {
             drop(v6_listener);
             assert!(wait_closed("::1", v6_port));
         }
+    }
+
+    #[test]
+    fn parse_preferences_plist_json_extracts_active_services_and_drops_duplicates_and_inactive() {
+        let json = r#"{
+            "NetworkServices": {
+                "svc-wifi": {
+                    "UserDefinedName": "Wi-Fi",
+                    "Proxies": {
+                        "HTTPEnable": 1,
+                        "HTTPProxy": "127.0.0.1",
+                        "HTTPPort": 17890,
+                        "HTTPSEnable": 0,
+                        "HTTPSProxy": "127.0.0.1",
+                        "HTTPSPort": 7890,
+                        "SOCKSEnable": true,
+                        "SOCKSProxy": "127.0.0.1",
+                        "SOCKSPort": 17890,
+                        "ProxyAutoConfigEnable": 1,
+                        "ExceptionsList": ["127.0.0.1", "localhost"]
+                    }
+                },
+                "svc-inactive": {
+                    "UserDefinedName": "Old VPN",
+                    "__INACTIVE__": 1,
+                    "Proxies": {
+                        "HTTPEnable": 1,
+                        "HTTPProxy": "10.0.0.1",
+                        "HTTPPort": 8080
+                    }
+                },
+                "svc-dup-1": {
+                    "UserDefinedName": "USB LAN",
+                    "Proxies": { "HTTPEnable": 0 }
+                },
+                "svc-dup-2": {
+                    "UserDefinedName": "USB LAN",
+                    "Proxies": { "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 7890 }
+                }
+            }
+        }"#;
+
+        let parsed = parse_preferences_plist_json(json);
+        assert!(parsed.contains_key("Wi-Fi"));
+        assert!(!parsed.contains_key("Old VPN"));
+        assert!(
+            !parsed.contains_key("USB LAN"),
+            "duplicate service names must fall back to full command set"
+        );
+
+        let wifi = &parsed["Wi-Fi"];
+        assert!(wifi.http.enabled);
+        assert_eq!(wifi.http.host, "127.0.0.1");
+        assert_eq!(wifi.http.port, 17890);
+        assert!(!wifi.https.enabled);
+        assert!(wifi.socks.enabled);
+        assert!(wifi.auto_config);
+        assert_eq!(wifi.bypass_domains, vec!["127.0.0.1", "localhost"]);
+    }
+
+    #[test]
+    fn plan_set_and_clear_commands_skip_matching_state_and_preserve_pac_first_order() {
+        // Fallback when snapshot is missing emits all 5 set commands & all 3 clear commands.
+        let full_set =
+            MacSystemProxy::plan_set_commands("Wi-Fi", "127.0.0.1", 17890, BYPASS_DOMAINS, None);
+        assert_eq!(full_set.len(), 5);
+        assert_eq!(full_set[0][0], "-setautoproxystate");
+        let full_clear = MacSystemProxy::plan_clear_commands("Wi-Fi", None);
+        assert_eq!(full_clear.len(), 3);
+
+        // Already matching everything -> 0 commands.
+        let ep = ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 17890,
+        };
+        let matching = ServiceProxySnapshot {
+            http: ep.clone(),
+            https: ep.clone(),
+            socks: ep,
+            auto_config: false,
+            bypass_domains: BYPASS_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+        };
+        assert!(
+            MacSystemProxy::plan_set_commands(
+                "Wi-Fi",
+                "127.0.0.1",
+                17890,
+                BYPASS_DOMAINS,
+                Some(&matching)
+            )
+            .is_empty()
+        );
+
+        // Typical toggle-on: PAC already off and bypass already matches -> only 3 protocol writes.
+        let off_same_bypass = ServiceProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: false,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            https: ProxyEndpoint {
+                enabled: false,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            socks: ProxyEndpoint {
+                enabled: false,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            auto_config: false,
+            bypass_domains: BYPASS_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let set_cmds = MacSystemProxy::plan_set_commands(
+            "Wi-Fi",
+            "127.0.0.1",
+            17890,
+            BYPASS_DOMAINS,
+            Some(&off_same_bypass),
+        );
+        assert_eq!(
+            set_cmds.iter().map(|c| c[0].as_str()).collect::<Vec<_>>(),
+            vec![
+                "-setwebproxy",
+                "-setsecurewebproxy",
+                "-setsocksfirewallproxy"
+            ]
+        );
+        assert!(
+            MacSystemProxy::plan_clear_commands("Wi-Fi", Some(&off_same_bypass)).is_empty(),
+            "already-off service must skip all clear commands"
+        );
+
+        // Partial PAC + mismatched HTTPS + mismatched bypass -> PAC off MUST remain first.
+        let partial_pac = ServiceProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            https: ProxyEndpoint {
+                enabled: false,
+                host: "127.0.0.1".into(),
+                port: 7890,
+            },
+            socks: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            auto_config: true,
+            bypass_domains: vec!["127.0.0.1".into()],
+        };
+        let pac_cmds = MacSystemProxy::plan_set_commands(
+            "Wi-Fi",
+            "127.0.0.1",
+            17890,
+            BYPASS_DOMAINS,
+            Some(&partial_pac),
+        );
+        assert_eq!(
+            pac_cmds.iter().map(|c| c[0].as_str()).collect::<Vec<_>>(),
+            vec![
+                "-setautoproxystate",
+                "-setsecurewebproxy",
+                "-setproxybypassdomains",
+            ]
+        );
+
+        let clear_partial = MacSystemProxy::plan_clear_commands("Wi-Fi", Some(&partial_pac));
+        assert_eq!(
+            clear_partial
+                .iter()
+                .map(|c| c[0].as_str())
+                .collect::<Vec<_>>(),
+            vec!["-setwebproxystate", "-setsocksfirewallproxystate"]
+        );
+    }
+
+    #[test]
+    fn execute_service_command_plans_runs_services_in_parallel_and_preserves_per_service_order() {
+        use std::sync::Barrier;
+
+        let barrier = Barrier::new(2);
+        let log: Mutex<HashMap<String, Vec<String>>> = Mutex::new(HashMap::new());
+        let plans = vec![
+            vec![
+                vec!["step1".into(), "Wi-Fi".into()],
+                vec!["step2".into(), "Wi-Fi".into()],
+            ],
+            vec![],
+            vec![
+                vec!["step1".into(), "USB LAN".into()],
+                vec!["step2".into(), "USB LAN".into()],
+            ],
+        ];
+
+        execute_service_command_plans(plans, &|args| {
+            // Synchronization barrier proves both non-empty services truly run concurrently;
+            // sequential execution would deadlock here.
+            if args[0] == "step1" {
+                barrier.wait();
+            }
+            log.lock()
+                .expect("lock log")
+                .entry(args[1].clone())
+                .or_default()
+                .push(args[0].clone());
+            Ok(())
+        })
+        .expect("parallel plans succeed");
+
+        let recorded = log.lock().expect("lock log");
+        assert_eq!(recorded["Wi-Fi"], vec!["step1", "step2"]);
+        assert_eq!(recorded["USB LAN"], vec!["step1", "step2"]);
+
+        // Persistent error still propagates after serial fallback retry.
+        let err = execute_service_command_plans(
+            vec![
+                vec![vec!["ok".into(), "Wi-Fi".into()]],
+                vec![vec!["fail".into(), "USB LAN".into()]],
+            ],
+            &|args| {
+                if args[0] == "fail" {
+                    Err(SystemProxyError::Command("simulated failure".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("error must propagate");
+        assert!(err.to_string().contains("simulated failure"));
+    }
+
+    #[test]
+    fn execute_service_command_plans_retries_failed_service_serially_after_parallel_contention() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = AtomicUsize::new(0);
+        let usb_attempts = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        let plans = vec![
+            vec![
+                vec!["step1".into(), "Wi-Fi".into()],
+                vec!["step2".into(), "Wi-Fi".into()],
+            ],
+            vec![
+                vec!["step1".into(), "USB LAN".into()],
+                vec!["step2".into(), "USB LAN".into()],
+            ],
+        ];
+
+        execute_service_command_plans(plans, &|args| {
+            let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = if args[1] == "USB LAN" && args[0] == "step1" {
+                let attempt = usb_attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    barrier.wait();
+                    Err(SystemProxyError::Command(
+                        "Unable to commit changes to network database.".into(),
+                    ))
+                } else {
+                    // Serial fallback must run with zero concurrent writers.
+                    assert_eq!(
+                        active, 1,
+                        "serial fallback retry must not overlap with other workers"
+                    );
+                    Ok(())
+                }
+            } else {
+                if args[1] == "Wi-Fi" && args[0] == "step1" {
+                    barrier.wait();
+                }
+                Ok(())
+            };
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        })
+        .expect("transient contention during parallel pass must recover in serial fallback");
+        assert_eq!(usb_attempts.load(Ordering::SeqCst), 2);
     }
 }

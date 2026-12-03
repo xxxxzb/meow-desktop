@@ -1,35 +1,100 @@
-//! Lenient mihomo/meow-api wire types (`#[serde(default)]`, unknown fields ignored).
+//! Lenient mihomo/meow-api wire types (`#[serde(default)]`, null-tolerant fields, unknown fields ignored).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
+use serde::de::{self, Deserializer, Unexpected, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::types::LogLevel;
 
+/// Deserializes JSON `null` as `T::default()` while keeping normal deserialization for non-null values.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserializes a TCP/UDP port from JSON number (`443`), string (`"443"` / `""`), or `null` (`0`).
+///
+/// `meow-rs` emits numeric ports (`u16`) while mihomo emits string ports (`"443"` or `""`), and
+/// either may emit `null` when a port is absent.
+fn deserialize_port_lenient<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PortVisitor;
+
+    impl Visitor<'_> for PortVisitor {
+        type Value = u16;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a TCP/UDP port number, numeric string, empty string, or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            u16::try_from(v).map_err(|_| E::invalid_value(Unexpected::Unsigned(v), &self))
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            u16::try_from(v).map_err(|_| E::invalid_value(Unexpected::Signed(v), &self))
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed
+                .parse::<u16>()
+                .map_err(|_| E::invalid_value(Unexpected::Str(s), &self))
+        }
+    }
+
+    deserializer.deserialize_any(PortVisitor)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VersionInfo {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub version: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub meta: bool,
     pub api: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub features: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrafficSample {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub up: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub down: u64,
-    #[serde(rename = "upTotal")]
+    #[serde(rename = "upTotal", deserialize_with = "deserialize_null_default")]
     pub up_total: u64,
-    #[serde(rename = "downTotal")]
+    #[serde(rename = "downTotal", deserialize_with = "deserialize_null_default")]
     pub down_total: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySample {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub inuse: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub oslimit: u64,
 }
 
@@ -46,33 +111,44 @@ pub struct ProcessMemorySnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyTrafficTotals {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub download: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StatisticsSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload_total: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub download_total: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub proxies: BTreeMap<String, ProxyTrafficTotals>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DelayHistoryEntry {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub time: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub delay: u16,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyNode {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
     pub proxy_type: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub alive: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub history: Vec<DelayHistoryEntry>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub udp: bool,
     pub all: Option<Vec<String>>,
     pub now: Option<String>,
@@ -82,7 +158,10 @@ pub struct ProxyNode {
     #[serde(rename = "expectedStatus")]
     pub expected_status: Option<String>,
     pub delay: Option<u16>,
-    #[serde(rename = "provider-name")]
+    #[serde(
+        rename = "provider-name",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub provider_name: String,
     pub hidden: Option<bool>,
     pub icon: Option<String>,
@@ -134,6 +213,7 @@ impl ProxyNode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxiesSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub proxies: BTreeMap<String, ProxyNode>,
 }
 
@@ -190,28 +270,37 @@ impl ProxiesSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionMetadata {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub network: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
     pub conn_type: String,
-    #[serde(rename = "sourceIP")]
+    #[serde(rename = "sourceIP", deserialize_with = "deserialize_null_default")]
     pub source_ip: String,
-    #[serde(rename = "destinationIP")]
+    #[serde(
+        rename = "destinationIP",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub destination_ip: String,
-    #[serde(rename = "sourcePort")]
+    #[serde(rename = "sourcePort", deserialize_with = "deserialize_port_lenient")]
     pub source_port: u16,
-    #[serde(rename = "destinationPort")]
+    #[serde(
+        rename = "destinationPort",
+        deserialize_with = "deserialize_port_lenient"
+    )]
     pub destination_port: u16,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub host: String,
-    #[serde(rename = "dnsMode")]
+    #[serde(rename = "dnsMode", deserialize_with = "deserialize_null_default")]
     pub dns_mode: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub process: String,
-    #[serde(rename = "processPath")]
+    #[serde(rename = "processPath", deserialize_with = "deserialize_null_default")]
     pub process_path: String,
-    #[serde(rename = "sniffHost")]
+    #[serde(rename = "sniffHost", deserialize_with = "deserialize_null_default")]
     pub sniff_host: String,
-    #[serde(rename = "inboundName")]
+    #[serde(rename = "inboundName", deserialize_with = "deserialize_null_default")]
     pub inbound_name: String,
-    #[serde(rename = "inboundPort")]
+    #[serde(rename = "inboundPort", deserialize_with = "deserialize_port_lenient")]
     pub inbound_port: u16,
 }
 
@@ -242,14 +331,21 @@ impl ConnectionMetadata {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionEntry {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub metadata: ConnectionMetadata,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub download: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub start: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub chains: Vec<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rule: String,
-    #[serde(rename = "rulePayload")]
+    #[serde(rename = "rulePayload", deserialize_with = "deserialize_null_default")]
     pub rule_payload: String,
     /// Client-computed instantaneous download rate (bytes/sec) between polls.
     #[serde(skip)]
@@ -284,69 +380,92 @@ impl ConnectionEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConnectionsSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub upload_total: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub download_total: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub memory: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub connections: Vec<ConnectionEntry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RuleExtra {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub disabled: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub hit_count: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub hit_at: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub miss_count: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub miss_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleEntry {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub index: usize,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
     pub rule_type: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub payload: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub proxy: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub size: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub extra: RuleExtra,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RulesSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rules: Vec<RuleEntry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleProviderEntry {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
     pub provider_type: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub behavior: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub format: String,
-    #[serde(rename = "ruleCount")]
+    #[serde(rename = "ruleCount", deserialize_with = "deserialize_null_default")]
     pub rule_count: usize,
-    #[serde(rename = "updatedAt")]
+    #[serde(rename = "updatedAt", deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
-    #[serde(rename = "vehicleType")]
+    #[serde(rename = "vehicleType", deserialize_with = "deserialize_null_default")]
     pub vehicle_type: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleProvidersSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub providers: BTreeMap<String, RuleProviderEntry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsQueryAnswer {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
     pub answer: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub is_fake_ip: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub source: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub elapsed_ms: f64,
     pub ttl: Option<u64>,
 }
@@ -354,40 +473,50 @@ pub struct DnsQueryAnswer {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsResultEntry {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ips: Vec<String>,
     pub from_server: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ttl: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogEntry {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub timestamp: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub level: LogLevel,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub module: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub message: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoreConfigSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub mode: String,
-    #[serde(rename = "log-level")]
+    #[serde(rename = "log-level", deserialize_with = "deserialize_null_default")]
     pub log_level: String,
-    #[serde(rename = "mixed-port")]
+    #[serde(rename = "mixed-port", deserialize_with = "deserialize_port_lenient")]
     pub mixed_port: u16,
-    #[serde(rename = "socks-port")]
+    #[serde(rename = "socks-port", deserialize_with = "deserialize_port_lenient")]
     pub socks_port: u16,
-    #[serde(rename = "port")]
+    #[serde(rename = "port", deserialize_with = "deserialize_port_lenient")]
     pub http_port: u16,
-    #[serde(rename = "allow-lan")]
+    #[serde(rename = "allow-lan", deserialize_with = "deserialize_null_default")]
     pub allow_lan: bool,
-    #[serde(rename = "bind-address")]
+    #[serde(rename = "bind-address", deserialize_with = "deserialize_null_default")]
     pub bind_address: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ipv6: bool,
-    #[serde(rename = "tun-enable")]
+    #[serde(rename = "tun-enable", deserialize_with = "deserialize_null_default")]
     pub tun_enable: bool,
 }
 
@@ -407,16 +536,304 @@ pub struct CoreCapabilities {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsCacheStats {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub entries: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub hit_rate_pct: f64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub fakeip_used: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub fakeip_capacity: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub fakeip_cidr: String,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal zero-dependency JSON parser + `serde::Deserializer` for testing wire types
+    /// inside `meowoo-model` while preserving its strict `serde`-only dependency boundary.
+    mod mini_json {
+        use std::fmt;
+
+        use serde::de::{self, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+
+        #[derive(Debug)]
+        pub(super) struct Error(String);
+
+        impl fmt::Display for Error {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::error::Error for Error {}
+
+        impl de::Error for Error {
+            fn custom<T: fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        enum Value {
+            Null,
+            Bool(bool),
+            U64(u64),
+            I64(i64),
+            F64(f64),
+            Str(String),
+            Array(Vec<Value>),
+            Object(Vec<(String, Value)>),
+        }
+
+        struct Parser<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+
+        impl<'a> Parser<'a> {
+            fn new(input: &'a str) -> Self {
+                Self {
+                    bytes: input.as_bytes(),
+                    pos: 0,
+                }
+            }
+
+            fn skip_ws(&mut self) {
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                    self.pos += 1;
+                }
+            }
+
+            fn peek(&mut self) -> Option<u8> {
+                self.skip_ws();
+                self.bytes.get(self.pos).copied()
+            }
+
+            fn parse_value(&mut self) -> Result<Value, Error> {
+                match self.peek() {
+                    Some(b'n') => self.expect_lit(b"null").map(|()| Value::Null),
+                    Some(b't') => self.expect_lit(b"true").map(|()| Value::Bool(true)),
+                    Some(b'f') => self.expect_lit(b"false").map(|()| Value::Bool(false)),
+                    Some(b'"') => self.parse_string().map(Value::Str),
+                    Some(b'[') => self.parse_array(),
+                    Some(b'{') => self.parse_object(),
+                    Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                    other => Err(Error(format!("unexpected byte {other:?} at {}", self.pos))),
+                }
+            }
+
+            fn expect_lit(&mut self, lit: &[u8]) -> Result<(), Error> {
+                if self.bytes[self.pos..].starts_with(lit) {
+                    self.pos += lit.len();
+                    Ok(())
+                } else {
+                    Err(Error(format!("expected literal at {}", self.pos)))
+                }
+            }
+
+            fn parse_string(&mut self) -> Result<String, Error> {
+                assert_eq!(self.bytes[self.pos], b'"');
+                self.pos += 1;
+                let start = self.pos;
+                let mut out = String::new();
+                while self.pos < self.bytes.len() {
+                    match self.bytes[self.pos] {
+                        b'"' => {
+                            self.pos += 1;
+                            return Ok(out);
+                        }
+                        b'\\' => {
+                            self.pos += 1;
+                            let esc = *self
+                                .bytes
+                                .get(self.pos)
+                                .ok_or_else(|| Error("unterminated escape".into()))?;
+                            self.pos += 1;
+                            match esc {
+                                b'"' => out.push('"'),
+                                b'\\' => out.push('\\'),
+                                b'/' => out.push('/'),
+                                b'n' => out.push('\n'),
+                                b'r' => out.push('\r'),
+                                b't' => out.push('\t'),
+                                _ => return Err(Error(format!("unsupported escape \\{esc}"))),
+                            }
+                        }
+                        _ => {
+                            let s = std::str::from_utf8(&self.bytes[self.pos..])
+                                .map_err(|e| Error(e.to_string()))?;
+                            let ch = s.chars().next().ok_or_else(|| Error("eof".into()))?;
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        }
+                    }
+                }
+                Err(Error(format!("unterminated string at {start}")))
+            }
+
+            fn parse_number(&mut self) -> Result<Value, Error> {
+                let start = self.pos;
+                if self.bytes[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                while self.pos < self.bytes.len()
+                    && matches!(
+                        self.bytes[self.pos],
+                        b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                    )
+                {
+                    self.pos += 1;
+                }
+                let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|e| Error(e.to_string()))?;
+                if raw.contains(['.', 'e', 'E']) {
+                    raw.parse::<f64>()
+                        .map(Value::F64)
+                        .map_err(|e| Error(e.to_string()))
+                } else if raw.starts_with('-') {
+                    raw.parse::<i64>()
+                        .map(Value::I64)
+                        .map_err(|e| Error(e.to_string()))
+                } else {
+                    raw.parse::<u64>()
+                        .map(Value::U64)
+                        .map_err(|e| Error(e.to_string()))
+                }
+            }
+
+            fn parse_array(&mut self) -> Result<Value, Error> {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(self.parse_value()?);
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(Value::Array(items));
+                        }
+                        other => return Err(Error(format!("expected ',' or ']', got {other:?}"))),
+                    }
+                }
+            }
+
+            fn parse_object(&mut self) -> Result<Value, Error> {
+                self.pos += 1;
+                let mut pairs = Vec::new();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(Value::Object(pairs));
+                }
+                loop {
+                    if self.peek() != Some(b'"') {
+                        return Err(Error(format!("expected object key at {}", self.pos)));
+                    }
+                    let key = self.parse_string()?;
+                    if self.peek() != Some(b':') {
+                        return Err(Error(format!("expected ':' at {}", self.pos)));
+                    }
+                    self.pos += 1;
+                    let val = self.parse_value()?;
+                    pairs.push((key, val));
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(Value::Object(pairs));
+                        }
+                        other => return Err(Error(format!("expected ',' or '}}', got {other:?}"))),
+                    }
+                }
+            }
+        }
+
+        struct SeqDe(std::vec::IntoIter<Value>);
+        impl<'de> SeqAccess<'de> for SeqDe {
+            type Error = Error;
+            fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Error> {
+                self.0.next().map(|v| seed.deserialize(v)).transpose()
+            }
+        }
+
+        struct MapDe {
+            iter: std::vec::IntoIter<(String, Value)>,
+            value: Option<Value>,
+        }
+        impl<'de> MapAccess<'de> for MapDe {
+            type Error = Error;
+            fn next_key_seed<K: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Error> {
+                match self.iter.next() {
+                    Some((k, v)) => {
+                        self.value = Some(v);
+                        seed.deserialize(k.into_deserializer()).map(Some)
+                    }
+                    None => Ok(None),
+                }
+            }
+            fn next_value_seed<V: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Error> {
+                let v = self.value.take().expect("map value missing");
+                seed.deserialize(v)
+            }
+        }
+
+        impl<'de> Deserializer<'de> for Value {
+            type Error = Error;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                match self {
+                    Self::Null => visitor.visit_unit(),
+                    Self::Bool(b) => visitor.visit_bool(b),
+                    Self::U64(n) => visitor.visit_u64(n),
+                    Self::I64(n) => visitor.visit_i64(n),
+                    Self::F64(n) => visitor.visit_f64(n),
+                    Self::Str(s) => visitor.visit_string(s),
+                    Self::Array(items) => visitor.visit_seq(SeqDe(items.into_iter())),
+                    Self::Object(pairs) => visitor.visit_map(MapDe {
+                        iter: pairs.into_iter(),
+                        value: None,
+                    }),
+                }
+            }
+
+            fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                match self {
+                    Self::Null => visitor.visit_none(),
+                    other => visitor.visit_some(other),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+                map struct enum identifier ignored_any
+            }
+        }
+
+        pub(super) fn from_str<T: serde::de::DeserializeOwned>(input: &str) -> Result<T, Error> {
+            let mut parser = Parser::new(input);
+            let value = parser.parse_value()?;
+            if parser.peek().is_some() {
+                return Err(Error(format!("trailing bytes at {}", parser.pos)));
+            }
+            T::deserialize(value)
+        }
+    }
 
     #[test]
     fn resolves_chain_and_breaks_cycles() {
@@ -485,5 +902,145 @@ mod tests {
             },
         );
         assert_eq!(snap.leaf_node_count(), 0);
+    }
+
+    #[test]
+    fn connections_snapshot_deserializes_meow_rs_null_ips_and_mixed_port_formats() {
+        // Real meow-rs `/connections` payload shape when a domain connection has not resolved an IP yet.
+        let meow_json = r#"{
+            "uploadTotal": 1024,
+            "downloadTotal": 4096,
+            "memory": 13975552,
+            "connections": [
+                {
+                    "id": "9379b7ec-4cae-4786-a390-524437ec6400",
+                    "metadata": {
+                        "network": "tcp",
+                        "type": "Https",
+                        "sourceIP": "127.0.0.1",
+                        "destinationIP": null,
+                        "sourcePort": 53252,
+                        "destinationPort": 443,
+                        "host": "chatgpt.com",
+                        "dnsMode": "normal",
+                        "process": "",
+                        "processPath": null,
+                        "uid": null,
+                        "dscp": 0,
+                        "sourceGeoIP": [],
+                        "destinationGeoIP": [],
+                        "sniffHost": null,
+                        "inboundName": null,
+                        "inboundPort": 0,
+                        "specialProxy": "",
+                        "rematchName": ""
+                    },
+                    "upload": 256,
+                    "download": 2048,
+                    "start": "2026-12-03T06:30:03Z",
+                    "chains": ["香港 01", "节点选择"],
+                    "rule": "DomainSuffix",
+                    "rulePayload": "chatgpt.com"
+                },
+                {
+                    "id": "mihomo-style-entry",
+                    "metadata": {
+                        "network": "tcp",
+                        "type": "SOCKS5",
+                        "sourceIP": null,
+                        "destinationIP": null,
+                        "sourcePort": "54321",
+                        "destinationPort": "8443",
+                        "host": "example.com",
+                        "inboundPort": ""
+                    },
+                    "upload": null,
+                    "download": null,
+                    "chains": null,
+                    "rule": "Match",
+                    "rulePayload": null
+                }
+            ]
+        }"#;
+
+        let snap: ConnectionsSnapshot =
+            mini_json::from_str(meow_json).expect("deserialize meow-rs /connections snapshot");
+        assert_eq!(snap.upload_total, 1024);
+        assert_eq!(snap.download_total, 4096);
+        assert_eq!(snap.memory, 13_975_552);
+        assert_eq!(snap.connections.len(), 2);
+
+        let first = &snap.connections[0];
+        assert_eq!(first.id, "9379b7ec-4cae-4786-a390-524437ec6400");
+        assert_eq!(first.metadata.source_ip, "127.0.0.1");
+        assert_eq!(first.metadata.destination_ip, "");
+        assert_eq!(first.metadata.source_port, 53252);
+        assert_eq!(first.metadata.destination_port, 443);
+        assert_eq!(first.metadata.host, "chatgpt.com");
+        assert_eq!(first.metadata.display_host(), "chatgpt.com");
+        assert_eq!(first.chains, vec!["香港 01", "节点选择"]);
+        assert_eq!(first.display_rule(), "DomainSuffix,chatgpt.com");
+
+        let second = &snap.connections[1];
+        assert_eq!(second.metadata.source_ip, "");
+        assert_eq!(second.metadata.destination_ip, "");
+        assert_eq!(second.metadata.source_port, 54321);
+        assert_eq!(second.metadata.destination_port, 8443);
+        assert_eq!(second.metadata.inbound_port, 0);
+        assert!(second.chains.is_empty());
+        assert_eq!(second.rule_payload, "");
+    }
+
+    #[test]
+    fn connections_snapshot_deserializes_null_connections_array_and_null_ports() {
+        let raw = r#"{
+            "uploadTotal": null,
+            "downloadTotal": null,
+            "memory": null,
+            "connections": null
+        }"#;
+        let snap: ConnectionsSnapshot =
+            mini_json::from_str(raw).expect("deserialize null connections snapshot");
+        assert_eq!(snap, ConnectionsSnapshot::default());
+
+        let meta_raw = r#"{
+            "sourceIP": null,
+            "destinationIP": null,
+            "sourcePort": null,
+            "destinationPort": null,
+            "inboundPort": null
+        }"#;
+        let meta: ConnectionMetadata =
+            mini_json::from_str(meta_raw).expect("deserialize null connection metadata");
+        assert_eq!(meta.source_port, 0);
+        assert_eq!(meta.destination_port, 0);
+        assert_eq!(meta.inbound_port, 0);
+        assert_eq!(meta.display_host(), "—");
+    }
+
+    #[test]
+    fn stream_and_snapshot_wire_models_tolerate_null_fields() {
+        let traffic: TrafficSample =
+            mini_json::from_str(r#"{"up":null,"down":128,"upTotal":null,"downTotal":256}"#)
+                .expect("traffic with nulls");
+        assert_eq!(traffic.up, 0);
+        assert_eq!(traffic.down, 128);
+        assert_eq!(traffic.down_total, 256);
+
+        let memory: MemorySample =
+            mini_json::from_str(r#"{"inuse":null,"oslimit":null}"#).expect("memory with nulls");
+        assert_eq!(memory, MemorySample::default());
+
+        let rules: RulesSnapshot = mini_json::from_str(
+            r#"{"rules":[{"index":0,"type":"MATCH","payload":null,"proxy":"DIRECT","size":0,"extra":{"disabled":null,"hitCount":null,"hitAt":null,"missCount":null,"missAt":null}}]}"#,
+        )
+        .expect("rules with nulls");
+        assert_eq!(rules.rules.len(), 1);
+        assert_eq!(rules.rules[0].payload, "");
+        assert_eq!(rules.rules[0].extra.hit_at, "");
+
+        let empty_rules: RulesSnapshot =
+            mini_json::from_str(r#"{"rules":null}"#).expect("null rules array");
+        assert!(empty_rules.rules.is_empty());
     }
 }

@@ -10,6 +10,8 @@ mod unix_contract {
 
     use meowoo_core_client::{ControlEndpoint, CoreClient};
     use meowoo_model::{LogLevel, OutboundMode};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::process::{Child, Command};
     use tokio::sync::mpsc;
 
@@ -242,5 +244,179 @@ rules:
             .await
             .expect("log frame timeout")
             .expect("log channel closed");
+    }
+
+    #[tokio::test]
+    async fn real_meow_core_active_domain_connection_appears_in_connections_rest_and_ws() {
+        let Some(binary) = find_meow_binary() else {
+            eprintln!("skipping active connection contract test: no meow binary installed");
+            return;
+        };
+
+        // Local loopback sink that keeps the proxied TCP connection alive until test teardown.
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_port = sink_listener.local_addr().unwrap().port();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let sink_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = sink_listener.accept() => {
+                        if let Ok((mut stream, _)) = res {
+                            let mut buf = [0u8; 64];
+                            let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
+                            held.push(stream);
+                        }
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let sock = tmp.path().join("controller.sock");
+        let secret_file = tmp.path().join("secret");
+        let secret = "active-conn-contract-secret-0123456789";
+        std::fs::write(&secret_file, secret).unwrap();
+
+        let mixed_port = free_loopback_port();
+        let target_host = "active-conn.example.test";
+        let config_path = tmp.path().join("config.yaml");
+        let yaml = format!(
+            r#"mixed-port: {mixed_port}
+mode: rule
+log-level: info
+allow-lan: false
+ipv6: false
+hosts:
+  {target_host}: 127.0.0.1
+proxies: []
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - DOMAIN,{target_host},DIRECT
+  - MATCH,节点选择
+"#
+        );
+        std::fs::write(&config_path, &yaml).unwrap();
+
+        let child = Command::new(&binary)
+            .arg("-d")
+            .arg(&home)
+            .arg("-f")
+            .arg(&config_path)
+            .arg("--ext-ctl-unix")
+            .arg(&sock)
+            .arg("--secret-file")
+            .arg(&secret_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _guard = ChildGuard(child);
+
+        let client = CoreClient::new(ControlEndpoint::Unix(sock.clone()), Some(secret.into()));
+        wait_for_socket(&sock, &client).await;
+
+        let (conn_tx, mut conn_rx) = mpsc::channel(16);
+        let _h_conn = client.spawn_connections_stream(100, conn_tx);
+
+        // Open a real domain HTTP CONNECT tunnel through the isolated meow mixed-port.
+        let mut proxy_conn = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
+        let connect_req = format!(
+            "CONNECT {target_host}:{sink_port} HTTP/1.1\r\nHost: {target_host}:{sink_port}\r\n\r\n"
+        );
+        proxy_conn.write_all(connect_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = proxy_conn.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "proxy closed before completing CONNECT response");
+                resp_buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("CONNECT response timeout");
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.contains(" 200 "),
+            "expected HTTP 200 CONNECT tunnel, got: {resp_str}"
+        );
+        proxy_conn.write_all(b"ping").await.unwrap();
+
+        // 1. REST `/connections` must parse the live entry (including meow-rs `"destinationIP": null`).
+        let rest_snap = client
+            .connections()
+            .await
+            .expect("REST /connections should deserialize active domain entry");
+        let rest_entry = rest_snap
+            .connections
+            .iter()
+            .find(|c| c.metadata.host == target_host)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected REST /connections to contain {target_host}, got {:?}",
+                    rest_snap.connections
+                )
+            });
+        assert_eq!(rest_entry.metadata.destination_port, sink_port);
+        assert!(
+            rest_entry
+                .chains
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("DIRECT")),
+            "expected DIRECT in chains, got {:?}",
+            rest_entry.chains
+        );
+        assert!(
+            rest_entry.rule.eq_ignore_ascii_case("DOMAIN"),
+            "expected DOMAIN rule, got {:?} (payload {:?})",
+            rest_entry.rule,
+            rest_entry.rule_payload
+        );
+        assert_eq!(rest_entry.rule_payload, target_host);
+
+        // 2. WebSocket `/connections?interval=100` stream must deliver the same active entry.
+        let ws_entry = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(snap) = conn_rx.recv().await {
+                if let Some(found) = snap
+                    .connections
+                    .into_iter()
+                    .find(|c| c.metadata.host == target_host)
+                {
+                    return found;
+                }
+            }
+            panic!("connections WebSocket stream closed before delivering active entry");
+        })
+        .await
+        .expect("timed out waiting for active domain connection over /connections WebSocket");
+
+        assert_eq!(ws_entry.metadata.host, target_host);
+        assert!(
+            ws_entry
+                .chains
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("DIRECT")),
+            "expected DIRECT in WS chains, got {:?}",
+            ws_entry.chains
+        );
+        assert!(
+            ws_entry.rule.eq_ignore_ascii_case("DOMAIN"),
+            "expected DOMAIN rule in WS frame, got {:?}",
+            ws_entry.rule
+        );
+        assert_eq!(ws_entry.rule_payload, target_host);
+
+        drop(proxy_conn);
+        let _ = stop_tx.send(());
+        let _ = sink_task.await;
     }
 }

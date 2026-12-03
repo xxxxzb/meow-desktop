@@ -54,6 +54,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ));
 
     let header = row()
+        .key("dns-table-header")
         .w_full()
         .h(36.0)
         .px(16.0)
@@ -89,7 +90,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 .w(140.0),
         );
 
-    let rows: Vec<El> = if filtered.is_empty() {
+    let visible: Vec<_> = filtered.into_iter().take(120).collect();
+    let row_count = visible.len();
+    let rows: Vec<El> = if visible.is_empty() {
         vec![
             el().w_full().py(32.0).center().child(
                 text("暂无 DNS 解析记录")
@@ -98,10 +101,10 @@ pub fn view(s: &UiState, p: Palette) -> El {
             ),
         ]
     } else {
-        filtered
+        visible
             .into_iter()
-            .take(120)
-            .map(|entry| {
+            .enumerate()
+            .map(|(idx, entry)| {
                 let first_fake = entry.ips.first().is_some_and(|ip| is_fake_ip(ip));
                 let ip_line = if first_fake {
                     format!("{}  fake-ip", entry.ips.join(" "))
@@ -110,13 +113,12 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 };
                 let src = entry.from_server.as_deref().unwrap_or("系统缓存");
                 let ttl_ratio = (entry.ttl as f32 / 1800.0).clamp(0.05, 1.0);
-                row()
+                let mut r = row()
                     .w_full()
                     .h(46.0)
                     .px(16.0)
                     .gap(12.0)
                     .items_center()
-                    .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
                     .hover(p.row_hover)
                     .child(
                         text(&entry.name)
@@ -155,17 +157,24 @@ pub fn view(s: &UiState, p: Palette) -> El {
                                         .color(p.ink2),
                                 ),
                             ),
-                    )
+                    );
+                if idx + 1 < row_count {
+                    r = r.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+                }
+                r
             })
             .collect()
     };
 
     col().w_full().gap(18.0).child(top).child(
-        col()
-            .w_full()
-            .gap(12.0)
-            .child(records_bar)
-            .child(card(p).w_full().child(header).children(rows)),
+        col().w_full().gap(12.0).child(records_bar).child(
+            card(p)
+                .key("dns-table-card")
+                .w_full()
+                .child(header)
+                .children(rows)
+                .into_el(),
+        ),
     )
 }
 
@@ -304,6 +313,7 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
         )
         .child(input_row)
         .child(answer_block)
+        .into_el()
 }
 
 fn build_cache_card(s: &UiState, p: Palette) -> El {
@@ -418,23 +428,26 @@ fn build_cache_card(s: &UiState, p: Palette) -> El {
         );
     }
 
-    content.child(el().grow(1.0)).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(
-                button_tonal("dns-flush-cache", None, "清空 DNS 缓存", p, |st| {
-                    st.dispatch(UiCommand::FlushDnsCache);
-                })
-                .grow(1.0),
-            )
-            .child(
-                button_tonal("dns-flush-fakeip", None, "清空 Fake-IP", p, |st| {
-                    st.dispatch(UiCommand::FlushFakeIp);
-                })
-                .grow(1.0),
-            ),
-    )
+    content
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    button_tonal("dns-flush-cache", None, "清空 DNS 缓存", p, |st| {
+                        st.dispatch(UiCommand::FlushDnsCache);
+                    })
+                    .grow(1.0),
+                )
+                .child(
+                    button_tonal("dns-flush-fakeip", None, "清空 Fake-IP", p, |st| {
+                        st.dispatch(UiCommand::FlushFakeIp);
+                    })
+                    .grow(1.0),
+                ),
+        )
+        .into_el()
 }
 
 fn submit_dns_query(st: &mut UiState) {

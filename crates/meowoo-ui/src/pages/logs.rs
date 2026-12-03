@@ -98,7 +98,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 )),
         );
 
-    let rows: Vec<El> = if filtered.is_empty() {
+    let visible: Vec<_> = filtered.into_iter().take(150).collect();
+    let row_count = visible.len();
+    let rows: Vec<El> = if visible.is_empty() {
         vec![
             el().w_full()
                 .py(36.0)
@@ -106,10 +108,10 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 .child(text("暂无日志输出").font(sans(13.0, 400.0)).color(p.ink3)),
         ]
     } else {
-        filtered
+        visible
             .into_iter()
-            .take(150)
-            .map(|entry| {
+            .enumerate()
+            .map(|(idx, entry)| {
                 let (fg, bg) = match entry.level {
                     LogLevel::Debug => (p.ink3, p.tag_bg),
                     LogLevel::Info => (p.info_ink, p.info_soft),
@@ -124,7 +126,6 @@ pub fn view(s: &UiState, p: Palette) -> El {
                     .px(16.0)
                     .gap(12.0)
                     .items_center()
-                    .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
                     .child(
                         text(if entry.timestamp.is_empty() {
                             "—"
@@ -157,6 +158,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
                             .grow(1.0)
                             .min_w(0.0),
                     );
+                if idx + 1 < row_count {
+                    r = r.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+                }
                 if entry.level == LogLevel::Error {
                     r = r.fill(p.bad_row);
                 }
@@ -165,9 +169,11 @@ pub fn view(s: &UiState, p: Palette) -> El {
             .collect()
     };
 
-    col()
-        .w_full()
-        .gap(14.0)
-        .child(tools)
-        .child(card(p).w_full().children(rows))
+    col().w_full().gap(14.0).child(tools).child(
+        card(p)
+            .key("log-table-card")
+            .w_full()
+            .children(rows)
+            .into_el(),
+    )
 }

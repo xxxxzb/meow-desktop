@@ -41,25 +41,29 @@ pub fn view(s: &UiState, p: Palette) -> El {
         _ => None,
     } {
         inner = inner.child(
-            card(p).w_full().padding(16.0).child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(
-                                text("内核已停止重试")
-                                    .font(sans(13.0, 500.0))
-                                    .color(p.bad_ink),
-                            )
-                            .child(text(reason).font(mono(11.0, 400.0)).color(p.ink3)),
-                    )
-                    .child(button_primary("core-retry", None, "重试启动", p, |st| {
-                        st.dispatch(UiCommand::RetryCore);
-                    })),
-            ),
+            card(p)
+                .w_full()
+                .padding(16.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            col()
+                                .gap(4.0)
+                                .child(
+                                    text("内核已停止重试")
+                                        .font(sans(13.0, 500.0))
+                                        .color(p.bad_ink),
+                                )
+                                .child(text(reason).font(mono(11.0, 400.0)).color(p.ink3)),
+                        )
+                        .child(button_primary("core-retry", None, "重试启动", p, |st| {
+                            st.dispatch(UiCommand::RetryCore);
+                        })),
+                )
+                .into_el(),
         );
     }
 
@@ -183,13 +187,16 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
     section(
         "外观",
         None,
-        card(p).w_full().child(setting_row(
-            "主题",
-            "深色适合长时间盯着流量，浅色在白天更清爽",
-            picker,
-            true,
-            p,
-        )),
+        card(p)
+            .w_full()
+            .child(setting_row(
+                "主题",
+                "深色适合长时间盯着流量，浅色在白天更清爽",
+                picker,
+                true,
+                p,
+            ))
+            .into_el(),
         p,
     )
 }
@@ -393,7 +400,7 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
         }
     }
 
-    section("订阅", Some(add_btn), cards_col, p)
+    section("订阅", Some(add_btn), cards_col.into_el(), p)
 }
 
 fn submit_subscription(st: &mut UiState) {
@@ -566,7 +573,8 @@ fn network_section(s: &UiState, p: Palette) -> El {
             }),
             true,
             p,
-        ));
+        ))
+        .into_el();
 
     section("网络", None, body, p)
 }
@@ -654,7 +662,8 @@ fn dns_section(s: &UiState, p: Palette) -> El {
             upstream_btn,
             true,
             p,
-        ));
+        ))
+        .into_el();
 
     section("DNS", None, body, p)
 }
@@ -799,15 +808,19 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
         .child(action_el);
 
     let auto_check = s.app.settings.auto_check_app_update;
-    let body = card(p).w_full().child(update_row).child(setting_row(
-        "自动检查并后台准备更新",
-        "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
-        switch_control("set-auto-app-update", auto_check, false, p, move |st| {
-            st.dispatch(UiCommand::SetAutoCheckAppUpdate(!auto_check));
-        }),
-        true,
-        p,
-    ));
+    let body = card(p)
+        .w_full()
+        .child(update_row)
+        .child(setting_row(
+            "自动检查并后台准备更新",
+            "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
+            switch_control("set-auto-app-update", auto_check, false, p, move |st| {
+                st.dispatch(UiCommand::SetAutoCheckAppUpdate(!auto_check));
+            }),
+            true,
+            p,
+        ))
+        .into_el();
 
     section("应用（Meowoo）", None, body, p)
 }
@@ -948,21 +961,25 @@ fn core_section(s: &UiState, p: Palette) -> El {
             false,
             p,
         ))
-        .child(setting_row("日志级别", "排查问题时再调高", lv_seg, true, p));
+        .child(setting_row("日志级别", "排查问题时再调高", lv_seg, true, p))
+        .into_el();
 
     section("代理内核（meow-rs）", None, body, p)
 }
 
 fn general_section(s: &UiState, p: Palette) -> El {
     let login = s.app.settings.launch_at_login;
-    let body = card(p).w_full().child(setting_row(
-        "登录时打开",
-        "开机后在菜单栏静默运行",
-        switch_control("set-login-item", login, false, p, move |st| {
-            st.dispatch(UiCommand::SetLaunchAtLogin(!login));
-        }),
-        true,
-        p,
-    ));
+    let body = card(p)
+        .w_full()
+        .child(setting_row(
+            "登录时打开",
+            "开机后在菜单栏静默运行",
+            switch_control("set-login-item", login, false, p, move |st| {
+                st.dispatch(UiCommand::SetLaunchAtLogin(!login));
+            }),
+            true,
+            p,
+        ))
+        .into_el();
     section("通用", None, body, p)
 }

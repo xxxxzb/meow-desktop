@@ -203,13 +203,16 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ))
         .child(memory_stat_cell(s, p));
 
-    let traffic_card = card(p).w_full().child(
-        row()
-            .w_full()
-            .items_stretch()
-            .child(left_traffic)
-            .child(right_stats),
-    );
+    let traffic_card = card(p)
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .items_stretch()
+                .child(left_traffic)
+                .child(right_stats),
+        )
+        .into_el();
 
     let bottom_row = row()
         .w_full()
@@ -440,6 +443,7 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         .child(top)
         .child(hops_row)
         .child(foot)
+        .into_el()
 }
 
 fn rule_hits_card(s: &UiState, p: Palette) -> El {
@@ -504,6 +508,7 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                 .child(text("最近 1 小时").font(sans(11.0, 400.0)).color(p.ink3)),
         )
         .child(col().w_full().gap(12.0).children(rows))
+        .into_el()
 }
 
 fn top_hosts_card(s: &UiState, p: Palette) -> El {
@@ -566,4 +571,5 @@ fn top_hosts_card(s: &UiState, p: Palette) -> El {
                 .child(text("本次会话").font(sans(11.0, 400.0)).color(p.ink3)),
         )
         .child(col().w_full().gap(12.0).children(rows))
+        .into_el()
 }

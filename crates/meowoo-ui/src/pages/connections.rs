@@ -44,11 +44,13 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .gap(18.0)
         .child(
             row()
+                .key("cx-active-summary")
                 .items_center()
                 .gap(6.0)
                 .child(text("活跃").font(sans(12.0, 400.0)).color(p.ink3))
                 .child(
                     text(s.app.connections.connections.len().to_string())
+                        .key("cx-active-count")
                         .font(mono(12.0, 500.0))
                         .color(p.ink),
                 ),
@@ -156,6 +158,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .collect();
 
     let header = row()
+        .key("conn-table-header")
         .w_full()
         .h(36.0)
         .px(16.0)
@@ -198,27 +201,42 @@ pub fn view(s: &UiState, p: Palette) -> El {
         )
         .child(el().w(26.0));
 
-    let rows: Vec<El> = if filtered.is_empty() {
+    let visible: Vec<&ConnectionEntry> = filtered.into_iter().take(120).collect();
+    let row_count = visible.len();
+    let rows: Vec<El> = if visible.is_empty() {
         vec![
-            el().w_full()
+            el().key("conn-empty-state")
+                .w_full()
                 .py(36.0)
                 .center()
                 .child(text("暂无活跃连接").font(sans(13.0, 400.0)).color(p.ink3)),
         ]
     } else {
-        filtered
+        visible
             .into_iter()
-            .take(120)
-            .map(|c| connection_row(c, s.app.selected_conn_id.as_deref() == Some(&c.id), p))
+            .enumerate()
+            .map(|(idx, c)| {
+                connection_row(
+                    c,
+                    s.app.selected_conn_id.as_deref() == Some(&c.id),
+                    idx + 1 == row_count,
+                    p,
+                )
+            })
             .collect()
     };
 
-    let table = card(p).w_full().child(header).children(rows);
+    let table = card(p)
+        .key("conn-table-card")
+        .w_full()
+        .child(header)
+        .children(rows)
+        .into_el();
 
     col().w_full().gap(14.0).child(tools).child(table)
 }
 
-fn connection_row(c: &ConnectionEntry, selected: bool, p: Palette) -> El {
+fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette) -> El {
     let host = c.metadata.display_host();
     let proc_name = c.metadata.display_process();
     let letter = proc_name
@@ -254,7 +272,6 @@ fn connection_row(c: &ConnectionEntry, selected: bool, p: Palette) -> El {
         .px(16.0)
         .gap(12.0)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut UiState| {
             st.app.selected_conn_id = Some(select_id.clone());
@@ -321,6 +338,9 @@ fn connection_row(c: &ConnectionEntry, selected: bool, p: Palette) -> El {
                 .child(icon(&icons::CLOSE, 12.0).color(p.ink3)),
         );
 
+    if !is_last {
+        r = r.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+    }
     if selected {
         r = r.fill(p.accent_soft);
     } else {
@@ -471,7 +491,13 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
         )
         .child(kv(
             "来源",
-            format!("{}:{}", conn.metadata.source_ip, conn.metadata.source_port),
+            if conn.metadata.source_ip.is_empty() && conn.metadata.source_port == 0 {
+                "—".into()
+            } else if conn.metadata.source_ip.is_empty() {
+                format!(":{}", conn.metadata.source_port)
+            } else {
+                format!("{}:{}", conn.metadata.source_ip, conn.metadata.source_port)
+            },
             true,
         ))
         .child(kv("目标 IP", dst_ip_label, true))

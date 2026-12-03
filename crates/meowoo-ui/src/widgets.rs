@@ -8,11 +8,94 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, R_LG, R_MD, R_SM, mono, sans};
 
-pub fn card(p: Palette) -> El {
-    let mut c = col()
+/// Two-layer rounded card container that separates outer surface decoration from inner clipping.
+///
+/// In Rune, `clip_rounded` intersects the active clip rectangle with the element's own bounds
+/// before outer `box_shadow`s are emitted, and `border` draws under children without taking layout
+/// space unless `border_layout` is enabled. Splitting the outer shell (`radius`, `gradient`,
+/// `border` + `border_layout`, inset highlight, and outer drop shadow) from the inner rounded
+/// clip container (`clip_rounded(R_LG - 1.0)`) guarantees that filled table headers, hovered or
+/// selected rows, and row dividers never bleed past the rounded corners or overwrite the 1px frame.
+pub struct Card {
+    outer: El,
+    inner: El,
+}
+
+impl Card {
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.outer = self.outer.key(key);
+        self
+    }
+
+    pub fn w_full(mut self) -> Self {
+        self.outer = self.outer.w_full();
+        self
+    }
+
+    pub fn w(mut self, width: f32) -> Self {
+        self.outer = self.outer.w(width);
+        self
+    }
+
+    pub fn grow(mut self, factor: f32) -> Self {
+        self.outer = self.outer.grow(factor);
+        self
+    }
+
+    pub fn min_w(mut self, width: f32) -> Self {
+        self.outer = self.outer.min_w(width);
+        self
+    }
+
+    pub fn padding(mut self, pad: f32) -> Self {
+        self.inner = self.inner.padding(pad);
+        self
+    }
+
+    pub fn px(mut self, pad: f32) -> Self {
+        self.inner = self.inner.px(pad);
+        self
+    }
+
+    pub fn py(mut self, pad: f32) -> Self {
+        self.inner = self.inner.py(pad);
+        self
+    }
+
+    pub fn gap(mut self, gap: f32) -> Self {
+        self.inner = self.inner.gap(gap);
+        self
+    }
+
+    pub fn child(mut self, child: El) -> Self {
+        self.inner = self.inner.child(child);
+        self
+    }
+
+    pub fn children(mut self, children: impl IntoIterator<Item = El>) -> Self {
+        self.inner = self.inner.children(children);
+        self
+    }
+
+    #[must_use]
+    pub fn into_el(self) -> El {
+        self.outer.child(self.inner)
+    }
+}
+
+impl From<Card> for El {
+    fn from(card: Card) -> Self {
+        card.into_el()
+    }
+}
+
+#[must_use]
+pub fn card(p: Palette) -> Card {
+    let mut outer = col()
         .radius(R_LG)
         .gradient(p.card_top, p.card_bot)
         .border(1.0, p.line)
+        .border_layout()
         .box_shadow(Shadow {
             x: 0.0,
             y: 1.0,
@@ -22,9 +105,15 @@ pub fn card(p: Palette) -> El {
             inset: true,
         });
     if let Some(sh) = p.card_shadow {
-        c = c.box_shadow(sh);
+        outer = outer.box_shadow(sh);
     }
-    c
+    let inner_radius = (R_LG - 1.0).max(0.0);
+    let inner = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_rounded(inner_radius);
+    Card { outer, inner }
 }
 
 pub fn brand_mark(p: Palette, size: f32) -> El {

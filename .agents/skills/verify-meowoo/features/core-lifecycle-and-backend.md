@@ -9,6 +9,7 @@ Core lifecycle and backend supervise a real `meow` proxy core binary in an isola
 - `backend-helper-unified-hosting` proves unified helper takeover on install, hot TUN toggle without restart, safe pre-swap abort of `StartCoreUpgrade` while under helper, unexpected helper-core exit backoff recovery, `VersionMismatch` repair, smooth migration back to user-mode `ManagedCore` on uninstall, and strict `DisabledForIsolation` refusal on dev/headless runs.
 - `backend-live-commands` rebinds mixed port, imports a valid URI, rejects a broken URI, deletes a profile, and streams traffic.
 - `backend-local-profile-source-sync` stores linked external local-file paths in `0600` private sidecars (`profiles/<id>.source`) without leaking paths into `0644` `settings.json`, syncs external edits via both `ReloadConfig` and `RefreshSubscription(id)` with `meow -t` pre-validation and atomic copy updates, preserves the previous copy and live core on broken syntax / `meow -t` failure / permission denied / missing file, and deletes both `.yaml` and `.source` on `DeleteSubscription`.
+- `backend-rule-overlay-persistence` persists user rule additions, priority reorders, and disabled toggles per subscription scope (`AppSettings::rule_overlays`), surviving `hot_apply_config` (`SetAllowLan` / `ReloadConfig`), mixed-port rebind, full app restart, subscription switch isolation, and upstream profile refresh without mutating original profile YAML.
 - `backend-sysproxy-async` executes `ToggleSystemProxy` and `ForceTakeoverSystemProxy` asynchronously via single-flight intent coalescing (never blocking other UI commands, discarding stale generations on rapid bursts, rolling back UI state on conflict/failure, and parallelizing macOS `networksetup` writes across network services while skipping unchanged state).
 - `backend-sysproxy-isolation` resolves `SystemProxyPolicy::DisabledForIsolation` automatically for headless / `MEOWOO_LIVE_HEADLESS=1` runs and explicitly via `MEOWOO_NO_SYSPROXY=1` (for `MEOWOO_DEV=1` or custom `MEOWOO_DATA_DIR`), injecting `InMemorySystemProxy` via `PolicySystemProxy` instead of `MacSystemProxy` so startup inspection, 4s periodic polling, mixed-port rebinding, toggles, and shutdown cleanup (`disable_sysproxy_if_ours`) make zero host `scutil`/`networksetup`/`plutil` calls even when the host system proxy points at the exact same port.
 - `backend-dual-memory` samples both client (`meowoo`) and supervised core (`meow`) macOS `phys_footprint` in `meowoo-platform`, resets core memory to `None` when core stops while keeping client memory live, and preserves `peak >= current`.
@@ -30,6 +31,8 @@ Preconditions:
 - **Run isolated live-backend and lifecycle suite.** Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-backend --run-id "$RUN_ID"`. Confirm exit code `0` and inspect `target/verify-proof/$RUN_ID/live-backend/transcript.log` for:
   - `lifecycle_tests::generated_config_validates_spawns_and_health_checks_real_meow ... ok`
   - `lifecycle_tests::generated_tun_config_passes_real_meow_validation ... ok`
+  - `lifecycle_tests::rule_overlay_config_validates_spawns_and_replays_disabled_on_real_meow ... ok`
+  - `lifecycle_tests::aligns_and_replays_disabled_ipcidr6_geoip_mixed_case_and_logic_rules_with_skipped_line_on_real_meow ... ok`
   - `helper::install::tests::launchd_plist_renders_allow_uid_escapes_xml_and_passes_plutil_lint ... ok`
   - `sysproxy::tests::system_proxy_policy_isolates_headless_and_explicit_env_opt_out ... ok`
   - `sysproxy::tests::in_memory_and_isolated_policy_backend_track_state_without_loopback_probe ... ok`
@@ -38,6 +41,8 @@ Preconditions:
   - `unix_integration::real_helper_supervises_real_meow_hot_reloads_and_stops_cleanly ... ok`
   - `backend::tests::live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uninstall ... ok`
   - `backend::tests::live_backend_helper_version_mismatch_repair_and_isolation_guard ... ok`
+  - `backend::tests::live_backend_isolates_rule_overlays_per_subscription_and_preserves_across_switch_and_refresh ... ok`
+  - `backend::tests::live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_rebind_and_restart ... ok`
   - `backend::tests::live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes ... ok`
   - `backend::tests::live_backend_local_profile_reloads_from_source_and_preserves_old_on_failure ... ok`
   - `backend::tests::live_backend_starts_real_meow_streams_traffic_handles_commands_and_quits_cleanly ... ok`

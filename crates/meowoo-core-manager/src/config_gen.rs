@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use meowoo_helper_proto::ALLOWED_LAN_SOURCES;
 use meowoo_model::format::redact_subscription_url;
-use meowoo_model::{AppSettings, OutboundMode};
+use meowoo_model::{AppSettings, OutboundMode, ResolvedRules, RuleOverlay, apply_rule_overlay};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+
+const DEFAULT_BOOTSTRAP_RULE: &str = "MATCH,节点选择";
 
 const SUBSCRIPTION_WHITELIST: &[&str] = &[
     "proxies",
@@ -33,7 +35,41 @@ pub enum ConfigGenError {
     DownloadFailed { host: String, reason: String },
 }
 
-/// Builds a complete runtime `config.yaml` combining user settings with a whitelisted subscription.
+/// Extracts the base `rules` list from a subscription YAML (or the default bootstrap rule when
+/// no subscription or no `rules` array is present).
+pub fn extract_base_rules(subscription_yaml: Option<&str>) -> Result<Vec<String>, ConfigGenError> {
+    let Some(raw_yaml) = subscription_yaml else {
+        return Ok(vec![DEFAULT_BOOTSTRAP_RULE.into()]);
+    };
+    let parsed: Value =
+        serde_saphyr::from_str(raw_yaml).map_err(|e| ConfigGenError::YamlParse(e.to_string()))?;
+    let Value::Object(map) = parsed else {
+        return Err(ConfigGenError::NotAMapping);
+    };
+    Ok(extract_base_rules_from_map(&map))
+}
+
+fn extract_base_rules_from_map(map: &Map<String, Value>) -> Vec<String> {
+    match map.get("rules") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => vec![DEFAULT_BOOTSTRAP_RULE.into()],
+    }
+}
+
+/// Resolves the merged runtime rule list (and disabled flags) for a subscription + optional overlay.
+pub fn resolve_runtime_rules(
+    subscription_yaml: Option<&str>,
+    overlay: Option<&RuleOverlay>,
+) -> Result<ResolvedRules, ConfigGenError> {
+    let base = extract_base_rules(subscription_yaml)?;
+    Ok(apply_rule_overlay(&base, overlay))
+}
+
+/// Builds a complete runtime `config.yaml` combining user settings (including the active scope's
+/// `RuleOverlay`) with a whitelisted subscription.
 ///
 /// When `subscription_yaml` is `None`, builds a clean offline bootstrap config (`DIRECT` + `节点选择`).
 pub fn build_runtime_config(
@@ -41,6 +77,24 @@ pub fn build_runtime_config(
     mode: OutboundMode,
     tun_enabled: bool,
     subscription_yaml: Option<&str>,
+) -> Result<String, ConfigGenError> {
+    build_runtime_config_with_overlay(
+        settings,
+        mode,
+        tun_enabled,
+        subscription_yaml,
+        settings.active_rule_overlay(),
+    )
+}
+
+/// Builds a complete runtime `config.yaml` using an explicit `RuleOverlay` (e.g. when validating a
+/// candidate subscription before making it active).
+pub fn build_runtime_config_with_overlay(
+    settings: &AppSettings,
+    mode: OutboundMode,
+    tun_enabled: bool,
+    subscription_yaml: Option<&str>,
+    overlay: Option<&RuleOverlay>,
 ) -> Result<String, ConfigGenError> {
     let mut out: Map<String, Value> = Map::new();
 
@@ -92,20 +146,21 @@ pub fn build_runtime_config(
 
     // Subscription-owned keys (strictly filtered through SUBSCRIPTION_WHITELIST)
     let mut has_groups = false;
-    let mut has_rules = false;
+    let mut base_rules = vec![DEFAULT_BOOTSTRAP_RULE.to_string()];
     if let Some(raw_yaml) = subscription_yaml {
         let parsed: Value = serde_saphyr::from_str(raw_yaml)
             .map_err(|e| ConfigGenError::YamlParse(e.to_string()))?;
         let Value::Object(map) = parsed else {
             return Err(ConfigGenError::NotAMapping);
         };
+        base_rules = extract_base_rules_from_map(&map);
         for &allowed in SUBSCRIPTION_WHITELIST {
+            if allowed == "rules" {
+                continue;
+            }
             if let Some(val) = map.get(allowed) {
                 if allowed == "proxy-groups" {
                     has_groups = true;
-                }
-                if allowed == "rules" {
-                    has_rules = true;
                 }
                 out.insert(allowed.into(), val.clone());
             }
@@ -127,9 +182,18 @@ pub fn build_runtime_config(
             ]),
         );
     }
-    if !has_rules {
-        out.insert("rules".into(), json!(["MATCH,节点选择"]));
-    }
+
+    let resolved_rules = apply_rule_overlay(&base_rules, overlay);
+    out.insert(
+        "rules".into(),
+        Value::Array(
+            resolved_rules
+                .raw_rules()
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
 
     let ordered: BTreeMap<String, Value> = out.into_iter().collect();
     serde_saphyr::to_string(&ordered).map_err(|e| ConfigGenError::YamlSerialize(e.to_string()))
@@ -324,5 +388,139 @@ rules:
         assert_eq!(on_parsed["tun"]["stack"], "system");
         assert_eq!(on_parsed["tun"]["auto-route"], true);
         assert_eq!(on_parsed["tun"]["dns-hijack"], json!(["any:53"]));
+    }
+
+    #[test]
+    fn runtime_config_applies_scoped_rule_overlay_without_corrupting_yaml() {
+        use meowoo_model::{RulePlacement, RuleRef};
+
+        let sub_yaml = r#"
+proxies:
+  - name: JP-01
+    type: direct
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - JP-01
+rules:
+  - DOMAIN-SUFFIX,alpha.test,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - MATCH,节点选择
+"#;
+        let base_rules = extract_base_rules(Some(sub_yaml)).unwrap();
+        let mut settings = AppSettings {
+            active_subscription_id: Some("sub-a".into()),
+            ..AppSettings::default()
+        };
+        {
+            let ov = settings.active_rule_overlay_mut();
+            ov.record_append("DOMAIN-SUFFIX,custom.test,节点选择");
+            ov.record_append("DOMAIN-KEYWORD,colon:quote'test,DIRECT");
+            ov.record_move(
+                RuleRef::new("DOMAIN-SUFFIX,custom.test,节点选择", 0),
+                RulePlacement::Top,
+                &base_rules,
+            );
+            ov.set_disabled(
+                RuleRef::new("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", 0),
+                true,
+            );
+        }
+
+        let yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(
+            parsed["rules"],
+            json!([
+                "DOMAIN-SUFFIX,custom.test,节点选择",
+                "DOMAIN-SUFFIX,alpha.test,DIRECT",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "MATCH,节点选择",
+                "DOMAIN-KEYWORD,colon:quote'test,DIRECT",
+            ])
+        );
+
+        let resolved =
+            resolve_runtime_rules(Some(sub_yaml), settings.active_rule_overlay()).unwrap();
+        assert_eq!(resolved.raw_rules().len(), 5);
+        assert!(resolved.entries[2].disabled);
+        assert!(!resolved.entries[0].disabled);
+
+        // Switching to sub-b isolates sub-a's overlay completely.
+        settings.active_subscription_id = Some("sub-b".into());
+        let sub_b_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
+        let parsed_b: Value = serde_saphyr::from_str(&sub_b_yaml).unwrap();
+        assert_eq!(
+            parsed_b["rules"],
+            json!([
+                "DOMAIN-SUFFIX,alpha.test,DIRECT",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "MATCH,节点选择",
+            ])
+        );
+    }
+
+    #[test]
+    fn bootstrap_config_and_subscription_refresh_preserve_overlay() {
+        use meowoo_model::{RulePlacement, RuleRef};
+
+        // 1. Bootstrap (no active subscription)
+        let mut settings = AppSettings::default();
+        let boot_base = extract_base_rules(None).unwrap();
+        {
+            let ov = settings.active_rule_overlay_mut();
+            ov.record_append("DOMAIN-SUFFIX,boot.test,DIRECT");
+            ov.record_move(
+                RuleRef::new("DOMAIN-SUFFIX,boot.test,DIRECT", 0),
+                RulePlacement::Top,
+                &boot_base,
+            );
+        }
+        let boot_yaml = build_runtime_config(&settings, OutboundMode::Rule, false, None).unwrap();
+        let parsed_boot: Value = serde_saphyr::from_str(&boot_yaml).unwrap();
+        assert_eq!(
+            parsed_boot["rules"],
+            json!(["DOMAIN-SUFFIX,boot.test,DIRECT", "MATCH,节点选择"])
+        );
+
+        // 2. Subscription refresh keeps user overlay merged cleanly over updated upstream rules.
+        let sub_v1 =
+            "rules:\n  - DOMAIN,a.test,DIRECT\n  - DOMAIN,b.test,DIRECT\n  - MATCH,节点选择\n";
+        let sub_v2 =
+            "rules:\n  - DOMAIN,a.test,DIRECT\n  - DOMAIN,new.test,DIRECT\n  - MATCH,节点选择\n";
+        settings.active_subscription_id = Some("sub-1".into());
+        let v1_base = extract_base_rules(Some(sub_v1)).unwrap();
+        {
+            let ov = settings.active_rule_overlay_mut();
+            ov.record_append("DOMAIN-SUFFIX,pinned.test,DIRECT");
+            ov.record_move(
+                RuleRef::new("DOMAIN-SUFFIX,pinned.test,DIRECT", 0),
+                RulePlacement::Top,
+                &v1_base,
+            );
+            ov.set_disabled(RuleRef::new("DOMAIN,b.test,DIRECT", 0), true);
+            ov.set_disabled(RuleRef::new("DOMAIN,a.test,DIRECT", 0), true);
+        }
+        let refreshed_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_v2)).unwrap();
+        let parsed_v2: Value = serde_saphyr::from_str(&refreshed_yaml).unwrap();
+        assert_eq!(
+            parsed_v2["rules"],
+            json!([
+                "DOMAIN-SUFFIX,pinned.test,DIRECT",
+                "DOMAIN,a.test,DIRECT",
+                "DOMAIN,new.test,DIRECT",
+                "MATCH,节点选择",
+            ])
+        );
+        let resolved_v2 =
+            resolve_runtime_rules(Some(sub_v2), settings.active_rule_overlay()).unwrap();
+        assert!(!resolved_v2.entries[0].disabled);
+        assert!(resolved_v2.entries[1].disabled);
+        assert!(!resolved_v2.entries[2].disabled);
+        assert!(!resolved_v2.entries[3].disabled);
     }
 }

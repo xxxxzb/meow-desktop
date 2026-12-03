@@ -1,7 +1,10 @@
 //! User settings, subscription metadata (credentials stay in Keychain), and system takeover states.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::rule_overlay::{BOOTSTRAP_RULE_SCOPE, RuleOverlay};
 use crate::types::{ColorTheme, DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,9 @@ pub struct AppSettings {
     pub update_channel: UpdateChannel,
     pub active_subscription_id: Option<String>,
     pub subscriptions: Vec<SubscriptionMeta>,
+    /// Per-subscription (or bootstrap) structured rule overlays (`add` / `reorder` / `disable`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_overlays: BTreeMap<String, RuleOverlay>,
 }
 
 impl Default for AppSettings {
@@ -98,6 +104,49 @@ impl Default for AppSettings {
             update_channel: UpdateChannel::Stable,
             active_subscription_id: None,
             subscriptions: Vec::new(),
+            rule_overlays: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    #[must_use]
+    pub fn rule_scope_key(subscription_id: Option<&str>) -> &str {
+        subscription_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(BOOTSTRAP_RULE_SCOPE)
+    }
+
+    #[must_use]
+    pub fn active_rule_scope_key(&self) -> &str {
+        Self::rule_scope_key(self.active_subscription_id.as_deref())
+    }
+
+    #[must_use]
+    pub fn rule_overlay_for(&self, subscription_id: Option<&str>) -> Option<&RuleOverlay> {
+        self.rule_overlays
+            .get(Self::rule_scope_key(subscription_id))
+            .filter(|overlay| !overlay.is_empty())
+    }
+
+    #[must_use]
+    pub fn active_rule_overlay(&self) -> Option<&RuleOverlay> {
+        self.rule_overlay_for(self.active_subscription_id.as_deref())
+    }
+
+    pub fn active_rule_overlay_mut(&mut self) -> &mut RuleOverlay {
+        let key = self.active_rule_scope_key().to_string();
+        self.rule_overlays.entry(key).or_default()
+    }
+
+    pub fn prune_empty_rule_overlay(&mut self, subscription_id: Option<&str>) {
+        let key = Self::rule_scope_key(subscription_id);
+        if self
+            .rule_overlays
+            .get(key)
+            .is_some_and(RuleOverlay::is_empty)
+        {
+            self.rule_overlays.remove(key);
         }
     }
 }
@@ -330,6 +379,45 @@ mod tests {
             let decoded = ColorTheme::deserialize(slug_de).expect("slug must deserialize");
             assert_eq!(decoded, preset);
         }
+        assert!(parsed.rule_overlays.is_empty());
+    }
+
+    #[test]
+    fn rule_overlays_are_scoped_per_subscription_and_pruned_when_empty() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.active_rule_scope_key(), BOOTSTRAP_RULE_SCOPE);
+        assert!(settings.active_rule_overlay().is_none());
+
+        settings
+            .active_rule_overlay_mut()
+            .record_append("DOMAIN-SUFFIX,boot.test,DIRECT");
+        assert!(settings.rule_overlay_for(None).is_some());
+        assert!(settings.rule_overlay_for(Some("sub-a")).is_none());
+
+        settings.active_subscription_id = Some("sub-a".into());
+        assert_eq!(settings.active_rule_scope_key(), "sub-a");
+        assert!(settings.active_rule_overlay().is_none());
+
+        settings
+            .active_rule_overlay_mut()
+            .record_append("DOMAIN-SUFFIX,a.test,DIRECT");
+        assert_eq!(
+            settings
+                .active_rule_overlay()
+                .expect("sub-a overlay")
+                .added_rules,
+            vec!["DOMAIN-SUFFIX,a.test,DIRECT"]
+        );
+
+        // Switching to sub-b isolates sub-a's overlay and leaves sub-a intact.
+        settings.active_subscription_id = Some("sub-b".into());
+        assert!(settings.active_rule_overlay().is_none());
+        assert!(settings.rule_overlay_for(Some("sub-a")).is_some());
+
+        // Emptying an overlay and pruning removes its key cleanly.
+        settings.active_rule_overlay_mut().added_rules.clear();
+        settings.prune_empty_rule_overlay(Some("sub-b"));
+        assert!(!settings.rule_overlays.contains_key("sub-b"));
     }
 
     #[test]

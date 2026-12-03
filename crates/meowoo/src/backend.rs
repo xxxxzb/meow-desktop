@@ -14,15 +14,17 @@ use meowoo_core_manager::process::{
     validate_version,
 };
 use meowoo_core_manager::{
-    CoreStore, ReleaseClient, SubscriptionFetcher, build_runtime_config, normalize_profile_content,
+    CoreStore, ReleaseClient, SubscriptionFetcher, build_runtime_config,
+    build_runtime_config_with_overlay, extract_base_rules, normalize_profile_content,
+    resolve_runtime_rules,
 };
 use meowoo_model::format::redact_subscription_url;
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
     AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
-    LogEntry, OutboundMode, Port, ProcessMemorySnapshot, SubscriptionKind, SubscriptionMeta,
-    SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand,
-    UpdateChannel, UpgradeStage,
+    LogEntry, OutboundMode, Port, ProcessMemorySnapshot, RuleOverlay, RulePlacement,
+    SubscriptionKind, SubscriptionMeta, SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel,
+    ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
 };
 use meowoo_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, DEFAULT_APP_UPDATE_MANIFEST_URL,
@@ -878,6 +880,7 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
             }
             CoreEffect::ConnectStreams => {
                 if let Some(c) = client.clone() {
+                    replay_active_disabled_rules(&c, dirs, settings).await;
                     *streams = Some(connect_streams(&c, settings.log_level, Arc::clone(emit)));
                     let emit_c = Arc::clone(emit);
                     let mixed_port = settings.mixed_port.get();
@@ -1484,8 +1487,25 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         }
         UiCommand::ToggleRule { index, disabled } => {
             if let Some(c) = client.as_ref() {
+                let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+                let resolved_before = resolve_runtime_rules(
+                    active_sub_yaml.as_deref(),
+                    settings.active_rule_overlay(),
+                )
+                .ok();
+                let live_before = c.rules().await.ok();
+                let target_ref = resolved_before.as_ref().and_then(|res| {
+                    res.rule_ref_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
+                });
                 if let Err(e) = c.set_rule_disabled(index, disabled).await {
                     emit.toast(ToastLevel::Error, "更新规则状态失败", Some(e.to_string()));
+                } else if let Some(rule_ref) = target_ref {
+                    let scope_id = settings.active_subscription_id.clone();
+                    settings
+                        .active_rule_overlay_mut()
+                        .set_disabled(rule_ref, disabled);
+                    settings.prune_empty_rule_overlay(scope_id.as_deref());
+                    save_settings(dirs, settings);
                 }
                 if let Ok(r) = c.rules().await {
                     emit.send(BackendEvent::Rules(r));
@@ -1494,8 +1514,49 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         }
         UiCommand::ReorderRule { from, to } => {
             if let Some(c) = client.as_ref() {
+                let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+                let base_rules = extract_base_rules(active_sub_yaml.as_deref()).ok();
+                let resolved_before = resolve_runtime_rules(
+                    active_sub_yaml.as_deref(),
+                    settings.active_rule_overlay(),
+                )
+                .ok();
+                let live_before = c.rules().await.ok();
+                let live_slice = live_before.as_ref().map(|s| s.rules.as_slice());
+                let moved_ref = resolved_before
+                    .as_ref()
+                    .and_then(|res| res.rule_ref_at(live_slice, from));
+                let target_ref = resolved_before
+                    .as_ref()
+                    .and_then(|res| res.rule_ref_at(live_slice, to));
                 if let Err(e) = c.reorder_rule(from, to).await {
                     emit.toast(ToastLevel::Error, "调整规则顺序失败", Some(e.to_string()));
+                } else if from != to
+                    && let (Some(base), Some(moved)) = (base_rules, moved_ref)
+                {
+                    let placement = if to == 0 {
+                        Some(RulePlacement::Top)
+                    } else if from > to {
+                        target_ref.map(|anchor| RulePlacement::Before { anchor })
+                    } else {
+                        target_ref.map(|anchor| RulePlacement::After { anchor })
+                    };
+                    if let Some(placement) = placement {
+                        let scope_id = settings.active_subscription_id.clone();
+                        settings
+                            .active_rule_overlay_mut()
+                            .record_move(moved, placement, &base);
+                        settings.prune_empty_rule_overlay(scope_id.as_deref());
+                        save_settings(dirs, settings);
+                        sync_runtime_config_on_disk(
+                            dirs,
+                            settings,
+                            *active_port,
+                            *mode,
+                            machine,
+                            helper,
+                        );
+                    }
                 }
                 if let Ok(r) = c.rules().await {
                     emit.send(BackendEvent::Rules(r));
@@ -1504,9 +1565,23 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         }
         UiCommand::AppendRule { rule } => {
             if let Some(c) = client.as_ref() {
-                if let Err(e) = c.append_rule(&rule).await {
+                let trimmed = rule.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Err(e) = c.append_rule(trimmed).await {
                     emit.toast(ToastLevel::Error, "添加规则失败", Some(e.to_string()));
                 } else {
+                    settings.active_rule_overlay_mut().record_append(trimmed);
+                    save_settings(dirs, settings);
+                    sync_runtime_config_on_disk(
+                        dirs,
+                        settings,
+                        *active_port,
+                        *mode,
+                        machine,
+                        helper,
+                    );
                     emit.toast(ToastLevel::Success, "已添加规则", None);
                     if let Ok(r) = c.rules().await {
                         emit.send(BackendEvent::Rules(r));
@@ -1925,9 +2000,16 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 }
             };
             // Validate candidate YAML via `meow -t` BEFORE persisting keychain, profile, or settings.json.
-            if let Err(err) =
-                validate_candidate_profile(dirs, store, settings, *active_port, *mode, &res.body)
-                    .await
+            if let Err(err) = validate_candidate_profile(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                &res.body,
+                None,
+            )
+            .await
             {
                 emit.toast(
                     ToastLevel::Error,
@@ -2038,9 +2120,16 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 });
                 return;
             };
-            if let Err(err) =
-                validate_candidate_profile(dirs, store, settings, *active_port, *mode, &normalized)
-                    .await
+            if let Err(err) = validate_candidate_profile(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                &normalized,
+                None,
+            )
+            .await
             {
                 emit.toast(
                     ToastLevel::Error,
@@ -2121,9 +2210,16 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     return;
                 }
             };
-            if let Err(err) =
-                validate_candidate_profile(dirs, store, settings, *active_port, *mode, &normalized)
-                    .await
+            if let Err(err) = validate_candidate_profile(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                &normalized,
+                None,
+            )
+            .await
             {
                 emit.toast(
                     ToastLevel::Error,
@@ -2176,9 +2272,16 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::SwitchSubscription(id) => {
             let prev_active = settings.active_subscription_id.clone();
             if let Ok(yaml) = std::fs::read_to_string(dirs.profile_path(&id))
-                && let Err(err) =
-                    validate_candidate_profile(dirs, store, settings, *active_port, *mode, &yaml)
-                        .await
+                && let Err(err) = validate_candidate_profile(
+                    dirs,
+                    store,
+                    settings,
+                    *active_port,
+                    *mode,
+                    &yaml,
+                    settings.rule_overlay_for(Some(&id)),
+                )
+                .await
             {
                 emit.toast(
                     ToastLevel::Error,
@@ -2255,6 +2358,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                             *active_port,
                             *mode,
                             &res.body,
+                            settings.rule_overlay_for(Some(&id)),
                         )
                         .await
                         {
@@ -2304,6 +2408,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::DeleteSubscription(id) => {
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             settings.subscriptions.retain(|s| s.id != id);
+            settings.rule_overlays.remove(&id);
             let _ = std::fs::remove_file(dirs.profile_path(&id));
             let _ = std::fs::remove_file(dirs.profile_source_path(&id));
             let _ = keychain.delete(&format!("subscription:{id}"));
@@ -3617,8 +3722,16 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
         return false;
     };
 
-    if let Err(err) =
-        validate_candidate_profile(dirs, store, settings, active_port, mode, &normalized).await
+    if let Err(err) = validate_candidate_profile(
+        dirs,
+        store,
+        settings,
+        active_port,
+        mode,
+        &normalized,
+        settings.rule_overlay_for(Some(id)),
+    )
+    .await
     {
         warn!(
             subscription_id = %id,
@@ -3845,11 +3958,13 @@ async fn validate_candidate_profile(
     active_port: Port,
     mode: OutboundMode,
     profile_yaml: &str,
+    candidate_overlay: Option<&RuleOverlay>,
 ) -> Result<(), String> {
     let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let eff = effective_settings(settings, active_port);
     let yaml =
-        build_runtime_config(&eff, mode, false, Some(profile_yaml)).map_err(|e| e.to_string())?;
+        build_runtime_config_with_overlay(&eff, mode, false, Some(profile_yaml), candidate_overlay)
+            .map_err(|e| e.to_string())?;
     let candidate_path = dirs.root.join("config.candidate.yaml");
     atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
     let check = validate_config(&binary, &dirs.home_dir, &candidate_path).await;
@@ -3891,6 +4006,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                     *client = Some(new_client);
                 }
                 if let Some(c) = client.as_ref() {
+                    replay_active_disabled_rules(c, dirs, settings).await;
                     let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
                     let _ = step_supervision_running(machine, ver, status.core_pid, true);
                     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
@@ -3911,6 +4027,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                         *client = Some(restored_client);
                     }
                     if let Some(c) = client.as_ref() {
+                        replay_active_disabled_rules(c, dirs, settings).await;
                         *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
                     }
                 }
@@ -3967,6 +4084,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                 *managed_core = Some(restored);
                 if let Some(c) = client.as_ref() {
                     let _ = health_check(c, old_port.get(), Duration::from_secs(5)).await;
+                    replay_active_disabled_rules(c, dirs, settings).await;
                     *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
                 }
             }
@@ -3983,6 +4101,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     });
     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
     if let Some(c) = client.as_ref() {
+        replay_active_disabled_rules(c, dirs, settings).await;
         *streams = Some(connect_streams(c, settings.log_level, Arc::clone(emit)));
     }
     Ok(())
@@ -4068,6 +4187,9 @@ async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
             .map_err(|e| e.to_string())?;
         helper.core_pid = status.core_pid;
         atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
+        if let Some(c) = client.as_ref() {
+            replay_active_disabled_rules(c, dirs, settings).await;
+        }
         return Ok(());
     }
 
@@ -4084,6 +4206,7 @@ async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
         c.reload_config_yaml(&yaml)
             .await
             .map_err(|e| e.to_string())?;
+        replay_active_disabled_rules(c, dirs, settings).await;
     }
     atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
@@ -4221,10 +4344,14 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                 helper.tun_status = TunStatus::Off;
                 helper.core_pid = status.core_pid;
                 emit.send(BackendEvent::Tun(TunStatus::Off));
-                if let Some(c) = client.as_ref()
-                    && let Ok(cfg) = c.configs().await
-                {
-                    emit.send(BackendEvent::Config(cfg));
+                if let Some(c) = client.as_ref() {
+                    replay_active_disabled_rules(c, dirs, settings).await;
+                    if let Ok(cfg) = c.configs().await {
+                        emit.send(BackendEvent::Config(cfg));
+                    }
+                    if let Ok(rules) = c.rules().await {
+                        emit.send(BackendEvent::Rules(rules));
+                    }
                 }
                 emit.toast(
                     ToastLevel::Info,
@@ -4309,10 +4436,14 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                         helper.tun_status = TunStatus::Running;
                         helper.core_pid = st.core_pid;
                         emit.send(BackendEvent::Tun(TunStatus::Running));
-                        if let Some(c) = client.as_ref()
-                            && let Ok(cfg) = c.configs().await
-                        {
-                            emit.send(BackendEvent::Config(cfg));
+                        if let Some(c) = client.as_ref() {
+                            replay_active_disabled_rules(c, dirs, settings).await;
+                            if let Ok(cfg) = c.configs().await {
+                                emit.send(BackendEvent::Config(cfg));
+                            }
+                            if let Ok(rules) = c.rules().await {
+                                emit.send(BackendEvent::Rules(rules));
+                            }
                         }
                         emit.toast(ToastLevel::Success, "TUN 模式已开启", None);
                     }
@@ -5146,6 +5277,55 @@ async fn refresh_snapshots(
         emit.send(BackendEvent::Statistics(stats));
     }
     proxies
+}
+
+async fn replay_active_disabled_rules(client: &CoreClient, dirs: &AppDirs, settings: &AppSettings) {
+    let Some(overlay) = settings.active_rule_overlay() else {
+        return;
+    };
+    if overlay.disabled_rules.is_empty() {
+        return;
+    }
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let Ok(resolved) = resolve_runtime_rules(active_sub_yaml.as_deref(), Some(overlay)) else {
+        return;
+    };
+    if !resolved.has_disabled() {
+        return;
+    }
+    let Ok(live) = client.rules().await else {
+        return;
+    };
+    let states: Vec<(usize, bool)> = resolved
+        .live_disabled_indices(&live.rules)
+        .into_iter()
+        .map(|idx| (idx, true))
+        .collect();
+    if !states.is_empty()
+        && let Err(err) = client.set_rules_disabled(&states).await
+    {
+        warn!(
+            error = %err,
+            count = states.len(),
+            "failed to replay disabled rules overlay"
+        );
+    }
+}
+
+fn sync_runtime_config_on_disk<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &HelperBridge<H>,
+) {
+    let eff = effective_settings(settings, active_port);
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let tun_req = machine.status.is_under_helper() && helper.tun_desired;
+    if let Ok(yaml) = build_runtime_config(&eff, mode, tun_req, active_sub_yaml.as_deref()) {
+        let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+    }
 }
 
 fn load_active_profile_yaml(dirs: &AppDirs, settings: &AppSettings) -> Option<String> {
@@ -8412,5 +8592,502 @@ rules:
             .await
             .expect("shutdown timeout")
             .expect("actor panic");
+    }
+
+    fn rule_summary(rules: &meowoo_model::RulesSnapshot) -> Vec<(String, String, String, bool)> {
+        rules
+            .rules
+            .iter()
+            .map(|r| {
+                (
+                    r.rule_type.clone(),
+                    r.payload.clone(),
+                    r.proxy.clone(),
+                    r.extra.disabled,
+                )
+            })
+            .collect()
+    }
+
+    async fn wait_for_rules_match(
+        ev_rx: &mpsc::Receiver<BackendEvent>,
+        expected: &[(String, String, String, bool)],
+        timeout: Duration,
+    ) -> meowoo_model::RulesSnapshot {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last = None;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Rules(r) = ev {
+                    if rule_summary(&r) == expected {
+                        return r;
+                    }
+                    last = Some(r);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "timed out waiting for expected rules {expected:?}; last observed: {:?}",
+            last.as_ref().map(rule_summary)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_rebind_and_restart()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            eprintln!("skipping real meow rule persistence test: no meow binary installed");
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        let port_a = pick_free_port();
+        let port_b = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port_a,
+            ..AppSettings::default()
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let actor = tokio::spawn(run_backend(
+            dirs.clone(),
+            settings,
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence test",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence test",
+            },
+            cmd_rx,
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+        ));
+
+        // Wait for core startup + initial bootstrap rule.
+        let initial_expected = vec![("Match".into(), "".into(), "节点选择".into(), false)];
+        let _ = wait_for_rules_match(&ev_rx, &initial_expected, Duration::from_secs(12)).await;
+
+        // Invalid rule must be rejected by core and never persisted to settings.json.
+        cmd_tx
+            .send(UiCommand::AppendRule {
+                rule: "NOT_A_VALID_RULE".into(),
+            })
+            .expect("send invalid rule");
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_error_toast = false;
+        while tokio::time::Instant::now() < dl {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Toast(t) = ev
+                    && t.level == ToastLevel::Error
+                    && t.title.contains("添加规则失败")
+                {
+                    saw_error_toast = true;
+                }
+            }
+            if saw_error_toast {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_error_toast, "invalid rule must emit error toast");
+        assert!(
+            !dirs.settings_json.exists(),
+            "rejected rule must not create/persist settings overlay"
+        );
+
+        // 1. Add two rules, reorder both above MATCH, and disable index 0.
+        cmd_tx
+            .send(UiCommand::AppendRule {
+                rule: "DOMAIN-SUFFIX,alpha.test,DIRECT".into(),
+            })
+            .expect("append alpha");
+        cmd_tx
+            .send(UiCommand::AppendRule {
+                rule: "DOMAIN,beta.test,节点选择".into(),
+            })
+            .expect("append beta");
+        let after_append = vec![
+            ("Match".into(), "".into(), "节点选择".into(), false),
+            (
+                "DomainSuffix".into(),
+                "alpha.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            (
+                "Domain".into(),
+                "beta.test".into(),
+                "节点选择".into(),
+                false,
+            ),
+        ];
+        let _ = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+
+        // Reorder beta (2 -> 0) and alpha (2 -> 1) -> [beta, alpha, MATCH].
+        cmd_tx
+            .send(UiCommand::ReorderRule { from: 2, to: 0 })
+            .expect("reorder beta to top");
+        cmd_tx
+            .send(UiCommand::ReorderRule { from: 2, to: 1 })
+            .expect("reorder alpha before match");
+        cmd_tx
+            .send(UiCommand::ToggleRule {
+                index: 0,
+                disabled: true,
+            })
+            .expect("disable beta");
+
+        let expected = vec![
+            ("Domain".into(), "beta.test".into(), "节点选择".into(), true),
+            (
+                "DomainSuffix".into(),
+                "alpha.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            ("Match".into(), "".into(), "节点选择".into(), false),
+        ];
+        let _ = wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
+
+        // Cross-check directly against live meow /rules API.
+        let secret = std::fs::read_to_string(&dirs.secret_file)
+            .expect("read secret")
+            .trim()
+            .to_string();
+        let direct_client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret.clone()),
+        );
+        assert_eq!(
+            rule_summary(&direct_client.rules().await.expect("live /rules")),
+            expected
+        );
+
+        // 2. Trigger hot_apply_config via SetAllowLan(true) and ReloadConfig.
+        cmd_tx
+            .send(UiCommand::SetAllowLan(true))
+            .expect("set allow lan");
+        let _ = wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(8)).await;
+        assert_eq!(
+            rule_summary(&direct_client.rules().await.expect("after SetAllowLan")),
+            expected,
+            "rules must survive SetAllowLan hot_apply_config"
+        );
+
+        cmd_tx.send(UiCommand::ReloadConfig).expect("reload config");
+        let dl_reload = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut saw_reloaded = false;
+        while tokio::time::Instant::now() < dl_reload {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::Toast(t) = ev
+                    && t.title.contains("配置已重新载入")
+                {
+                    saw_reloaded = true;
+                }
+            }
+            if saw_reloaded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_reloaded, "ReloadConfig must succeed");
+        assert_eq!(
+            rule_summary(&direct_client.rules().await.expect("after ReloadConfig")),
+            expected,
+            "rules must survive ReloadConfig hot_apply_config"
+        );
+
+        // 3. Trigger port rebind (restart_core_on_port).
+        cmd_tx
+            .send(UiCommand::SetMixedPort(port_b))
+            .expect("rebind mixed port");
+        let dl_port = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_port_b = false;
+        while tokio::time::Instant::now() < dl_port {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let BackendEvent::ActivePort(p) = ev
+                    && p == port_b
+                {
+                    saw_port_b = true;
+                }
+            }
+            if saw_port_b {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_port_b, "SetMixedPort must rebind to port_b");
+        assert_eq!(
+            rule_summary(&direct_client.rules().await.expect("after port rebind")),
+            expected,
+            "rules must survive SetMixedPort core restart"
+        );
+
+        // Shut down session 1 cleanly.
+        cmd_tx.send(UiCommand::Quit).expect("quit session 1");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("session 1 shutdown timeout")
+            .expect("session 1 panic");
+        assert!(!dirs.pid_file.exists());
+        assert!(!dirs.control_sock.exists());
+
+        // 4. Restart backend on the SAME data dir loading persisted settings.json.
+        let reloaded_settings: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
+        )
+        .expect("parse persisted settings.json");
+        assert!(reloaded_settings.active_rule_overlay().is_some());
+
+        let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
+        let actor2 = tokio::spawn(run_backend(
+            dirs.clone(),
+            reloaded_settings,
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence restart",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence restart",
+            },
+            cmd_rx2,
+            ev_tx2,
+            Arc::new(Mutex::new(None)),
+        ));
+
+        let restarted_rules =
+            wait_for_rules_match(&ev_rx2, &expected, Duration::from_secs(12)).await;
+        assert_eq!(rule_summary(&restarted_rules), expected);
+        let direct_after_restart = direct_client
+            .rules()
+            .await
+            .expect("direct /rules after restart");
+        assert_eq!(
+            rule_summary(&direct_after_restart),
+            expected,
+            "live /rules API after full app restart must match pre-restart state exactly"
+        );
+
+        cmd_tx2.send(UiCommand::Quit).expect("quit session 2");
+        tokio::time::timeout(Duration::from_secs(6), actor2)
+            .await
+            .expect("session 2 shutdown timeout")
+            .expect("session 2 panic");
+        assert!(!dirs.pid_file.exists());
+        assert!(!dirs.control_sock.exists());
+    }
+
+    #[tokio::test]
+    async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_across_switch_and_refresh()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            eprintln!("skipping real meow subscription overlay test: no meow binary installed");
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        let sub_a_yaml = "# original profile A comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,alpha.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
+        let sub_b_yaml = "# original profile B comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,gamma.test,DIRECT\n  - MATCH,节点选择\n";
+        let sub_a_path = tmp.path().join("import-a.yaml");
+        let sub_b_path = tmp.path().join("import-b.yaml");
+        std::fs::write(&sub_a_path, sub_a_yaml).expect("write import-a");
+        std::fs::write(&sub_b_path, sub_b_yaml).expect("write import-b");
+
+        let settings = AppSettings {
+            mixed_port: pick_free_port(),
+            ..AppSettings::default()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let actor = tokio::spawn(run_backend(
+            dirs.clone(),
+            settings,
+            false,
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend subscription overlay test",
+            },
+            SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend subscription overlay test",
+            },
+            cmd_rx,
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+        ));
+
+        // Wait for startup.
+        let _ = wait_for_rules_match(
+            &ev_rx,
+            &[("Match".into(), "".into(), "节点选择".into(), false)],
+            Duration::from_secs(12),
+        )
+        .await;
+
+        // Import profile A and wait until active.
+        cmd_tx
+            .send(UiCommand::AddLocalProfile {
+                name: "Sub A".into(),
+                path: sub_a_path.to_string_lossy().into_owned(),
+            })
+            .expect("import sub A");
+        let sub_a_initial = vec![
+            (
+                "DomainSuffix".into(),
+                "alpha.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            (
+                "Domain".into(),
+                "beta.test".into(),
+                "节点选择".into(),
+                false,
+            ),
+            ("Match".into(), "".into(), "节点选择".into(), false),
+        ];
+        let _ = wait_for_rules_match(&ev_rx, &sub_a_initial, Duration::from_secs(10)).await;
+
+        let persisted_after_a: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings after A"),
+        )
+        .expect("parse settings after A");
+        let id_a = persisted_after_a
+            .active_subscription_id
+            .clone()
+            .expect("active sub A id");
+
+        // Ensure unique timestamp suffix before importing profile B.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        cmd_tx
+            .send(UiCommand::AddLocalProfile {
+                name: "Sub B".into(),
+                path: sub_b_path.to_string_lossy().into_owned(),
+            })
+            .expect("import sub B");
+        let sub_b_clean = vec![
+            (
+                "DomainSuffix".into(),
+                "gamma.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            ("Match".into(), "".into(), "节点选择".into(), false),
+        ];
+        let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+        let persisted_after_b: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings after B"),
+        )
+        .expect("parse settings after B");
+        let id_b = persisted_after_b
+            .active_subscription_id
+            .clone()
+            .expect("active sub B id");
+        assert_ne!(id_a, id_b);
+
+        // Switch to Sub A, add + reorder + disable rules.
+        cmd_tx
+            .send(UiCommand::SwitchSubscription(id_a.clone()))
+            .expect("switch to A");
+        let _ = wait_for_rules_match(&ev_rx, &sub_a_initial, Duration::from_secs(10)).await;
+
+        cmd_tx
+            .send(UiCommand::AppendRule {
+                rule: "DOMAIN-SUFFIX,only-a.test,DIRECT".into(),
+            })
+            .expect("append only-a");
+        cmd_tx
+            .send(UiCommand::ReorderRule { from: 3, to: 0 })
+            .expect("move only-a to top");
+        cmd_tx
+            .send(UiCommand::ToggleRule {
+                index: 2,
+                disabled: true,
+            })
+            .expect("disable beta.test");
+
+        let sub_a_modified = vec![
+            (
+                "DomainSuffix".into(),
+                "only-a.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            (
+                "DomainSuffix".into(),
+                "alpha.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            ("Domain".into(), "beta.test".into(), "节点选择".into(), true),
+            ("Match".into(), "".into(), "节点选择".into(), false),
+        ];
+        let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(8)).await;
+
+        // Original profile A YAML must remain byte-for-byte intact.
+        let stored_a = std::fs::read_to_string(dirs.profile_path(&id_a)).expect("read profile A");
+        assert_eq!(stored_a, sub_a_yaml);
+
+        // Switch to Sub B: Sub A's overlay must NOT leak into Sub B.
+        cmd_tx
+            .send(UiCommand::SwitchSubscription(id_b.clone()))
+            .expect("switch to B");
+        let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+
+        // Switch back to Sub A: Sub A's overlay must be restored intact.
+        cmd_tx
+            .send(UiCommand::SwitchSubscription(id_a.clone()))
+            .expect("switch back to A");
+        let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(10)).await;
+
+        // Simulate upstream subscription update for Sub A (removes alpha.test, adds upstream-v2.test).
+        let sub_a_v2 = "# updated profile A v2\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
+        std::fs::write(&sub_a_path, sub_a_v2).expect("write updated external sub A v2");
+        cmd_tx
+            .send(UiCommand::ReloadConfig)
+            .expect("reload updated sub A");
+        let sub_a_v2_merged = vec![
+            (
+                "DomainSuffix".into(),
+                "only-a.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            (
+                "Domain".into(),
+                "upstream-v2.test".into(),
+                "DIRECT".into(),
+                false,
+            ),
+            ("Domain".into(), "beta.test".into(), "节点选择".into(), true),
+            ("Match".into(), "".into(), "节点选择".into(), false),
+        ];
+        let _ = wait_for_rules_match(&ev_rx, &sub_a_v2_merged, Duration::from_secs(10)).await;
+
+        // Deleting Sub A removes its overlay entry from settings.json and activates Sub B cleanly.
+        cmd_tx
+            .send(UiCommand::DeleteSubscription(id_a.clone()))
+            .expect("delete sub A");
+        let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+        let final_settings: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read final settings"),
+        )
+        .expect("parse final settings");
+        assert!(
+            !final_settings.rule_overlays.contains_key(&id_a),
+            "deleted subscription overlay must be pruned"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("panic");
     }
 }

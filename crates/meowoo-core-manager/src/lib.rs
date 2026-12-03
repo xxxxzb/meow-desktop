@@ -8,9 +8,9 @@ pub mod store;
 pub mod uri_convert;
 
 pub use config_gen::{
-    ConfigGenError, SubscriptionFetchResult, SubscriptionFetcher, build_runtime_config,
-    build_runtime_config_with_overlay, extract_base_rules, normalize_profile_content,
-    parse_subscription_userinfo, resolve_runtime_rules,
+    ConfigGenError, DownloadErrorKind, SubscriptionFetchResult, SubscriptionFetcher,
+    build_runtime_config, build_runtime_config_with_overlay, extract_base_rules,
+    normalize_profile_content, parse_subscription_userinfo, resolve_runtime_rules,
 };
 pub use paths::{AppDirs, atomic_write_private, atomic_write_public};
 pub use process::{

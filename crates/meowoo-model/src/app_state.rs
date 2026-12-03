@@ -34,7 +34,27 @@ pub enum ToastLevel {
 pub struct ToastNotice {
     pub level: ToastLevel,
     pub title: String,
+    /// User-facing concise explanation shown directly on the toast card.
+    pub summary: Option<String>,
+    /// Optional raw technical diagnostic text shown only after expanding "详情".
     pub detail: Option<String>,
+}
+
+impl ToastNotice {
+    #[must_use]
+    pub fn new(
+        level: ToastLevel,
+        title: impl Into<String>,
+        summary: Option<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            level,
+            title: title.into(),
+            summary: summary.filter(|s| !s.trim().is_empty()),
+            detail: detail.filter(|d| !d.trim().is_empty()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -721,24 +721,38 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                         .center()
                         .on_press(|st: &mut UiState| {
                             st.app.toast = None;
+                            st.app.toast_details_open = false;
                             st.toast_shown_at = None;
                         })
                         .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),
                 ),
         );
+    if let Some(summary) = &toast.summary {
+        body = body.child(
+            text(summary)
+                .key("toast-summary")
+                .font(sans(12.0, 400.0).lh(17.0))
+                .color(p.ink2)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
     if let Some(detail) = &toast.detail {
         if s.app.toast_details_open {
             let copy_text = detail.clone();
             body = body
                 .child(
-                    el().w_full()
+                    el().key("toast-detail-box")
+                        .w_full()
                         .padding(8.0)
                         .radius(6.0)
                         .fill(p.field_bg)
                         .border(1.0, p.line)
                         .child(
                             text(detail)
-                                .font(mono(11.0, 400.0))
+                                .key("toast-detail-text")
+                                .font(mono(11.0, 400.0).lh(15.0))
                                 .color(p.ink2)
                                 .w_full()
                                 .min_w(0.0)
@@ -749,11 +763,14 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                     row()
                         .w_full()
                         .justify_end()
+                        .items_center()
                         .gap(8.0)
                         .child(
                             el().key("toast-copy")
                                 .px(6.0)
                                 .py(2.0)
+                                .radius(4.0)
+                                .hover(p.nav_hover)
                                 .cursor(Cursor::Pointer)
                                 .on_press_tx(move |_: &mut UiState, tx| {
                                     tx.copy(copy_text.clone());
@@ -764,21 +781,28 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                             el().key("toast-collapse")
                                 .px(6.0)
                                 .py(2.0)
+                                .radius(4.0)
+                                .hover(p.nav_hover)
                                 .cursor(Cursor::Pointer)
                                 .on_press(|st: &mut UiState| st.app.toast_details_open = false)
                                 .child(text("收起").font(sans(11.0, 500.0)).color(p.accent)),
                         ),
                 );
         } else {
+            let hint = if toast.summary.is_some() {
+                "技术诊断信息"
+            } else {
+                "点击右侧「详情」查看原始诊断信息"
+            };
             body = body.child(
                 row()
+                    .w_full()
                     .items_center()
                     .justify_between()
                     .child(
-                        text(detail)
+                        text(hint)
                             .font(sans(11.0, 400.0))
                             .color(p.ink3)
-                            .truncate()
                             .grow(1.0)
                             .min_w(0.0),
                     )
@@ -786,6 +810,8 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                         el().key("toast-more")
                             .px(6.0)
                             .py(2.0)
+                            .radius(4.0)
+                            .hover(p.nav_hover)
                             .cursor(Cursor::Pointer)
                             .on_press(|st: &mut UiState| st.app.toast_details_open = true)
                             .child(text("详情").font(sans(11.0, 500.0)).color(p.accent)),

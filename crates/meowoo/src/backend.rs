@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::error_format::{
+    FormattedError, format_client_error, format_config_gen_error, format_helper_error,
+    format_io_error, format_keychain_error, format_login_item_error, format_release_error,
+    format_sysproxy_error, format_text_error,
+};
 use crate::helper_bridge::{HelperAsyncMsg, HelperBridge, HelperOpError};
 use meowoo_core_client::{ControlEndpoint, CoreClient, StreamHandle};
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private, atomic_write_public};
@@ -147,7 +152,13 @@ impl AppUpdateRuntime {
             emit.send(BackendEvent::AppUpdateStatus(machine.status.clone()));
             for effect in fx {
                 if let AppUpdateEffect::NotifyError { title, detail } = effect {
-                    emit.toast(ToastLevel::Error, title, Some(detail));
+                    emit.toast_formatted_error(
+                        title,
+                        format_text_error(
+                            "应用更新过程中发生错误，请查看详情或稍后重试。",
+                            &detail,
+                        ),
+                    );
                 }
             }
         }
@@ -203,12 +214,24 @@ impl Emitter {
         sent
     }
 
-    fn toast(&self, level: ToastLevel, title: impl Into<String>, detail: Option<String>) {
-        self.send(BackendEvent::Toast(ToastNotice {
-            level,
-            title: title.into(),
-            detail,
-        }));
+    fn toast(&self, level: ToastLevel, title: impl Into<String>, summary: Option<String>) {
+        self.toast_with_detail(level, title, summary, None);
+    }
+
+    fn toast_with_detail(
+        &self,
+        level: ToastLevel,
+        title: impl Into<String>,
+        summary: Option<String>,
+        detail: Option<String>,
+    ) {
+        self.send(BackendEvent::Toast(ToastNotice::new(
+            level, title, summary, detail,
+        )));
+    }
+
+    fn toast_formatted_error(&self, title: impl Into<String>, err: FormattedError) {
+        self.toast_with_detail(ToastLevel::Error, title, Some(err.summary), err.detail);
     }
 }
 
@@ -986,7 +1009,13 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                 }
             }
             CoreEffect::NotifyError { title, detail } => {
-                emit.toast(ToastLevel::Error, title, Some(detail));
+                emit.toast_formatted_error(
+                    title,
+                    format_text_error(
+                        "代理内核运行或升级异常，请展开详情查看原始诊断信息。",
+                        &detail,
+                    ),
+                );
             }
         }
     }
@@ -1064,7 +1093,10 @@ async fn prepare_and_spawn_core<H: HelperServiceInstaller + 'static>(
                     TunStatus::Off
                 };
                 emit.send(BackendEvent::Tun(helper.tun_status.clone()));
-                emit.toast(ToastLevel::Error, "恢复 TUN 模式失败", Some(message));
+                emit.toast_formatted_error(
+                    "恢复 TUN 模式失败",
+                    format_text_error("无法恢复 TUN 模式，已回退为普通代理模式。", &message),
+                );
                 let fallback_yaml =
                     build_runtime_config(settings, mode, false, active_sub_yaml.as_deref())
                         .map_err(|e| e.to_string())?;
@@ -1384,7 +1416,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::SetMode(next_mode) => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.set_mode(next_mode).await {
-                    emit.toast(ToastLevel::Error, "切换出站模式失败", Some(e.to_string()));
+                    emit.toast_formatted_error("切换出站模式失败", format_client_error(&e));
                     if let Ok(cfg) = c.configs().await {
                         emit.send(BackendEvent::Config(cfg));
                     }
@@ -1446,7 +1478,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::SelectProxy { group, node } => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.select_proxy(&group, &node).await {
-                    emit.toast(ToastLevel::Error, "切换节点失败", Some(e.to_string()));
+                    emit.toast_formatted_error("切换节点失败", format_client_error(&e));
                     if let Ok(p) = c.proxies().await {
                         emit.send(BackendEvent::Proxies(p));
                     }
@@ -1470,7 +1502,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::CloseConnection(id) => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.close_connection(&id).await {
-                    emit.toast(ToastLevel::Error, "断开连接失败", Some(e.to_string()));
+                    emit.toast_formatted_error("断开连接失败", format_client_error(&e));
                 } else if let Ok(snap) = c.connections().await {
                     emit.send(BackendEvent::Connections(snap));
                 }
@@ -1479,7 +1511,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::CloseAllConnections => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.close_all_connections().await {
-                    emit.toast(ToastLevel::Error, "断开全部连接失败", Some(e.to_string()));
+                    emit.toast_formatted_error("断开全部连接失败", format_client_error(&e));
                 } else if let Ok(snap) = c.connections().await {
                     emit.send(BackendEvent::Connections(snap));
                 }
@@ -1498,7 +1530,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     res.rule_ref_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
                 });
                 if let Err(e) = c.set_rule_disabled(index, disabled).await {
-                    emit.toast(ToastLevel::Error, "更新规则状态失败", Some(e.to_string()));
+                    emit.toast_formatted_error("更新规则状态失败", format_client_error(&e));
                 } else if let Some(rule_ref) = target_ref {
                     let scope_id = settings.active_subscription_id.clone();
                     settings
@@ -1530,7 +1562,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     .as_ref()
                     .and_then(|res| res.rule_ref_at(live_slice, to));
                 if let Err(e) = c.reorder_rule(from, to).await {
-                    emit.toast(ToastLevel::Error, "调整规则顺序失败", Some(e.to_string()));
+                    emit.toast_formatted_error("调整规则顺序失败", format_client_error(&e));
                 } else if from != to
                     && let (Some(base), Some(moved)) = (base_rules, moved_ref)
                 {
@@ -1570,7 +1602,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     return;
                 }
                 if let Err(e) = c.append_rule(trimmed).await {
-                    emit.toast(ToastLevel::Error, "添加规则失败", Some(e.to_string()));
+                    emit.toast_formatted_error("添加规则失败", format_client_error(&e));
                 } else {
                     settings.active_rule_overlay_mut().record_append(trimmed);
                     save_settings(dirs, settings);
@@ -1592,7 +1624,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::RefreshRuleProvider(name) => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.refresh_rule_provider(&name).await {
-                    emit.toast(ToastLevel::Error, "更新规则集失败", Some(e.to_string()));
+                    emit.toast_formatted_error("更新规则集失败", format_client_error(&e));
                 } else {
                     if let Ok(rp) = c.rule_providers().await {
                         emit.send(BackendEvent::RuleProviders(rp));
@@ -1622,14 +1654,18 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                                 None,
                             );
                         } else {
-                            emit.toast(
-                                ToastLevel::Error,
+                            emit.toast_formatted_error(
                                 format!("{} 个规则集更新失败", failed.len()),
-                                Some(failed.join("\n")),
+                                FormattedError::with_detail(
+                                    "部分规则集拉取失败，请检查网络连接或展开详情查看失败项。",
+                                    failed.join("\n"),
+                                ),
                             );
                         }
                     }
-                    Err(e) => emit.toast(ToastLevel::Error, "读取规则集失败", Some(e.to_string())),
+                    Err(e) => {
+                        emit.toast_formatted_error("读取规则集失败", format_client_error(&e));
+                    }
                 }
             }
         }
@@ -1642,14 +1678,16 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                             emit.send(BackendEvent::DnsResults(list));
                         }
                     }
-                    Err(e) => emit.toast(ToastLevel::Error, "DNS 解析失败", Some(e.to_string())),
+                    Err(e) => {
+                        emit.toast_formatted_error("DNS 解析失败", format_client_error(&e));
+                    }
                 }
             }
         }
         UiCommand::FlushDnsCache => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.flush_dns_cache().await {
-                    emit.toast(ToastLevel::Error, "清空 DNS 缓存失败", Some(e.to_string()));
+                    emit.toast_formatted_error("清空 DNS 缓存失败", format_client_error(&e));
                 } else {
                     if let Ok(list) = c.dns_results(None, 256).await {
                         emit.send(BackendEvent::DnsResults(list));
@@ -1661,7 +1699,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
         UiCommand::FlushFakeIp => {
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.flush_fakeip_cache().await {
-                    emit.toast(ToastLevel::Error, "清空 Fake-IP 失败", Some(e.to_string()));
+                    emit.toast_formatted_error("清空 Fake-IP 失败", format_client_error(&e));
                 } else {
                     if let Ok(list) = c.dns_results(None, 256).await {
                         emit.send(BackendEvent::DnsResults(list));
@@ -1729,7 +1767,13 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     );
                 }
                 Err(err) => {
-                    emit.toast(ToastLevel::Error, "修改代理端口失败（已回滚）", Some(err));
+                    emit.toast_formatted_error(
+                        "修改代理端口失败（已回滚）",
+                        format_text_error(
+                            "无法在新端口上启动本地代理内核，已自动回滚至原端口。",
+                            &err,
+                        ),
+                    );
                     if let Some(c) = client.as_ref()
                         && let Ok(cfg) = c.configs().await
                     {
@@ -1805,7 +1849,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             save_settings(dirs, settings);
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.set_log_level(level).await {
-                    emit.toast(ToastLevel::Error, "切换日志级别失败", Some(e.to_string()));
+                    emit.toast_formatted_error("切换日志级别失败", format_client_error(&e));
                 } else {
                     *streams = Some(connect_streams(c, level, Arc::clone(emit)));
                 }
@@ -1816,7 +1860,15 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 settings.launch_at_login = enabled;
                 save_settings(dirs, settings);
             }
-            Err(e) => emit.toast(ToastLevel::Info, "无法修改登录项", Some(e.to_string())),
+            Err(e) => {
+                let formatted = format_login_item_error(&e);
+                emit.toast_with_detail(
+                    ToastLevel::Info,
+                    "无法修改登录项",
+                    Some(formatted.summary),
+                    formatted.detail,
+                );
+            }
         },
         UiCommand::SetAutoCheckAppUpdate(enabled) => {
             settings.auto_check_app_update = enabled;
@@ -1874,7 +1926,10 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 )
                 .await;
             } else if let Err(err) = open_external_url(&url) {
-                emit.toast(ToastLevel::Error, "无法打开发布页", Some(err));
+                emit.toast_formatted_error(
+                    "无法打开发布页",
+                    format_text_error("无法调用系统浏览器打开发布页面，请手动访问。", &err),
+                );
             }
         }
         UiCommand::SetUpdateChannel(ch) => {
@@ -1894,12 +1949,11 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 match ReleaseClient::new(Some(port)) {
                     Ok(rc) => match rc.check_update(&cur, ch).await {
                         Ok(info) => emit_c.send(BackendEvent::CoreUpdateChecked(info)),
-                        Err(e) => {
-                            emit_c.toast(ToastLevel::Error, "检查内核更新失败", Some(e.to_string()))
-                        }
+                        Err(e) => emit_c
+                            .toast_formatted_error("检查内核更新失败", format_release_error(&e)),
                     },
                     Err(e) => {
-                        emit_c.toast(ToastLevel::Error, "检查内核更新失败", Some(e.to_string()))
+                        emit_c.toast_formatted_error("检查内核更新失败", format_release_error(&e))
                     }
                 }
             });
@@ -1980,10 +2034,12 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             let fetcher = match SubscriptionFetcher::new() {
                 Ok(f) => f,
                 Err(e) => {
-                    emit.toast(ToastLevel::Error, "初始化下载器失败", Some(e.to_string()));
+                    let formatted = format_config_gen_error(&e);
+                    let inline_err = formatted.summary.clone();
+                    emit.toast_formatted_error("初始化下载器失败", formatted);
                     emit.send(BackendEvent::SubscriptionImportFinished {
                         ok: false,
-                        error: Some("初始化下载器失败".into()),
+                        error: Some(inline_err),
                     });
                     return;
                 }
@@ -1991,10 +2047,12 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             let res = match fetcher.fetch(&url).await {
                 Ok(r) => r,
                 Err(e) => {
-                    emit.toast(ToastLevel::Error, "下载订阅失败", Some(e.to_string()));
+                    let formatted = format_config_gen_error(&e);
+                    let inline_err = formatted.summary.clone();
+                    emit.toast_formatted_error("下载订阅失败", formatted);
                     emit.send(BackendEvent::SubscriptionImportFinished {
                         ok: false,
-                        error: Some("拉取订阅失败，请检查链接或网络连接".into()),
+                        error: Some(inline_err),
                     });
                     return;
                 }
@@ -2011,32 +2069,38 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             )
             .await
             {
-                emit.toast(
-                    ToastLevel::Error,
-                    "订阅配置校验失败（未保存）",
-                    Some(sanitize_validation_error(&err, dirs)),
+                let sanitized = sanitize_validation_error(&err, dirs);
+                let formatted = format_text_error(
+                    "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
+                    &sanitized,
                 );
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("订阅配置校验失败（未保存）", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("订阅配置校验失败，请确认格式为 Clash / mihomo 配置".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
             if let Err(e) = keychain.store(&format!("subscription:{id}"), &url) {
-                emit.toast(ToastLevel::Error, "写入系统钥匙串失败", Some(e.to_string()));
+                let formatted = format_keychain_error(&e);
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("写入系统钥匙串失败", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("写入系统钥匙串失败".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
             let profile_path = dirs.profile_path(&id);
             if let Err(e) = atomic_write_private(&profile_path, res.body.as_bytes()) {
                 let _ = keychain.delete(&format!("subscription:{id}"));
-                emit.toast(ToastLevel::Error, "保存订阅失败", Some(e.to_string()));
+                let formatted = format_io_error("保存订阅文件", &e);
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("保存订阅失败", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("保存订阅文件失败".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
@@ -2078,7 +2142,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                         error_kind = ?err.kind(),
                         "failed to read local profile during import"
                     );
-                    let (title, detail) = match err.kind() {
+                    let (title, summary) = match err.kind() {
                         std::io::ErrorKind::NotFound => (
                             "本地配置文件不存在",
                             format!("未找到配置文件「{file_name}」，请检查路径后重试。"),
@@ -2092,7 +2156,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                             format!("无法读取配置文件「{file_name}」，请确认文件格式与权限。"),
                         ),
                     };
-                    emit.toast(ToastLevel::Error, title, Some(detail));
+                    emit.toast(ToastLevel::Error, title, Some(summary));
                     emit.send(BackendEvent::SubscriptionImportFinished {
                         ok: false,
                         error: Some(title.into()),
@@ -2100,25 +2164,30 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     return;
                 }
             };
-            let Ok((normalized, node_count)) = normalize_profile_content(&raw_body) else {
-                warn!(
-                    source_label = %file_name,
-                    "local profile format unsupported during import"
-                );
-                emit.toast(
-                    ToastLevel::Error,
-                    "配置文件格式不受支持",
-                    Some(format!(
-                        "文件「{file_name}」不是有效的 Clash / mihomo YAML 或节点链接。"
-                    )),
-                );
-                emit.send(BackendEvent::SubscriptionImportFinished {
-                    ok: false,
-                    error: Some(
-                        "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".into(),
-                    ),
-                });
-                return;
+            let (normalized, node_count) = match normalize_profile_content(&raw_body) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        source_label = %file_name,
+                        "local profile format unsupported during import"
+                    );
+                    emit.toast_formatted_error(
+                        "配置文件格式不受支持",
+                        FormattedError::with_detail(
+                            format!(
+                                "文件「{file_name}」不是有效的 Clash / mihomo YAML 或节点链接。"
+                            ),
+                            e.diagnostic_detail(),
+                        ),
+                    );
+                    emit.send(BackendEvent::SubscriptionImportFinished {
+                        ok: false,
+                        error: Some(
+                            "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".into(),
+                        ),
+                    });
+                    return;
+                }
             };
             if let Err(err) = validate_candidate_profile(
                 dirs,
@@ -2131,37 +2200,39 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             )
             .await
             {
-                emit.toast(
-                    ToastLevel::Error,
-                    "本地配置校验失败（未保存）",
-                    Some(sanitize_validation_error(&err, dirs)),
+                let sanitized = sanitize_validation_error(&err, dirs);
+                let formatted = format_text_error(
+                    "本地配置校验失败，请检查 YAML 配置内容是否正确。",
+                    &sanitized,
                 );
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("本地配置校验失败（未保存）", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("本地配置校验失败，请检查 YAML 内容".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
             let id = next_subscription_id("local", &settings.subscriptions);
             let profile_path = dirs.profile_path(&id);
             if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-                emit.toast(ToastLevel::Error, "保存本地配置失败", Some(e.to_string()));
+                let formatted = format_io_error("保存本地配置文件", &e);
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("保存本地配置失败", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("保存本地配置文件失败".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
             if let Err(e) = write_local_profile_source(dirs, &id, &src) {
                 let _ = std::fs::remove_file(&profile_path);
-                emit.toast(
-                    ToastLevel::Error,
-                    "记录本地源文件路径失败",
-                    Some(e.to_string()),
-                );
+                let formatted = format_io_error("记录本地源文件路径", &e);
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("记录本地源文件路径失败", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("记录本地源文件路径失败".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
@@ -2196,13 +2267,11 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             let (normalized, node_count) = match normalize_profile_content(&content) {
                 Ok(v) => v,
                 Err(e) => {
-                    emit.toast(
-                        ToastLevel::Error,
-                        "无法解析代理链接",
-                        Some(format!(
-                            "支持 ss/trojan/vless/vmess/hysteria2/anytls 链接或 Clash YAML ({e})"
-                        )),
+                    let formatted = FormattedError::with_detail(
+                        "无法解析剪贴板内容，支持 ss / trojan / vless / vmess / hysteria2 / anytls 链接或 Clash YAML。",
+                        e.diagnostic_detail(),
                     );
+                    emit.toast_formatted_error("无法解析代理链接", formatted);
                     emit.send(BackendEvent::SubscriptionImportFinished {
                         ok: false,
                         error: Some("剪贴板内容无法解析为节点或 Clash 配置".into()),
@@ -2221,24 +2290,28 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             )
             .await
             {
-                emit.toast(
-                    ToastLevel::Error,
-                    "节点配置校验失败（未保存）",
-                    Some(sanitize_validation_error(&err, dirs)),
+                let sanitized = sanitize_validation_error(&err, dirs);
+                let formatted = format_text_error(
+                    "节点配置校验失败，请检查导入的节点参数是否正确。",
+                    &sanitized,
                 );
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("节点配置校验失败（未保存）", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("节点配置校验失败".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
             let id = next_subscription_id("links", &settings.subscriptions);
             let profile_path = dirs.profile_path(&id);
             if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-                emit.toast(ToastLevel::Error, "保存节点配置失败", Some(e.to_string()));
+                let formatted = format_io_error("保存节点配置", &e);
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("保存节点配置失败", formatted);
                 emit.send(BackendEvent::SubscriptionImportFinished {
                     ok: false,
-                    error: Some("保存节点配置失败".into()),
+                    error: Some(inline_err),
                 });
                 return;
             }
@@ -2283,10 +2356,10 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 )
                 .await
             {
-                emit.toast(
-                    ToastLevel::Error,
+                let sanitized = sanitize_validation_error(&err, dirs);
+                emit.toast_formatted_error(
                     "切换订阅失败（配置无效）",
-                    Some(sanitize_validation_error(&err, dirs)),
+                    format_text_error("目标订阅配置校验未通过，已保留当前订阅。", &sanitized),
                 );
                 emit.send(BackendEvent::Subscriptions(
                     settings.subscriptions.clone(),
@@ -2344,65 +2417,83 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 .await;
                 return;
             }
-            let Ok(Some(url)) = keychain.load(&format!("subscription:{id}")) else {
-                emit.toast(ToastLevel::Error, "钥匙串中未找到该订阅链接", None);
-                return;
-            };
-            if let Ok(fetcher) = SubscriptionFetcher::new() {
-                match fetcher.fetch(&url).await {
-                    Ok(res) => {
-                        if let Err(err) = validate_candidate_profile(
-                            dirs,
-                            store,
-                            settings,
-                            *active_port,
-                            *mode,
-                            &res.body,
-                            settings.rule_overlay_for(Some(&id)),
-                        )
-                        .await
-                        {
-                            emit.toast(
-                                ToastLevel::Error,
-                                "新订阅内容校验失败（已保留旧版）",
-                                Some(sanitize_validation_error(&err, dirs)),
-                            );
-                            return;
-                        }
-                        if let Err(e) =
-                            atomic_write_private(&dirs.profile_path(&id), res.body.as_bytes())
-                        {
-                            emit.toast(ToastLevel::Error, "写入订阅文件失败", Some(e.to_string()));
-                            return;
-                        }
-                        if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
-                            sub.node_count = res.node_count;
-                            sub.used_bytes = res.userinfo.used_bytes;
-                            sub.total_bytes = res.userinfo.total_bytes;
-                            sub.updated_label = Some("刚刚更新".into());
-                        }
-                        emit.send(BackendEvent::Subscriptions(
-                            settings.subscriptions.clone(),
-                            settings.active_subscription_id.clone(),
-                        ));
-                        if apply_settings_change(
-                            dirs,
-                            store,
-                            settings,
-                            *active_port,
-                            *mode,
-                            machine,
-                            helper,
-                            client,
-                            emit,
-                        )
-                        .await
-                        {
-                            emit.toast(ToastLevel::Success, "订阅已更新", None);
-                        }
-                    }
-                    Err(e) => emit.toast(ToastLevel::Error, "更新订阅失败", Some(e.to_string())),
+            let url = match keychain.load(&format!("subscription:{id}")) {
+                Ok(Some(url)) => url,
+                Ok(None) => {
+                    emit.toast(ToastLevel::Error, "钥匙串中未找到该订阅链接", None);
+                    return;
                 }
+                Err(e) => {
+                    emit.toast_formatted_error("读取系统钥匙串失败", format_keychain_error(&e));
+                    return;
+                }
+            };
+            let fetcher = match SubscriptionFetcher::new() {
+                Ok(f) => f,
+                Err(e) => {
+                    emit.toast_formatted_error("更新订阅失败", format_config_gen_error(&e));
+                    return;
+                }
+            };
+            match fetcher.fetch(&url).await {
+                Ok(res) => {
+                    if let Err(err) = validate_candidate_profile(
+                        dirs,
+                        store,
+                        settings,
+                        *active_port,
+                        *mode,
+                        &res.body,
+                        settings.rule_overlay_for(Some(&id)),
+                    )
+                    .await
+                    {
+                        let sanitized = sanitize_validation_error(&err, dirs);
+                        emit.toast_formatted_error(
+                            "新订阅内容校验失败（已保留旧版）",
+                            format_text_error(
+                                "新拉取的订阅配置校验未通过，已继续保留原配置。",
+                                &sanitized,
+                            ),
+                        );
+                        return;
+                    }
+                    if let Err(e) =
+                        atomic_write_private(&dirs.profile_path(&id), res.body.as_bytes())
+                    {
+                        emit.toast_formatted_error(
+                            "写入订阅文件失败",
+                            format_io_error("写入订阅文件", &e),
+                        );
+                        return;
+                    }
+                    if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
+                        sub.node_count = res.node_count;
+                        sub.used_bytes = res.userinfo.used_bytes;
+                        sub.total_bytes = res.userinfo.total_bytes;
+                        sub.updated_label = Some("刚刚更新".into());
+                    }
+                    emit.send(BackendEvent::Subscriptions(
+                        settings.subscriptions.clone(),
+                        settings.active_subscription_id.clone(),
+                    ));
+                    if apply_settings_change(
+                        dirs,
+                        store,
+                        settings,
+                        *active_port,
+                        *mode,
+                        machine,
+                        helper,
+                        client,
+                        emit,
+                    )
+                    .await
+                    {
+                        emit.toast(ToastLevel::Success, "订阅已更新", None);
+                    }
+                }
+                Err(e) => emit.toast_formatted_error("更新订阅失败", format_config_gen_error(&e)),
             }
         }
         UiCommand::DeleteSubscription(id) => {
@@ -2884,7 +2975,13 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
                         ));
                         for fx in fail_fx {
                             if let AppUpdateEffect::NotifyError { title, detail } = fx {
-                                emit.toast(ToastLevel::Error, title, Some(detail));
+                                emit.toast_formatted_error(
+                                    title,
+                                    format_text_error(
+                                        "准备应用更新失败，请展开详情查看原因后重试。",
+                                        &detail,
+                                    ),
+                                );
                             }
                         }
                         return false;
@@ -2918,7 +3015,13 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
                     ));
                     for fx in fail_fx {
                         if let AppUpdateEffect::NotifyError { title, detail } = fx {
-                            emit.toast(ToastLevel::Error, title, Some(detail));
+                            emit.toast_formatted_error(
+                                title,
+                                format_text_error(
+                                    "启动应用更新器失败，已恢复本地代理内核。",
+                                    &detail,
+                                ),
+                            );
                         }
                     }
                     let restart_fx = machine.step(CoreEvent::StartRequested);
@@ -2949,11 +3052,17 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
             }
             AppUpdateEffect::OpenExternalUrl { url } => {
                 if let Err(err) = open_external_url(&url) {
-                    emit.toast(ToastLevel::Error, "无法打开发布页", Some(err));
+                    emit.toast_formatted_error(
+                        "无法打开发布页",
+                        format_text_error("无法调用系统浏览器打开发布页面，请手动访问。", &err),
+                    );
                 }
             }
             AppUpdateEffect::NotifyError { title, detail } => {
-                emit.toast(ToastLevel::Error, title, Some(detail));
+                emit.toast_formatted_error(
+                    title,
+                    format_text_error("应用更新过程中发生错误，请展开详情或稍后重试。", &detail),
+                );
             }
         }
     }
@@ -3059,10 +3168,6 @@ where
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-fn format_sysproxy_error_zh(_err: &SystemProxyError) -> String {
-    "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。".into()
 }
 
 async fn inspect_sysproxy<B: SystemProxyBackend + 'static>(
@@ -3408,11 +3513,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                     );
                 } else {
                     warn!(error = %err, "toggle system proxy failed");
-                    emit.toast(
-                        ToastLevel::Error,
-                        "切换系统代理失败",
-                        Some(format_sysproxy_error_zh(&err)),
-                    );
+                    emit.toast_formatted_error("切换系统代理失败", format_sysproxy_error(&err));
                 }
             }
             SysproxyExecOutcome::ForceTakeover(Err(err)) => {
@@ -3429,11 +3530,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                     );
                 } else {
                     warn!(error = %err, "force takeover system proxy failed");
-                    emit.toast(
-                        ToastLevel::Error,
-                        "接管系统代理失败",
-                        Some(format_sysproxy_error_zh(&err)),
-                    );
+                    emit.toast_formatted_error("接管系统代理失败", format_sysproxy_error(&err));
                 }
             }
         }
@@ -3476,11 +3573,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                             self.known_state = actual;
                         }
                         emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
-                        emit.toast(
-                            ToastLevel::Error,
-                            "切换系统代理失败",
-                            Some(format_sysproxy_error_zh(&err)),
-                        );
+                        emit.toast_formatted_error("切换系统代理失败", format_sysproxy_error(&err));
                     }
                 }
             }
@@ -3738,10 +3831,10 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
             source_label = %file_label,
             "local profile source failed core validation; keeping existing copy"
         );
-        emit.toast(
-            ToastLevel::Error,
+        let sanitized = sanitize_validation_error(&err, dirs);
+        emit.toast_formatted_error(
             "本地配置校验失败（已保留旧配置）",
-            Some(sanitize_validation_error(&err, dirs)),
+            format_text_error("新配置未能通过内核校验，已保留旧副本继续生效。", &sanitized),
         );
         return false;
     }
@@ -3749,10 +3842,9 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
     let profile_path = dirs.profile_path(id);
     let prev_profile_bytes = std::fs::read(&profile_path).ok();
     if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-        emit.toast(
-            ToastLevel::Error,
+        emit.toast_formatted_error(
             "保存本地配置副本失败（已保留旧配置）",
-            Some(e.to_string()),
+            format_io_error("保存本地配置副本", &e),
         );
         return false;
     }
@@ -3861,7 +3953,7 @@ fn spawn_group_delay_test(
                 _ = token.cancelled() => {}
                 res = c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS) => {
                     if let Err(e) = res && origin == DelayTestOrigin::Manual {
-                        emit_c.toast(ToastLevel::Error, "测速失败", Some(e.to_string()));
+                        emit_c.toast_formatted_error("测速失败", format_client_error(&e));
                     }
                     if let Ok(proxies) = c.proxies().await {
                         emit_c.send(BackendEvent::Proxies(proxies));
@@ -4148,10 +4240,10 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
 ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
     let eff = effective_settings(settings, active_port);
     if let Err(err) = hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
-        emit.toast(
-            ToastLevel::Error,
+        let sanitized = sanitize_validation_error(&err, dirs);
+        emit.toast_formatted_error(
             "应用配置失败（已保留旧配置）",
-            Some(sanitize_validation_error(&err, dirs)),
+            format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
         );
         return None;
     }
@@ -4333,7 +4425,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
         let yaml = match build_runtime_config(&eff, mode, false, active_sub_yaml.as_deref()) {
             Ok(y) => y,
             Err(e) => {
-                emit.toast(ToastLevel::Error, "关闭 TUN 失败", Some(e.to_string()));
+                emit.toast_formatted_error("关闭 TUN 失败", format_config_gen_error(&e));
                 return;
             }
         };
@@ -4403,7 +4495,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                 .await;
             }
             Err(err) => {
-                emit.toast(ToastLevel::Error, "关闭 TUN 失败", Some(err.to_string()));
+                emit.toast_formatted_error("关闭 TUN 失败", format_helper_error(&err));
             }
         }
         return;
@@ -4425,7 +4517,10 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                 {
                     Ok(y) => y,
                     Err(e) => {
-                        emit.toast(ToastLevel::Error, "生成 TUN 配置失败", Some(e.to_string()));
+                        emit.toast_formatted_error(
+                            "生成 TUN 配置失败",
+                            format_config_gen_error(&e),
+                        );
                         return;
                     }
                 };
@@ -4453,7 +4548,13 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                             reason: message.clone(),
                         };
                         emit.send(BackendEvent::Tun(helper.tun_status.clone()));
-                        emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
+                        emit.toast_formatted_error(
+                            "TUN 模式未能启动",
+                            format_text_error(
+                                "检测到 TUN 设备被其他程序占用，请关闭冲突程序后重试。",
+                                &message,
+                            ),
+                        );
                     }
                     Err(HelperClientError::Remote { code, message })
                         if code == "tun_apply_failed" =>
@@ -4461,7 +4562,10 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                         helper.tun_desired = false;
                         helper.tun_status = TunStatus::Off;
                         emit.send(BackendEvent::Tun(TunStatus::Off));
-                        emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
+                        emit.toast_formatted_error(
+                            "TUN 模式未能启动",
+                            format_text_error("无法启动 TUN 模式，请展开详情查看原因。", &message),
+                        );
                     }
                     Err(HelperClientError::VersionMismatch {
                         installed,
@@ -4483,7 +4587,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                         helper.tun_desired = false;
                         helper.tun_status = TunStatus::Off;
                         emit.send(BackendEvent::Tun(TunStatus::Off));
-                        emit.toast(ToastLevel::Error, "开启 TUN 失败", Some(err.to_string()));
+                        emit.toast_formatted_error("开启 TUN 失败", format_helper_error(&err));
                     }
                 }
             } else {
@@ -4543,17 +4647,13 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
             } else {
                 helper.tun_status = TunStatus::Off;
                 emit.send(BackendEvent::Tun(TunStatus::Off));
-                emit.toast(
-                    ToastLevel::Error,
-                    "隔离测试特权助手未运行",
-                    Some(err.to_string()),
-                );
+                emit.toast_formatted_error("隔离测试特权助手未运行", format_helper_error(&err));
             }
         }
         Err(err) => {
             helper.tun_status = TunStatus::Off;
             emit.send(BackendEvent::Tun(TunStatus::Off));
-            emit.toast(ToastLevel::Error, "无法连接特权助手", Some(err.to_string()));
+            emit.toast_formatted_error("无法连接特权助手", format_helper_error(&err));
         }
     }
 }
@@ -4750,7 +4850,13 @@ async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
                 let (svc, tun) = helper.probe().await;
                 emit.send(BackendEvent::HelperService(svc));
                 emit.send(BackendEvent::Tun(tun));
-                emit.toast(ToastLevel::Error, "安装特权助手失败", Some(detail));
+                emit.toast_formatted_error(
+                    "安装特权助手失败",
+                    format_text_error(
+                        "无法完成特权助手安装，请检查管理员权限或展开详情排查。",
+                        &detail,
+                    ),
+                );
             }
         },
         HelperAsyncMsg::UninstallFinished { result } => match result {
@@ -4791,7 +4897,13 @@ async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
                 let (svc, tun) = helper.probe().await;
                 emit.send(BackendEvent::HelperService(svc));
                 emit.send(BackendEvent::Tun(tun));
-                emit.toast(ToastLevel::Error, "卸载特权助手失败", Some(detail));
+                emit.toast_formatted_error(
+                    "卸载特权助手失败",
+                    format_text_error(
+                        "无法完成特权助手卸载，请检查管理员权限或展开详情排查。",
+                        &detail,
+                    ),
+                );
             }
             Err(HelperOpError::VersionMismatch {
                 installed,
@@ -4951,7 +5063,10 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
                 .await;
             }
             emit.send(BackendEvent::Tun(helper.tun_status.clone()));
-            emit.toast(ToastLevel::Error, "TUN 模式未能启动", Some(message));
+            emit.toast_formatted_error(
+                "TUN 模式未能启动",
+                format_text_error("无法启动 TUN 模式，已回退为普通代理模式。", &message),
+            );
         }
         Err(err) => {
             warn!(error = %err, "helper takeover failed; restoring user-mode ManagedCore");
@@ -4959,10 +5074,9 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
             helper.tun_status = TunStatus::Off;
             helper.core_pid = None;
             emit.send(BackendEvent::Tun(TunStatus::Off));
-            emit.toast(
-                ToastLevel::Error,
+            emit.toast_formatted_error(
                 "切换至特权助手失败（已恢复普通内核）",
-                Some(err.to_string()),
+                format_helper_error(&err),
             );
             // Restore user-mode core immediately so user never loses connectivity.
             if spawn_user_mode_core(
@@ -5588,10 +5702,11 @@ mod tests {
             panic!("expected Chinese takeover toast after replacing stale leftover");
         };
         assert_eq!(toast.level, ToastLevel::Success);
-        let detail = toast.detail.as_deref().unwrap_or("");
-        assert!(detail.contains("127.0.0.1:7890"));
-        assert!(detail.contains("17890"));
-        assert!(!detail.contains("system proxy is already controlled"));
+        let summary = toast.summary.as_deref().unwrap_or("");
+        assert!(summary.contains("127.0.0.1:7890"));
+        assert!(summary.contains("17890"));
+        assert!(!summary.contains("system proxy is already controlled"));
+        assert!(toast.detail.is_none());
 
         // 3. Active local listener (127.0.0.1:7890) -> prompt required, then force takeover -> clean Off
         let active_snap = OsProxySnapshot {
@@ -5731,10 +5846,12 @@ mod tests {
         assert_eq!(toasts.len(), 2);
         for toast in toasts {
             assert_eq!(toast.level, ToastLevel::Error);
-            let detail = toast.detail.as_deref().unwrap_or("");
-            assert!(!detail.contains("permission denied"));
-            assert!(!detail.contains("OS command failed"));
-            assert!(!detail.contains("networksetup"));
+            let summary = toast.summary.as_deref().unwrap_or("");
+            assert!(summary.contains("无法读写 macOS 系统代理设置"));
+            assert!(!summary.contains("permission denied"));
+            assert!(!summary.contains("OS command failed"));
+            assert!(!summary.contains("networksetup"));
+            assert!(toast.detail.is_some());
         }
     }
 
@@ -9089,5 +9206,149 @@ rules:
             .await
             .expect("shutdown timeout")
             .expect("panic");
+    }
+
+    #[tokio::test]
+    async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_and_redacted_detail()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+        let mixed_port = pick_free_port();
+
+        let closed_sock =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind closed probe port");
+        let closed_port = closed_sock.local_addr().expect("local addr").port();
+        drop(closed_sock);
+
+        let http_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let http_port = http_listener.local_addr().expect("addr").port();
+        let http_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp =
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(128);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            OsProxySnapshot::default(),
+            vec![],
+        )));
+        let helper = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "unit test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+        let actor = tokio::spawn(run_backend_with_services(
+            dirs,
+            AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy,
+            helper,
+        ));
+
+        async fn recv_import_failure(
+            ev_rx: &mpsc::Receiver<BackendEvent>,
+        ) -> (ToastNotice, Option<String>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            let mut toast: Option<ToastNotice> = None;
+            let mut inline: Option<Option<String>> = None;
+            while tokio::time::Instant::now() < deadline {
+                while let Ok(ev) = ev_rx.try_recv() {
+                    match ev {
+                        BackendEvent::Toast(t) if t.title == "下载订阅失败" => {
+                            toast = Some(t)
+                        }
+                        BackendEvent::SubscriptionImportFinished { ok: false, error } => {
+                            inline = Some(error);
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(t), Some(err)) = (toast.as_ref(), inline.as_ref()) {
+                    return (t.clone(), err.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for subscription import failure toast & event");
+        }
+
+        // 1. Initial failed import against closed loopback port.
+        let refused_url =
+            format!("http://127.0.0.1:{closed_port}/api/v1/subscribe?token=super-secret-xyz");
+        cmd_tx
+            .send(UiCommand::AddRemoteSubscription {
+                name: "sub-refused".into(),
+                url: refused_url.clone(),
+            })
+            .expect("send initial add");
+        let (t1, inline1) = recv_import_failure(&ev_rx).await;
+        assert_eq!(t1.level, ToastLevel::Error);
+        let s1 = t1.summary.as_deref().expect("Chinese summary required");
+        assert!(s1.contains("拒绝连接"), "summary: {s1}");
+        assert!(!s1.contains("subscription download from"));
+        assert!(!s1.contains("error sending request"));
+        assert!(!s1.contains("super-secret-xyz"));
+        assert!(!s1.contains("/api/v1/subscribe"));
+        assert_eq!(inline1.as_deref(), Some(s1));
+        let d1 = t1.detail.as_deref().expect("technical detail required");
+        assert!(d1.contains("ConnectionRefused"), "detail: {d1}");
+        assert!(!d1.contains("super-secret-xyz"));
+        assert!(!d1.contains("/api/v1/subscribe"));
+
+        // 2. Retry same unreachable subscription URL -> still clean Chinese & redacted.
+        cmd_tx
+            .send(UiCommand::AddRemoteSubscription {
+                name: "sub-refused".into(),
+                url: refused_url,
+            })
+            .expect("send retry add");
+        let (t2, inline2) = recv_import_failure(&ev_rx).await;
+        assert_eq!(t2.summary.as_deref(), Some(s1));
+        assert_eq!(inline2.as_deref(), Some(s1));
+        let d2 = t2.detail.as_deref().expect("retry detail required");
+        assert!(!d2.contains("super-secret-xyz"));
+
+        // 3. HTTP 502 server failure -> specific Chinese HTTP 502 summary + redacted detail.
+        cmd_tx
+            .send(UiCommand::AddRemoteSubscription {
+                name: "sub-502".into(),
+                url: format!("http://127.0.0.1:{http_port}/profile?token=secret-502"),
+            })
+            .expect("send 502 add");
+        let (t3, inline3) = recv_import_failure(&ev_rx).await;
+        let _ = http_srv.await;
+        let s3 = t3.summary.as_deref().expect("HTTP 502 summary required");
+        assert!(s3.contains("HTTP 502"), "summary: {s3}");
+        assert!(!s3.contains("secret-502"));
+        assert_eq!(inline3.as_deref(), Some(s3));
+        let d3 = t3.detail.as_deref().expect("HTTP 502 detail required");
+        assert!(d3.contains("HTTP 502"), "detail: {d3}");
+        assert!(!d3.contains("secret-502"));
+        assert!(!d3.contains("/profile"));
+
+        cmd_tx.send(UiCommand::Quit).expect("quit actor");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
     }
 }

@@ -309,13 +309,19 @@ impl UiState {
         &mut self,
         level: ToastLevel,
         title: impl Into<String>,
+        summary: Option<String>,
+    ) {
+        self.show_toast_with_detail(level, title, summary, None);
+    }
+
+    pub fn show_toast_with_detail(
+        &mut self,
+        level: ToastLevel,
+        title: impl Into<String>,
+        summary: Option<String>,
         detail: Option<String>,
     ) {
-        self.app.toast = Some(ToastNotice {
-            level,
-            title: title.into(),
-            detail,
-        });
+        self.app.toast = Some(ToastNotice::new(level, title, summary, detail));
         self.app.toast_details_open = false;
         self.toast_shown_at = Some(Instant::now());
     }

@@ -77,7 +77,6 @@ const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
 const BUILTIN_SS_PLUGINS: &[&str] = &[
     "obfs",
     "simple-obfs",
-    "obfs-local",
     "v2ray-plugin",
     "gost-plugin",
     "shadow-tls",
@@ -359,8 +358,8 @@ impl HelperDaemon {
             use std::os::unix::fs::PermissionsExt as _;
             // `0755` on root-owned `<root>` and `<root>/run/` allows `allow-uid` to traverse ONLY
             // to the `0600` allowlisting API proxy socket `<root>/run/api.sock`, while forbidding
-            // non-root creation/renaming/symlinks. All sensitive subdirectories (`internal/`,
-            // `home/`, `cores/`, `logs/`) stay strictly `0700` owner-only.
+            // non-root creation/renaming/symlinks. All sensitive subdirectories (`priv/`, `home/`,
+            // `cores/`, `profiles/`, `logs/`) stay strictly `0700` owner-only.
             fs::set_permissions(&self.dirs.root, fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
             fs::set_permissions(&self.run_dir, fs::Permissions::from_mode(0o755))
@@ -423,8 +422,8 @@ impl HelperDaemon {
             Err(msg) => return err("core_missing", msg),
         };
 
-        // Always validate and run `meow` against the helper's own root-owned `home_dir`,
-        // `run/controller.sock`, and `run/secret` so root never reads/writes/chowns user paths.
+        // Always validate and run `meow` against the helper's own root-only `home_dir`,
+        // `priv/ctl.sock`, and `priv/secret` so root never reads/writes/chowns user paths.
         let candidate_path = self.dirs.root.join("config.candidate.yaml");
         if let Err(e) = atomic_write_private(&candidate_path, config_yaml.as_bytes()) {
             return err("write_config_failed", e.to_string());
@@ -516,7 +515,7 @@ impl HelperDaemon {
             return err("spawn_failed", msg);
         }
         // Keep `meow`'s raw internal control socket strictly `0600` owner-only inside `0700`
-        // `<root>/internal/`; unprivileged callers only ever talk to `<root>/run/api.sock`.
+        // `<root>/priv/`; unprivileged callers only ever talk to `<root>/run/api.sock`.
         if let Err(msg) = harden_internal_control_socket(&control_socket_path) {
             child.stop_gracefully().await;
             return err("socket_permission_failed", msg);
@@ -541,13 +540,9 @@ impl HelperDaemon {
             }
         };
 
-        let effective_tun = if tun_enabled {
-            match client.configs().await {
-                Ok(cfg) => cfg.tun_enable,
-                Err(_) => false,
-            }
-        } else {
-            false
+        let effective_tun = match client.configs().await {
+            Ok(cfg) => cfg.tun_enable,
+            Err(_) => false,
         };
 
         self.core = Some(child);
@@ -559,11 +554,13 @@ impl HelperDaemon {
             secret,
         });
 
-        if tun_enabled && !effective_tun {
-            return err(
-                "tun_apply_failed",
-                "内核已启动但 TUN 接口未能建立（可能权限不足或被其他 VPN 服务占用）".into(),
-            );
+        if effective_tun != tun_enabled {
+            let msg = if tun_enabled {
+                "内核已启动但 TUN 接口未能建立（可能权限不足或被其他 VPN 服务占用）".to_string()
+            } else {
+                format!("内核已启动但 TUN 状态为 {effective_tun}，与预期关闭不符")
+            };
+            return err("tun_apply_failed", msg);
         }
 
         HelperResponse::Ok {
@@ -769,9 +766,16 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
 
     if let Some(tun) = map.get("tun")
         && !tun.is_null()
-        && !tun.is_object()
     {
-        return Err("tun section must be a mapping".into());
+        let Some(tun_map) = tun.as_object() else {
+            return Err("tun section must be a mapping".into());
+        };
+        if let Some(enable_val) = tun_map.get("enable")
+            && !enable_val.is_null()
+            && !enable_val.is_boolean()
+        {
+            return Err("tun.enable must be a boolean".into());
+        }
     }
 
     if let Some(dns) = map.get("dns")
@@ -802,17 +806,23 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
             return Err("proxies must be an array".into());
         };
         for (idx, proxy) in proxies.iter().enumerate() {
-            if let Some(obj) = proxy.as_object()
-                && let Some(plugin_val) = obj.get("plugin")
-                && !is_empty_yaml_value(plugin_val)
-            {
-                let Some(plugin) = plugin_val.as_str() else {
-                    return Err(format!("proxies[{idx}].plugin must be a string"));
-                };
-                if !BUILTIN_SS_PLUGINS.contains(&plugin.trim()) {
-                    return Err(format!(
-                        "external proxy plugin '{plugin}' in proxies[{idx}] is forbidden under privileged helper"
-                    ));
+            if let Some(obj) = proxy.as_object() {
+                if let Some(plugin_val) = obj.get("plugin")
+                    && !is_empty_yaml_value(plugin_val)
+                {
+                    let Some(plugin) = plugin_val.as_str() else {
+                        return Err(format!("proxies[{idx}].plugin must be a string"));
+                    };
+                    if !BUILTIN_SS_PLUGINS.contains(&plugin.trim()) {
+                        return Err(format!(
+                            "external proxy plugin '{plugin}' in proxies[{idx}] is forbidden under privileged helper"
+                        ));
+                    }
+                }
+                if let Some(opts) = obj.get("plugin-opts")
+                    && !opts.is_null()
+                {
+                    validate_plugin_opts_no_file_paths(opts, idx)?;
                 }
             }
         }
@@ -847,14 +857,17 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
                     return Err(format!("{section_key}.{name} must be a mapping"));
                 };
                 if section_key == "proxy-providers"
-                    && entry_map
-                        .get("allow-external-plugin")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
+                    && let Some(ext_val) = entry_map.get("allow-external-plugin")
+                    && !ext_val.is_null()
                 {
-                    return Err(format!(
-                        "{section_key}.{name}.allow-external-plugin is forbidden under privileged helper"
-                    ));
+                    match ext_val.as_bool() {
+                        Some(false) => {}
+                        _ => {
+                            return Err(format!(
+                                "{section_key}.{name}.allow-external-plugin must be false or omitted under privileged helper"
+                            ));
+                        }
+                    }
                 }
                 if let Some(path_val) = entry_map.get("path")
                     && !path_val.is_null()
@@ -930,6 +943,51 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
     }
 
     Ok(parsed)
+}
+
+fn validate_plugin_opts_no_file_paths(opts: &Value, proxy_idx: usize) -> Result<(), String> {
+    let check_pem_val = |key: &str, val: &str| -> Result<(), String> {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("-----BEGIN ") {
+            return Err(format!(
+                "proxies[{proxy_idx}].plugin-opts.{key} file paths are forbidden under privileged helper; only inline PEM is permitted"
+            ));
+        }
+        Ok(())
+    };
+    match opts {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "certificate" | "private-key" | "private_key" | "cert" | "key"
+                ) && !v.is_null()
+                {
+                    let Some(s) = v.as_str() else {
+                        return Err(format!(
+                            "proxies[{proxy_idx}].plugin-opts.{k} must be an inline PEM string"
+                        ));
+                    };
+                    check_pem_val(k, s)?;
+                }
+            }
+            Ok(())
+        }
+        Value::String(raw) => {
+            for part in raw.split(';') {
+                if let Some((k, v)) = part.split_once('=')
+                    && matches!(
+                        k.trim().to_ascii_lowercase().as_str(),
+                        "certificate" | "private-key" | "private_key" | "cert" | "key"
+                    )
+                {
+                    check_pem_val(k.trim(), v)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_provider_name(name: &str, section: &str) -> Result<(), String> {
@@ -1406,10 +1464,42 @@ mod tests {
         );
         assert!(
             verify_privileged_config(
+                "proxies:\n  - name: ext-obfs\n    type: ss\n    plugin: obfs-local\n"
+            )
+            .is_err(),
+            "obfs-local is an external SIP003 binary in meow-rs and must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "proxies:\n  - name: pem-path\n    type: ss\n    plugin: gost-plugin\n    plugin-opts:\n      certificate: /etc/ssl/cert.pem\n"
+            )
+            .is_err(),
+            "file path certificate in plugin-opts must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "proxies:\n  - name: pem-str\n    type: ss\n    plugin: gost-plugin\n    plugin-opts: mode=tls;private-key=/etc/ssl/key.pem\n"
+            )
+            .is_err(),
+            "string plugin-opts private-key file path must be rejected"
+        );
+        assert!(
+            verify_privileged_config("tun:\n  enable: \"true\"\n").is_err(),
+            "quoted non-boolean tun.enable must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
                 "proxy-providers:\n  ext:\n    type: http\n    allow-external-plugin: true\n"
             )
             .is_err(),
             "allow-external-plugin on proxy-providers must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "proxy-providers:\n  ext:\n    type: http\n    allow-external-plugin: \"true\"\n"
+            )
+            .is_err(),
+            "quoted non-boolean allow-external-plugin must be rejected"
         );
     }
 

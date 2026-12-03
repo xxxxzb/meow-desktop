@@ -51,4 +51,4 @@ cargo test -p meowoo-model --test formal_core_machine -- --nocapture
 - `covered_files`: `crates/meowoo-model/src/core_machine.rs`
 - `covered_symbols`: `CoreMachine::step`, `CoreStatus`, `CoreEvent`, `CoreEffect`, `UpgradeStage`, `backoff_secs`, `MAX_CONSECUTIVE_FAILURES`, `MAX_BACKOFF_SECS`
 - `checker_file`: `crates/meowoo-model/tests/formal_core_machine.rs`
-- `sync_commit`: `3105f6f17ac0d897554eff85c732d3559bea8bee`
+- `sync_commit`: `b0bc99579b44d5ac6097f0c08eea17fa12672025`

@@ -11,6 +11,8 @@
 //! - Unverified caller-submitted core archives are rejected fail-closed so an unprivileged caller
 //!   can never achieve arbitrary code execution as `root`.
 
+use std::net::{IpAddr, SocketAddr};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -29,8 +31,9 @@ pub const MAX_HOSTS_VALUES_PER_ENTRY: usize = 64;
 
 /// Subscription `dns` subkeys safe to preserve under `DnsConfigStrategy::Subscription`.
 ///
-/// `listen` is validated separately (`validate_dns_listen`), `ipv6` is forced from user settings,
-/// `enable` is forced to `true` when TUN is active, and `nftset` or any unlisted key is stripped.
+/// `listen` is validated separately (`validate_dns_listen`), IPv6 is enforced via top-level `ipv6`
+/// (not `dns.ipv6`), `enable` is forced to `true` when TUN is active, and `respect-rules`,
+/// `nftset`, or any unlisted key is stripped.
 pub const SAFE_SUBSCRIPTION_DNS_KEYS: &[&str] = &[
     "enable",
     "enhanced-mode",
@@ -48,7 +51,6 @@ pub const SAFE_SUBSCRIPTION_DNS_KEYS: &[&str] = &[
     "direct-nameserver-follow-policy",
     "nameserver-policy",
     "nameserver-policy-exclusive",
-    "respect-rules",
     "prefer-h3",
     "use-hosts",
 ];
@@ -168,57 +170,79 @@ pub fn is_loopback_bind(addr: &str) -> bool {
     matches!(addr, "127.0.0.1" | "::1" | "localhost")
 }
 
-/// Validates that `dns.listen` binds only to loopback on an unprivileged port (`>= 1024`).
+/// Validates that `dns.listen` is a strict loopback [`SocketAddr`] on an unprivileged port
+/// (`>= 1024`).
 ///
 /// # Errors
-/// Returns a human-readable diagnostic when the host is non-loopback, the port is missing or
-/// invalid, or the port is `< 1024`.
+/// Returns a human-readable diagnostic when `raw` does not parse as a [`SocketAddr`], binds to a
+/// non-loopback address, or uses a privileged port `< 1024`.
 pub fn validate_dns_listen(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
-    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((h, after)) = rest.split_once(']') else {
-            return Err(format!("invalid dns.listen '{trimmed}'"));
-        };
-        let Some(p) = after.strip_prefix(':') else {
-            return Err(format!("dns.listen '{trimmed}' missing port"));
-        };
-        (h, p)
-    } else {
-        let Some((h, p)) = trimmed.rsplit_once(':') else {
-            return Err(format!("dns.listen '{trimmed}' must be host:port"));
-        };
-        (h, p)
-    };
-    if !is_loopback_bind(host) {
+    let addr: SocketAddr = trimmed
+        .parse()
+        .map_err(|_| format!("invalid dns.listen socket address '{trimmed}'"))?;
+    if !addr.ip().is_loopback() {
         return Err(format!(
             "non-loopback dns.listen '{trimmed}' is forbidden under privileged helper"
         ));
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("invalid port in dns.listen '{trimmed}'"))?;
-    if port < 1024 {
+    if addr.port() < 1024 {
         return Err(format!(
-            "privileged port {port} in dns.listen '{trimmed}' is forbidden under helper"
+            "privileged port {} in dns.listen '{trimmed}' is forbidden under helper",
+            addr.port()
         ));
     }
     Ok(())
 }
 
 #[must_use]
-fn is_valid_host_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= MAX_HOSTS_VALUE_LEN
-        && !token
+fn is_valid_host_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key.len() <= MAX_HOSTS_VALUE_LEN
+        && !key
             .chars()
             .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
 }
 
-/// Validates a top-level `hosts` YAML/JSON value fail-closed.
+#[must_use]
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes[0] != b'-'
+        && bytes[bytes.len() - 1] != b'-'
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+#[must_use]
+fn is_valid_hosts_ip(token: &str) -> bool {
+    token.parse::<IpAddr>().is_ok()
+}
+
+#[must_use]
+fn is_valid_hosts_domain(token: &str) -> bool {
+    if token.is_empty() || token.len() > MAX_HOSTS_VALUE_LEN {
+        return false;
+    }
+    let domain = token.strip_suffix('.').unwrap_or(token);
+    domain.contains('.') && domain.split('.').all(is_valid_dns_label)
+}
+
+#[must_use]
+fn is_valid_hosts_single_value(token: &str) -> bool {
+    is_valid_hosts_ip(token) || is_valid_hosts_domain(token)
+}
+
+/// Validates a top-level `hosts` YAML/JSON value fail-closed against `meow`'s syntax rules.
+///
+/// Single string values must be an [`IpAddr`] or a dotted ASCII domain alias; array values must
+/// contain `1..=MAX_HOSTS_VALUES_PER_ENTRY` valid [`IpAddr`] strings.
 ///
 /// # Errors
 /// Returns a diagnostic string if `hosts` is not a mapping, exceeds [`MAX_HOSTS_ENTRIES`], or
-/// contains any invalid key or non-string/non-string-array/empty/oversized/control-char value.
+/// contains any invalid key or value.
 pub fn validate_hosts_section(hosts: &Value) -> Result<(), String> {
     let Some(map) = hosts.as_object() else {
         return Err("hosts section must be a mapping".into());
@@ -230,12 +254,12 @@ pub fn validate_hosts_section(hosts: &Value) -> Result<(), String> {
         ));
     }
     for (key, val) in map {
-        if !is_valid_host_token(key) {
+        if !is_valid_host_key(key) {
             return Err("hosts contains an invalid host key".into());
         }
         match val {
             Value::String(s) => {
-                if !is_valid_host_token(s) {
+                if !is_valid_hosts_single_value(s) {
                     return Err(format!("hosts['{key}'] has an invalid value"));
                 }
             }
@@ -249,14 +273,16 @@ pub fn validate_hosts_section(hosts: &Value) -> Result<(), String> {
                     let Some(s) = item.as_str() else {
                         return Err(format!("hosts['{key}'] array entries must be strings"));
                     };
-                    if !is_valid_host_token(s) {
-                        return Err(format!("hosts['{key}'] contains an invalid array entry"));
+                    if !is_valid_hosts_ip(s) {
+                        return Err(format!(
+                            "hosts['{key}'] array entries must be valid IP addresses"
+                        ));
                     }
                 }
             }
             _ => {
                 return Err(format!(
-                    "hosts['{key}'] must be a string or non-empty string array"
+                    "hosts['{key}'] must be a string or non-empty IP address array"
                 ));
             }
         }
@@ -264,9 +290,12 @@ pub fn validate_hosts_section(hosts: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies only valid entries from a subscription `hosts` mapping, bounded to [`MAX_HOSTS_ENTRIES`].
+/// Copies only `meow`-compatible entries from a subscription `hosts` mapping, bounded to
+/// [`MAX_HOSTS_ENTRIES`].
 ///
-/// Any map returned by this function is guaranteed to pass [`validate_hosts_section`].
+/// Array values keep only valid [`IpAddr`] elements (capped at [`MAX_HOSTS_VALUES_PER_ENTRY`]) and
+/// drop the entry if none remain. Any map returned by this function is guaranteed to pass
+/// [`validate_hosts_section`].
 #[must_use]
 pub fn sanitize_hosts_map(hosts: &Value) -> Option<Map<String, Value>> {
     let map = hosts.as_object()?;
@@ -275,21 +304,23 @@ pub fn sanitize_hosts_map(hosts: &Value) -> Option<Map<String, Value>> {
         if clean.len() >= MAX_HOSTS_ENTRIES {
             break;
         }
-        if !is_valid_host_token(key) {
+        if !is_valid_host_key(key) {
             continue;
         }
         match val {
-            Value::String(s) if is_valid_host_token(s) => {
+            Value::String(s) if is_valid_hosts_single_value(s) => {
                 clean.insert(key.clone(), Value::String(s.clone()));
             }
-            Value::Array(arr)
-                if !arr.is_empty()
-                    && arr.len() <= MAX_HOSTS_VALUES_PER_ENTRY
-                    && arr
-                        .iter()
-                        .all(|item| item.as_str().is_some_and(is_valid_host_token)) =>
-            {
-                clean.insert(key.clone(), Value::Array(arr.clone()));
+            Value::Array(arr) => {
+                let valid_ips: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().filter(|s| is_valid_hosts_ip(s)))
+                    .take(MAX_HOSTS_VALUES_PER_ENTRY)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                if !valid_ips.is_empty() {
+                    clean.insert(key.clone(), Value::Array(valid_ips));
+                }
             }
             _ => {}
         }
@@ -338,44 +369,118 @@ mod tests {
     }
 
     #[test]
-    fn dns_listen_validation_enforces_loopback_and_unprivileged_port() {
+    fn dns_listen_validation_enforces_strict_loopback_socket_addr_and_unprivileged_port() {
         assert!(validate_dns_listen("127.0.0.1:7874").is_ok());
         assert!(validate_dns_listen("[::1]:1053").is_ok());
-        assert!(validate_dns_listen("localhost:5353").is_ok());
+        assert!(validate_dns_listen(" 127.0.0.1:1024 ").is_ok());
 
-        assert!(validate_dns_listen("0.0.0.0:7874").is_err());
-        assert!(validate_dns_listen("[::]:7874").is_err());
-        assert!(validate_dns_listen("127.0.0.1:53").is_err());
-        assert!(validate_dns_listen("127.0.0.1:0").is_err());
-        assert!(validate_dns_listen("127.0.0.1").is_err());
-        assert!(validate_dns_listen("[::1]").is_err());
+        for rejected in [
+            "localhost:5353",
+            "::1:5353",
+            "[127.0.0.1]:5353",
+            "127.0.0.1:+5353",
+            "0.0.0.0:7874",
+            "[::]:7874",
+            "127.0.0.1:53",
+            "127.0.0.1:1023",
+            "127.0.0.1:0",
+            "127.0.0.1",
+            "[::1]",
+            ":7874",
+        ] {
+            assert!(
+                validate_dns_listen(rejected).is_err(),
+                "expected dns.listen '{rejected}' to be rejected"
+            );
+        }
     }
 
     #[test]
-    fn hosts_validation_and_sanitization_enforce_bounds_and_token_safety() {
+    fn safe_subscription_dns_keys_excludes_unknown_meow_keys() {
+        assert!(!SAFE_SUBSCRIPTION_DNS_KEYS.contains(&"respect-rules"));
+        assert!(!SAFE_SUBSCRIPTION_DNS_KEYS.contains(&"ipv6"));
+        assert!(!SAFE_SUBSCRIPTION_DNS_KEYS.contains(&"nftset"));
+        assert!(!SAFE_SUBSCRIPTION_DNS_KEYS.contains(&"listen"));
+    }
+
+    #[test]
+    fn hosts_validation_and_sanitization_enforce_meow_compatibility_and_bounds() {
         let valid = json!({
             "*.lan": "127.0.0.1",
+            "+.example.test": "::1",
             "alias.example.test": "target.example.test",
+            "fqdn.example.test": "target.example.test.",
+            "single-arr.example.test": ["198.51.100.1"],
             "multi.example.test": ["198.51.100.1", "2001:db8::1"]
         });
         assert!(validate_hosts_section(&valid).is_ok());
 
+        for bad_single in [
+            "localhost",
+            "localhost.",
+            "system",
+            "dhcp://en0",
+            "1.1.1.1,8.8.8.8",
+            "192.168.1.0/24",
+            "[::1]",
+            "127.0.0.1:53",
+            ".example.test",
+            "foo..bar",
+            "target.example.test..",
+            "-foo.example.test",
+            "foo-.example.test",
+            "198.51.100.3\ninjected",
+            "198.51.100.4\0x",
+        ] {
+            let entry = json!({ "a.example.test": bad_single });
+            assert!(
+                validate_hosts_section(&entry).is_err(),
+                "expected hosts value '{bad_single}' to be rejected"
+            );
+        }
+
+        // Array entries must all be valid IpAddr (domains in arrays are rejected).
+        assert!(validate_hosts_section(&json!({ "a.test": ["target.example.test"] })).is_err());
+        assert!(
+            validate_hosts_section(&json!({ "a.test": ["198.51.100.1", "target.example.test"] }))
+                .is_err()
+        );
+        assert!(validate_hosts_section(&json!({ ".": "127.0.0.1" })).is_err());
+        assert!(
+            validate_hosts_section(&json!({ "a.test": format!("{}.test", "a".repeat(64)) }))
+                .is_err()
+        );
+
         let dirty = json!({
             "ok.example.test": "198.51.100.2",
+            "alias.example.test": "target.example.test",
+            "fqdn.example.test": "target.example.test.",
+            "localhost.alias": "localhost",
+            "system.alias": "system",
+            "dhcp.alias": "dhcp://en0",
+            "comma.alias": "1.1.1.1,8.8.8.8",
+            "cidr.alias": "192.168.1.0/24",
+            "bracket.alias": "[::1]",
             "bad space.test": "198.51.100.3",
-            "bad.value.test": "198.51.100.3\ninjected",
-            "null.byte.test": "198.51.100.4\0x",
+            ".": "127.0.0.1",
             "empty.arr.test": [],
             "non.str.test": 123,
             "oversized.test": "a".repeat(MAX_HOSTS_VALUE_LEN + 1),
-            "bad.arr.test": ["198.51.100.5", "bad host"],
+            "domain-only.arr.test": ["target.example.test", "localhost"],
+            "mixed.arr.test": ["198.51.100.5", "target.example.test", "2001:db8::5", "[::1]"],
             "good.arr.test": ["198.51.100.6", "198.51.100.7"]
         });
         assert!(validate_hosts_section(&dirty).is_err());
 
         let sanitized = sanitize_hosts_map(&dirty).expect("valid entries preserved");
-        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized.len(), 5);
         assert_eq!(sanitized["ok.example.test"], "198.51.100.2");
+        assert_eq!(sanitized["alias.example.test"], "target.example.test");
+        assert_eq!(sanitized["fqdn.example.test"], "target.example.test.");
+        assert_eq!(
+            sanitized["mixed.arr.test"],
+            json!(["198.51.100.5", "2001:db8::5"])
+        );
         assert_eq!(
             sanitized["good.arr.test"],
             json!(["198.51.100.6", "198.51.100.7"])

@@ -1,8 +1,10 @@
 //! Overview page: live throughput hero card + 60s/5m chart + 4 stats + exit card + rule hits + top hosts.
 
+use std::collections::VecDeque;
+
 use meowoo_model::format::{format_bytes, format_bytes_parts, format_rate};
 use meowoo_model::{Page, TrafficWindow};
-use rune::{El, col, el, icon, row, text};
+use rune::{El, MotionIntent, col, el, icon, memo, row, text};
 
 use crate::chart::traffic_chart;
 use crate::icons;
@@ -13,33 +15,73 @@ use crate::widgets::{
     seg_container, seg_item,
 };
 
+/// Stable horizontal slot width for the Overview download rate column so digit-count shifts
+/// across `B/s`, `KB/s`, and `MB/s` (up to 5-char numbers like `128.4 MB/s`) never push the
+/// right-hand upload column sideways, while fitting within the 960x640 minimum window width.
+const RATE_DOWN_COL_MIN_W: f32 = 168.0;
+const RATE_COLS_GAP: f32 = 32.0;
+
+fn traffic_history_hash(down: &VecDeque<u64>, up: &VecDeque<u64>, sample_n: usize) -> u64 {
+    // 64-bit FNV-1a over the visible window tail with zero allocations.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(sample_n as u64);
+    mix(down.len().min(sample_n) as u64);
+    for &v in down.iter().rev().take(sample_n) {
+        mix(v);
+    }
+    mix(up.len().min(sample_n) as u64);
+    for &v in up.iter().rev().take(sample_n) {
+        mix(v);
+    }
+    h
+}
+
 pub fn view(s: &UiState, p: Palette) -> El {
     let (down_num, down_unit) = format_rate(s.app.current_down_bps);
     let (up_num, up_unit) = format_rate(s.app.current_up_bps);
 
     let sample_n = s.app.traffic_window.sample_count();
-    let down_slice: Vec<u64> = s
-        .app
-        .down_history
-        .iter()
-        .rev()
-        .take(sample_n)
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let up_slice: Vec<u64> = s
-        .app
-        .up_history
-        .iter()
-        .rev()
-        .take(sample_n)
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let history_hash = traffic_history_hash(&s.app.down_history, &s.app.up_history, sample_n);
+    let chart_version = (
+        s.app.traffic_window,
+        s.app.settings.color_theme,
+        p.dark,
+        history_hash,
+    );
+    let chart_el = memo("ov-traffic-chart", chart_version, || {
+        let down_slice: Vec<u64> = s
+            .app
+            .down_history
+            .iter()
+            .rev()
+            .take(sample_n)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let up_slice: Vec<u64> = s
+            .app
+            .up_history
+            .iter()
+            .rev()
+            .take(sample_n)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        el().key("ov-traffic-chart")
+            .w_full()
+            .pl(12.0)
+            .pr(8.0)
+            .pt(8.0)
+            .child(traffic_chart(&down_slice, &up_slice, p))
+    });
 
     let (dl_val, dl_unit) = format_bytes_parts(s.app.session_down_bytes);
     let (ul_val, ul_unit) = format_bytes_parts(s.app.session_up_bytes);
@@ -118,12 +160,17 @@ pub fn view(s: &UiState, p: Palette) -> El {
         )
         .child(
             row()
+                .key("ov-rate-row")
                 .px(20.0)
                 .pt(18.0)
                 .pb(4.0)
-                .gap(48.0)
+                .gap(RATE_COLS_GAP)
+                .instant_changes()
+                .motion_intent(MotionIntent::STEP)
                 .child(
                     col()
+                        .key("ov-down-col")
+                        .min_w(RATE_DOWN_COL_MIN_W)
                         .gap(6.0)
                         .child(
                             row()
@@ -134,11 +181,18 @@ pub fn view(s: &UiState, p: Palette) -> El {
                         )
                         .child(
                             row()
+                                .key("ov-down-rate")
                                 .items_end()
                                 .gap(6.0)
-                                .child(text(down_num).font(mono(40.0, 500.0).lh(42.0)).color(p.ink))
+                                .child(
+                                    text(down_num)
+                                        .key("ov-down-num")
+                                        .font(mono(40.0, 500.0).lh(42.0))
+                                        .color(p.ink),
+                                )
                                 .child(
                                     text(down_unit)
+                                        .key("ov-down-unit")
                                         .font(sans(13.0, 400.0))
                                         .color(p.ink2)
                                         .pb(4.0),
@@ -147,6 +201,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 )
                 .child(
                     col()
+                        .key("ov-up-col")
                         .gap(6.0)
                         .child(
                             row()
@@ -157,28 +212,34 @@ pub fn view(s: &UiState, p: Palette) -> El {
                         )
                         .child(
                             row()
+                                .key("ov-up-rate")
                                 .items_end()
                                 .gap(6.0)
                                 .child(
                                     text(up_num)
+                                        .key("ov-up-num")
                                         .font(mono(40.0, 500.0).lh(42.0))
                                         .color(p.up_ink),
                                 )
-                                .child(text(up_unit).font(sans(13.0, 400.0)).color(p.ink2).pb(4.0)),
+                                .child(
+                                    text(up_unit)
+                                        .key("ov-up-unit")
+                                        .font(sans(13.0, 400.0))
+                                        .color(p.ink2)
+                                        .pb(4.0),
+                                ),
                         ),
                 ),
         )
-        .child(el().w_full().pl(12.0).pr(8.0).pt(8.0).child(traffic_chart(
-            &down_slice,
-            &up_slice,
-            p,
-        )));
+        .child(chart_el);
 
     let stat_cell = |label: &str, val: String, unit: &str, meta: Option<String>| {
         let mut val_row = row()
             .w_full()
             .items_end()
             .gap(5.0)
+            .instant_changes()
+            .motion_intent(MotionIntent::STEP)
             .child(text(val).font(mono(20.0, 500.0)).color(p.ink))
             .child(text(unit).font(sans(12.0, 400.0)).color(p.ink2).pb(2.0));
         if let Some(m) = meta {

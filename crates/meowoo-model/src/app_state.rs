@@ -981,16 +981,16 @@ impl AppState {
             });
         }
 
-        // Deterministic traffic wave matching the prototype screenshot
+        // Deterministic 5-minute (300-sample) traffic wave so both 60s and 5m windows render real data.
         let mut seed: u64 = 7;
         let mut next_f = || {
             seed = (seed.wrapping_mul(16_807)) % 2_147_483_647;
             (seed - 1) as f64 / 2_147_483_646.0
         };
-        let mut down_hist = VecDeque::with_capacity(60);
-        let mut up_hist = VecDeque::with_capacity(60);
+        let mut down_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
+        let mut up_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
         let mut base = 9.0e6_f64;
-        for _ in 0..60 {
+        for _ in 0..TRAFFIC_HISTORY_CAPACITY {
             base = (base + (next_f() - 0.48) * 3.0e6).clamp(2.5e6, 16.5e6);
             let d = (base * (0.8 + next_f() * 0.4)) as u64;
             let u = (base * 0.08 * (0.6 + next_f() * 0.8)) as u64;

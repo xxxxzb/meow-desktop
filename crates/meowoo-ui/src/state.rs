@@ -1,15 +1,16 @@
 //! UI state wrapper (holds pure `AppState`, Rune `TextEdit` controllers, backend bridge,
 //! and multi-window handles for coordinating the native menu bar popover and Dock icon).
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::{
     AppState, AppUpdateStatus, BackendEvent, ColorTheme, CoreStatus, OutboundMode, Page,
-    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, UiCommand,
+    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample, UiCommand,
 };
-use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit};
+use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit, Tx};
 
 use crate::menubar::{PopoverState, measure_popover_height};
 use crate::native_tray;
@@ -42,6 +43,14 @@ pub(crate) struct DesktopShell {
     pub displays: Vec<DisplayBounds>,
 }
 
+/// Deterministic traffic tick used solely by headless verification scenes (`overview-5m-*live`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneRateTick {
+    pub at_secs: f64,
+    pub down_bps: u64,
+    pub up_bps: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VisibilitySync {
     Synced(Option<(bool, bool)>),
@@ -62,6 +71,8 @@ pub struct UiState {
     /// Tracks an in-flight `ToggleSystemProxy` triggered from the native macOS tray context menu
     /// so a conflict prompt still activates a minimized or occluded main window.
     pending_tray_sysproxy_toggle: bool,
+    /// Deterministic headless scene traffic ticks (`overview-5m-live` / `overview-5m-aurora-live`).
+    pub(crate) scene_rate_ticks: VecDeque<SceneRateTick>,
     /// Set when the backend has spawned the detached updater helper and requests clean app exit.
     pub(crate) pending_quit_for_update: bool,
     main_visible: bool,
@@ -181,6 +192,7 @@ impl UiState {
             theme_popover_open: false,
             toast_shown_at: None,
             pending_tray_sysproxy_toggle: false,
+            scene_rate_ticks: VecDeque::new(),
             pending_quit_for_update: false,
             main_visible: true,
             popover_visible: false,
@@ -395,6 +407,31 @@ impl UiState {
     #[must_use]
     pub fn is_popover_visible(&self) -> bool {
         self.popover_visible
+    }
+
+    #[must_use]
+    pub(crate) fn apply_scene_rate_ticks(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while self
+            .scene_rate_ticks
+            .front()
+            .is_some_and(|tick| tick.at_secs <= clock + 1e-6)
+        {
+            if let Some(tick) = self.scene_rate_ticks.pop_front() {
+                self.app.apply_event(BackendEvent::Traffic(TrafficSample {
+                    down: tick.down_bps,
+                    up: tick.up_bps,
+                    down_total: self.app.session_down_bytes.saturating_add(tick.down_bps),
+                    up_total: self.app.session_up_bytes.saturating_add(tick.up_bps),
+                }));
+                changed = true;
+            }
+        }
+        if let Some(next) = self.scene_rate_ticks.front() {
+            let wait_secs = (next.at_secs - clock).max(0.01);
+            tx.wake_after(Duration::from_secs_f64(wait_secs));
+        }
+        changed
     }
 
     #[must_use]

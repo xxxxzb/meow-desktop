@@ -5676,3 +5676,264 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
         );
     }
 }
+
+#[test]
+fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_pastel() {
+    use std::time::Instant;
+
+    const KIND_SEGMENT: f32 = 5.0;
+    const KIND_TRIANGLE: f32 = 6.0;
+
+    for color_theme in [
+        ColorTheme::Catppuccin,
+        ColorTheme::AuroraMist,
+        ColorTheme::CloudIris,
+        ColorTheme::PastelPorcelain,
+    ] {
+        for (win_label, window) in [
+            ("60s", meowoo_model::TrafficWindow::Seconds60),
+            ("5m(300pts)", meowoo_model::TrafficWindow::Minutes5),
+        ] {
+            let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+            app.settings.color_theme = color_theme;
+            app.traffic_window = window;
+            assert_eq!(
+                app.down_history.len(),
+                meowoo_model::TrafficWindow::Minutes5.sample_count(),
+                "demo_fixture must carry 300 samples for Minutes5 coverage"
+            );
+
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                (1280.0, 820.0),
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+
+            let tris = rt
+                .instances
+                .iter()
+                .filter(|i| (i.params[1] - KIND_TRIANGLE).abs() < 0.01)
+                .count();
+            let segs = rt
+                .instances
+                .iter()
+                .filter(|i| (i.params[1] - KIND_SEGMENT).abs() < 0.01)
+                .count();
+            let total = rt.instances.len();
+
+            // Measure frame time across an animated rate jump from 42 B/s -> 128.4 MB/s.
+            rt.update(|s, _| {
+                s.app
+                    .apply_event(BackendEvent::Traffic(meowoo_model::TrafficSample {
+                        down: 42,
+                        up: 18,
+                        down_total: s.app.session_down_bytes,
+                        up_total: s.app.session_up_bytes,
+                    }));
+            });
+            rt.frame(1.0 / 60.0);
+
+            rt.update(|s, _| {
+                s.app
+                    .apply_event(BackendEvent::Traffic(meowoo_model::TrafficSample {
+                        down: 134_637_158,
+                        up: 966_656,
+                        down_total: s.app.session_down_bytes,
+                        up_total: s.app.session_up_bytes,
+                    }));
+            });
+            let mut anim_frames = 0usize;
+            let mut frame_ms = Vec::new();
+            for _ in 0..30 {
+                let tf = Instant::now();
+                let active = rt.frame(1.0 / 60.0);
+                frame_ms.push(tf.elapsed().as_secs_f64() * 1000.0);
+                if active {
+                    anim_frames += 1;
+                } else {
+                    break;
+                }
+            }
+            let max_frame_ms = frame_ms.iter().copied().fold(0.0_f64, f64::max);
+            eprintln!(
+                "[AFTER] {color_theme:16?} | {win_label:10} | tris={tris:5} segs={segs:4} total_inst={total:5} | max_frame={max_frame_ms:6.3}ms anim_frames={anim_frames}"
+            );
+
+            assert!(
+                tris > 40,
+                "{color_theme:?}/{win_label}: area fill must render triangles"
+            );
+            assert!(
+                segs > 40,
+                "{color_theme:?}/{win_label}: curves must render segments"
+            );
+            assert!(
+                tris <= 2_200,
+                "{color_theme:?}/{win_label}: triangle count {tris} regressed above budget (old baseline was ~13,085–13,356)"
+            );
+            assert!(
+                segs <= 900,
+                "{color_theme:?}/{win_label}: segment count {segs} regressed above budget (old baseline was ~2,204–2,856)"
+            );
+            assert_eq!(
+                anim_frames, 0,
+                "{color_theme:?}/{win_label}: rate digit jump must not start layout-spring frames"
+            );
+        }
+    }
+}
+
+#[test]
+fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
+    for (size_label, size) in [("1280x820", (1280.0, 820.0)), ("960x640", (960.0, 640.0))] {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.traffic_window = meowoo_model::TrafficWindow::Minutes5;
+
+        let mut rt = Runtime::new(
+            UiState::new(app, None),
+            shell::view,
+            size,
+            Env::new(true, 2.0),
+        );
+        crate::chart::reset_traffic_chart_build_count();
+        rt.frame(0.0);
+        assert_eq!(
+            crate::chart::traffic_chart_build_count(),
+            1,
+            "{size_label}: initial Overview render should build chart once"
+        );
+
+        // Decoupling proof: high-frequency rate text & non-history updates must hit rune::memo
+        // and perform ZERO traffic_chart rebuilds.
+        crate::chart::reset_traffic_chart_build_count();
+        for (down_bps, up_bps) in [
+            (8_u64, 4_u64),
+            (42, 18),
+            (966_656, 65_536),
+            (13_002_342, 840_704),
+            (134_637_158, 10_328_474),
+        ] {
+            rt.update(|s, _| {
+                s.app.current_down_bps = down_bps;
+                s.app.current_up_bps = up_bps;
+                s.app.uptime_secs = s.app.uptime_secs.saturating_add(1);
+                s.app.session_down_bytes = s.app.session_down_bytes.saturating_add(down_bps);
+            });
+            let active = rt.frame(1.0 / 60.0);
+            assert!(
+                !active,
+                "{size_label}: rate text change ({down_bps} / {up_bps}) must land instantly with 0 spring frames"
+            );
+        }
+        assert_eq!(
+            crate::chart::traffic_chart_build_count(),
+            0,
+            "{size_label}: high-frequency rate text / uptime updates must not rebuild traffic_chart"
+        );
+
+        // Switch 5m -> 60s -> 5m via real segmented-control taps and verify chart rebuilds on window switch.
+        let (x60, y60) = rt.find("win-60s").expect("win-60s present");
+        rt.pointer_down(x60, y60);
+        rt.pointer_up(x60, y60);
+        for _ in 0..30 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(
+            rt.state.app.traffic_window,
+            meowoo_model::TrafficWindow::Seconds60
+        );
+        assert!(
+            crate::chart::traffic_chart_build_count() >= 1,
+            "{size_label}: switching to 60s must rebuild chart"
+        );
+
+        crate::chart::reset_traffic_chart_build_count();
+        let (x5m, y5m) = rt.find("win-5m").expect("win-5m present");
+        rt.pointer_down(x5m, y5m);
+        rt.pointer_up(x5m, y5m);
+        for _ in 0..30 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(
+            rt.state.app.traffic_window,
+            meowoo_model::TrafficWindow::Minutes5
+        );
+        assert_eq!(
+            crate::chart::traffic_chart_build_count(),
+            1,
+            "{size_label}: switching back to 5m should rebuild chart exactly once (even while seg indicator animates)"
+        );
+
+        // Measure upload column anchor & unit gaps across full BackendEvent::Traffic B/s <-> KB/s <-> MB/s jumps.
+        let find_rect = |rt: &Runtime<UiState>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{size_label}: missing element key '{key}'"))
+                .rect
+        };
+        let card_rect = find_rect(&rt, "ov-traffic-card");
+        let baseline_up_x = find_rect(&rt, "ov-up-col")[0];
+
+        let samples: &[(u64, u64, &str, &str)] = &[
+            (8, 5, "B/s", "B/s"),
+            (42, 512, "B/s", "B/s"),
+            (966_656, 65_536, "KB/s", "KB/s"),
+            (13_002_342, 840_704, "MB/s", "KB/s"),
+            (134_637_158, 10_328_474, "MB/s", "MB/s"),
+            (1_048_471_142, 1_048_471_142, "MB/s", "MB/s"),
+            (655_360, 49_152, "KB/s", "KB/s"),
+            (3_586_130, 319_488, "MB/s", "KB/s"),
+        ];
+
+        for &(down_bps, up_bps, expect_d_unit, expect_u_unit) in samples {
+            rt.update(|s, _| {
+                s.app
+                    .apply_event(BackendEvent::Traffic(meowoo_model::TrafficSample {
+                        down: down_bps,
+                        up: up_bps,
+                        down_total: s.app.session_down_bytes.saturating_add(down_bps),
+                        up_total: s.app.session_up_bytes.saturating_add(up_bps),
+                    }));
+            });
+            // Check IMMEDIATELY on the very first 60fps frame (no settle loop!).
+            let active = rt.frame(1.0 / 60.0);
+            assert!(
+                !active,
+                "{size_label}: Traffic sample ({down_bps}/{up_bps}) must land without triggering layout springs"
+            );
+
+            let d_num = find_rect(&rt, "ov-down-num");
+            let d_unit = find_rect(&rt, "ov-down-unit");
+            let u_col = find_rect(&rt, "ov-up-col");
+            let u_num = find_rect(&rt, "ov-up-num");
+            let u_unit = find_rect(&rt, "ov-up-unit");
+
+            let d_gap = d_unit[0] - (d_num[0] + d_num[2]);
+            let u_gap = u_unit[0] - (u_num[0] + u_num[2]);
+            assert!(
+                (d_gap - 6.0).abs() <= 1.2,
+                "{size_label} ({down_bps} -> {expect_d_unit}): download num->unit gap drifted to {d_gap:.2}pt (num={d_num:?}, unit={d_unit:?})"
+            );
+            assert!(
+                (u_gap - 6.0).abs() <= 1.2,
+                "{size_label} ({up_bps} -> {expect_u_unit}): upload num->unit gap drifted to {u_gap:.2}pt (num={u_num:?}, unit={u_unit:?})"
+            );
+            assert!(
+                (u_col[0] - baseline_up_x).abs() <= 0.5,
+                "{size_label} ({down_bps}/{up_bps}): upload column jumped horizontally from {baseline_up_x:.2} to {:.2}",
+                u_col[0]
+            );
+            assert!(
+                u_unit[0] + u_unit[2] <= card_rect[0] + card_rect[2] - 292.0,
+                "{size_label} ({down_bps}/{up_bps}): upload rate ({u_unit:?}) overflowed into right stats column (card={card_rect:?})"
+            );
+        }
+    }
+}

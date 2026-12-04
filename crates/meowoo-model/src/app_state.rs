@@ -844,7 +844,7 @@ impl AppState {
         let popover_node_raw_bytes = if !self.connections.connections.is_empty() {
             aggregate_connection_node_bytes(&self.connections)
         } else {
-            Vec::new()
+            self.popover_node_raw_bytes.clone()
         };
         let popover_stats = StatsState {
             usage_telemetry_by_sub: self.stats.usage_telemetry_by_sub.clone(),
@@ -1171,7 +1171,18 @@ impl AppState {
         } else {
             // Live mode: aggregate directly across all connections so high-connection,
             // low-byte rules are never truncated before sorting by connection count.
-            let mut by_rule: BTreeMap<String, (String, u64, u64, u64, u64, u64)> = BTreeMap::new();
+            #[derive(Default)]
+            struct RuleAcc {
+                policy: String,
+                conns: u64,
+                bytes: u64,
+                proxy_bytes: u64,
+                direct_bytes: u64,
+                proxy_conns: u64,
+                direct_conns: u64,
+                reject_conns: u64,
+            }
+            let mut by_rule: BTreeMap<String, RuleAcc> = BTreeMap::new();
             let mut total = 0u64;
             for conn in &self.connections.connections {
                 total = total.saturating_add(1);
@@ -1191,38 +1202,47 @@ impl AppState {
                     .unwrap_or_else(|| "DIRECT".into());
                 let bytes = conn.upload.saturating_add(conn.download);
                 let (cat, _) = classify_chains(&conn.chains);
-                let entry = by_rule
-                    .entry(rule_key)
-                    .or_insert_with(|| (policy, 0, 0, 0, 0, 0));
-                entry.1 = entry.1.saturating_add(1);
-                entry.2 = entry.2.saturating_add(bytes);
+                let entry = by_rule.entry(rule_key).or_insert_with(|| RuleAcc {
+                    policy,
+                    ..RuleAcc::default()
+                });
+                entry.conns = entry.conns.saturating_add(1);
+                entry.bytes = entry.bytes.saturating_add(bytes);
                 match cat {
-                    TrafficCategory::Proxy => entry.3 = entry.3.saturating_add(bytes),
-                    TrafficCategory::Direct => entry.4 = entry.4.saturating_add(bytes),
-                    TrafficCategory::Reject => entry.5 = entry.5.saturating_add(1),
+                    TrafficCategory::Proxy => {
+                        entry.proxy_bytes = entry.proxy_bytes.saturating_add(bytes);
+                        entry.proxy_conns = entry.proxy_conns.saturating_add(1);
+                    }
+                    TrafficCategory::Direct => {
+                        entry.direct_bytes = entry.direct_bytes.saturating_add(bytes);
+                        entry.direct_conns = entry.direct_conns.saturating_add(1);
+                    }
+                    TrafficCategory::Reject => {
+                        entry.reject_conns = entry.reject_conns.saturating_add(1);
+                    }
                     TrafficCategory::Unattributed => {}
                 }
             }
             let rows: Vec<(String, String, u64, u64, TrafficRoute)> = by_rule
                 .into_iter()
-                .map(
-                    |(rule_text, (policy, conns, bytes, proxy_b, direct_b, blocked))| {
-                        let route = if blocked > 0 && proxy_b == 0 && direct_b == 0 {
+                .map(|(rule_text, acc)| {
+                    let route =
+                        if acc.reject_conns > 0 && acc.proxy_conns == 0 && acc.direct_conns == 0 {
                             TrafficRoute::Reject
-                        } else if direct_b > proxy_b
-                            || (direct_b == 0
-                                && proxy_b == 0
-                                && policy.eq_ignore_ascii_case("DIRECT"))
+                        } else if acc.direct_bytes > acc.proxy_bytes
+                            || (acc.direct_bytes == acc.proxy_bytes
+                                && (acc.direct_conns > acc.proxy_conns
+                                    || (acc.direct_conns == acc.proxy_conns
+                                        && acc.policy.eq_ignore_ascii_case("DIRECT"))))
                         {
                             TrafficRoute::Direct
-                        } else if policy.eq_ignore_ascii_case("REJECT") {
+                        } else if acc.policy.eq_ignore_ascii_case("REJECT") {
                             TrafficRoute::Reject
                         } else {
                             TrafficRoute::Proxy
                         };
-                        (rule_text, policy, conns, bytes, route)
-                    },
-                )
+                    (rule_text, acc.policy, acc.conns, acc.bytes, route)
+                })
                 .collect();
             (rows, total)
         };
@@ -1921,16 +1941,18 @@ impl AppState {
 }
 
 fn classify_rank_item_route(item: &crate::stats::SplitRankItem) -> TrafficRoute {
-    if item.blocked_count > 0 && item.proxy_bytes == 0 && item.direct_bytes == 0 {
-        return TrafficRoute::Reject;
-    }
-    if item.subtitle.eq_ignore_ascii_case("REJECT") || item.name.eq_ignore_ascii_case("REJECT") {
+    if (item.blocked_count > 0 && item.proxy_bytes == 0 && item.direct_bytes == 0)
+        || item.badge.eq_ignore_ascii_case("RJ")
+        || item.subtitle.eq_ignore_ascii_case("REJECT")
+        || item.name.eq_ignore_ascii_case("REJECT")
+    {
         return TrafficRoute::Reject;
     }
     if item.direct_bytes > item.proxy_bytes
         || (item.direct_bytes == 0
             && item.proxy_bytes == 0
-            && (item.subtitle.eq_ignore_ascii_case("DIRECT")
+            && (item.badge.eq_ignore_ascii_case("CN")
+                || item.subtitle.eq_ignore_ascii_case("DIRECT")
                 || item.name.eq_ignore_ascii_case("DIRECT")))
     {
         return TrafficRoute::Direct;
@@ -2584,5 +2606,27 @@ mod tests {
         assert_eq!(live_rules[1].connections, 1);
         assert_eq!(live_rules[1].pct, 20);
         assert_eq!(live_rules[1].route, TrafficRoute::Proxy);
+
+        // Zero-byte live DIRECT connections routed via a named policy group must still classify as Direct.
+        let mut zero_live = AppState::default();
+        zero_live.connections.connections = vec![ConnectionEntry {
+            id: "zero-cn".into(),
+            metadata: ConnectionMetadata {
+                host: "example.cn".into(),
+                ..ConnectionMetadata::default()
+            },
+            upload: 0,
+            download: 0,
+            rule: "GEOIP".into(),
+            rule_payload: "CN".into(),
+            chains: vec!["DIRECT".into(), "国内直连".into()],
+            ..ConnectionEntry::default()
+        }];
+        let zero_hosts = zero_live.today_top_hosts();
+        assert_eq!(zero_hosts.len(), 1);
+        assert_eq!(zero_hosts[0].route, TrafficRoute::Direct);
+        let zero_rules = zero_live.today_top_rule_hits();
+        assert_eq!(zero_rules.len(), 1);
+        assert_eq!(zero_rules[0].route, TrafficRoute::Direct);
     }
 }

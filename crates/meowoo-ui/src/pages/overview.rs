@@ -320,13 +320,17 @@ fn today_traffic_cell(s: &UiState, p: Palette) -> El {
         .clip_rounded(3.5)
         .fill(p.bar_track);
     if proxy_frac > 0.0 {
-        ratio_track = ratio_track.child(el().w_frac(proxy_frac).h_full().fill(p.accent_fill));
+        ratio_track = ratio_track.child(el().grow(proxy_frac).h_full().fill(p.accent_fill));
     }
     if proxy_frac > 0.0 && direct_frac > 0.0 {
         ratio_track = ratio_track.child(el().w(1.5).h_full().fill(p.card_top));
     }
     if direct_frac > 0.0 {
-        ratio_track = ratio_track.child(el().w_frac(direct_frac).h_full().fill(p.up));
+        ratio_track = ratio_track.child(el().grow(direct_frac).h_full().fill(p.up));
+    }
+    let remainder = (1.0 - proxy_frac - direct_frac).max(0.0);
+    if remainder > 0.005 && (proxy_frac > 0.0 || direct_frac > 0.0) {
+        ratio_track = ratio_track.child(el().grow(remainder).h_full());
     }
 
     let split_row = |key: &str, dot: rune::Color, label: &str, bytes: u64, pct: f64| {
@@ -1033,39 +1037,42 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                         row()
                             .w_full()
                             .items_center()
-                            .gap(6.0)
+                            .gap(8.0)
                             .child(
-                                text(&h.rule_text)
-                                    .font(sans(12.0, 500.0))
-                                    .color(p.ink)
-                                    .truncate()
-                                    .min_w(0.0),
+                                row()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(
+                                        text(&h.rule_text)
+                                            .font(sans(12.0, 500.0))
+                                            .color(p.ink)
+                                            .truncate()
+                                            .min_w(0.0),
+                                    )
+                                    .child(
+                                        text(format!("→ {}", h.policy))
+                                            .font(sans(11.0, 400.0))
+                                            .color(p.ink3)
+                                            .truncate()
+                                            .min_w(0.0),
+                                    ),
                             )
                             .child(
-                                text(format!("→ {}", h.policy))
-                                    .font(sans(11.0, 400.0))
-                                    .color(p.ink3)
-                                    .truncate()
-                                    .min_w(0.0),
-                            )
-                            .child(
-                                el().grow(1.0).min_w(0.0).child(
-                                    row()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(6.0)
-                                        .child(
-                                            text(format!("{} 次", format_count(h.connections)))
-                                                .font(mono(11.0, 500.0))
-                                                .color(p.ink2),
-                                        )
-                                        .child(
-                                            text(format!("{}%", h.pct))
-                                                .font(mono(10.5, 400.0))
-                                                .color(p.ink3),
-                                        ),
-                                ),
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(
+                                        text(format!("{} 次", format_count(h.connections)))
+                                            .font(mono(11.0, 500.0))
+                                            .color(p.ink2),
+                                    )
+                                    .child(
+                                        text(format!("{}%", h.pct))
+                                            .font(mono(10.5, 400.0))
+                                            .color(p.ink3),
+                                    ),
                             ),
                     )
                     .child(progress_bar_fluid_colored(

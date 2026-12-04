@@ -6732,7 +6732,7 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
         let est_key = format!("sub-est-{sub_id}");
         assert_eq!(
             texts_under_key(&set_rt, &usage_key),
-            vec![expected_full.clone()],
+            vec![expected_full],
             "{sub_id}: Settings subscription row usage must match unified resolver"
         );
         assert_eq!(
@@ -6742,7 +6742,7 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
         );
 
         // 4. Stats (Usage tab)
-        let mut st_app = app.clone();
+        let mut st_app = app;
         st_app.page = Page::Stats;
         st_app.stats.tab = meowoo_model::StatsTab::Usage;
         let mut st_rt = Runtime::new(

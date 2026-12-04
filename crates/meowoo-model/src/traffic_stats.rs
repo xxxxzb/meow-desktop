@@ -75,7 +75,7 @@ impl CivilDate {
     /// Converts days since `1970-01-01` into a [`CivilDate`] using Howard Hinnant's algorithm.
     #[must_use]
     pub const fn from_unix_days(days: i64) -> Self {
-        let z = days + 719_468;
+        let z = days.saturating_add(719_468);
         let era = z.div_euclid(146_097);
         let doe = z.rem_euclid(146_097) as u64;
         let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
@@ -100,7 +100,7 @@ impl CivilDate {
         let yoe = y.rem_euclid(400) as u64;
         let m = self.month as u64;
         let d = self.day as u64;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d.saturating_sub(1);
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         era * 146_097 + doe as i64 - 719_468
     }
@@ -599,15 +599,32 @@ fn scan_number_backward(s: &str, end: usize) -> Option<(&str, usize)> {
 
 /// Parses Chinese notations: `<num>倍`, `<num>倍率`, `倍率[:：= ]<num>`.
 fn parse_chinese_multiplier(name: &str) -> Option<NodeMultiplier> {
-    // 1) Prefix keyword form: `倍率:1.5`, `倍率：2`, `倍率=0.5`, `倍率 1.5`
+    // 1) Prefix keyword form: `倍率:1.5`, `倍率：2`, `倍率=0.5`, `倍率 1.5`.
+    // When preceded by a descriptive modifier such as `低倍率` / `高倍率` / `无倍率` / `免倍率`,
+    // require an explicit key-value separator (`:`, `：`, `=`) so node indices like
+    // `"香港 低倍率 2 [0.2x]"` or `"高倍率_3"` are never mistaken for multipliers.
     for (idx, _) in name.match_indices("倍率") {
+        let has_modifier_prefix = prev_char(name, idx).is_some_and(|c| {
+            matches!(
+                c,
+                '低' | '高' | '无' | '免' | '零' | '双' | '多' | '超' | '特'
+            )
+        });
+
         let mut cursor = idx + "倍率".len();
+        let mut saw_explicit_kv_sep = false;
         while let Some(ch) = next_char(name, cursor) {
-            if ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '-' | '_') {
+            if matches!(ch, ':' | '：' | '=') {
+                saw_explicit_kv_sep = true;
+                cursor += ch.len_utf8();
+            } else if ch == ' ' || ch == '\t' {
                 cursor += ch.len_utf8();
             } else {
                 break;
             }
+        }
+        if has_modifier_prefix && !saw_explicit_kv_sep {
+            continue;
         }
         if let Some((num_str, end)) = scan_number_forward(name, cursor) {
             let after_ok = next_char(name, end).is_none_or(|c| !is_ascii_word_or_dot(c));
@@ -650,23 +667,44 @@ fn parse_times_sign_multiplier(name: &str) -> Option<NodeMultiplier> {
     for (idx, _) in name.match_indices('×') {
         let after_sign = idx + '×'.len_utf8();
 
-        // Reject ratio-like `4×4` where digits appear on both sides of `×`.
-        let digit_before = prev_char(name, idx).is_some_and(|c| c.is_ascii_digit());
-        let digit_after = next_char(name, after_sign).is_some_and(|c| c.is_ascii_digit());
-        if digit_before && digit_after {
+        let direct_digit_before = prev_char(name, idx).is_some_and(|c| c.is_ascii_digit());
+        let direct_digit_after = next_char(name, after_sign).is_some_and(|c| c.is_ascii_digit());
+
+        // Reject tightly attached ratios like `4×4`.
+        if direct_digit_before && direct_digit_after {
             continue;
         }
 
-        // Suffix form: `<num>×` (with optional single space before `×` only when nothing follows).
-        let mut num_end = idx;
-        while let Some(ch) = prev_char(name, num_end) {
+        let mut left_end = idx;
+        while let Some(ch) = prev_char(name, left_end) {
             if ch == ' ' || ch == '\t' {
-                num_end -= ch.len_utf8();
+                left_end -= ch.len_utf8();
             } else {
                 break;
             }
         }
-        if let Some((num_str, start)) = scan_number_backward(name, num_end) {
+        let mut right_start = after_sign;
+        while let Some(ch) = next_char(name, right_start) {
+            if ch == ' ' || ch == '\t' {
+                right_start += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let spaced_digit_before = prev_char(name, left_end).is_some_and(|c| c.is_ascii_digit());
+        let spaced_digit_after = next_char(name, right_start).is_some_and(|c| c.is_ascii_digit());
+
+        // Reject symmetric spaced ratios/expressions like `4 × 4` or `2 × 0.5`.
+        if !direct_digit_before && !direct_digit_after && spaced_digit_before && spaced_digit_after
+        {
+            continue;
+        }
+
+        // Direct suffix `<num>×` (e.g. `2×`, `2× 节点`) or spaced suffix `<num> ×` when no number follows.
+        let allow_suffix = direct_digit_before
+            || (!direct_digit_after && !spaced_digit_after && spaced_digit_before);
+        if allow_suffix && let Some((num_str, start)) = scan_number_backward(name, left_end) {
             let before_ok = prev_char(name, start).is_none_or(|c| !is_ascii_word_or_dot(c));
             let after_ok = next_char(name, after_sign).is_none_or(|c| !is_ascii_word_or_dot(c));
             if before_ok
@@ -677,16 +715,10 @@ fn parse_times_sign_multiplier(name: &str) -> Option<NodeMultiplier> {
             }
         }
 
-        // Prefix form: `×<num>`
-        let mut num_start = after_sign;
-        while let Some(ch) = next_char(name, num_start) {
-            if ch == ' ' || ch == '\t' {
-                num_start += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if let Some((num_str, end)) = scan_number_forward(name, num_start) {
+        // Direct prefix `×<num>` (e.g. `×0.5`, `香港 2 ×0.5`) or spaced prefix `× <num>` when no number precedes.
+        let allow_prefix = direct_digit_after
+            || (!direct_digit_before && !spaced_digit_before && spaced_digit_after);
+        if allow_prefix && let Some((num_str, end)) = scan_number_forward(name, right_start) {
             let before_ok = prev_char(name, idx).is_none_or(|c| !is_ascii_word_or_dot(c));
             let after_ok = next_char(name, end).is_none_or(|c| !is_ascii_word_or_dot(c));
             if before_ok
@@ -870,19 +902,17 @@ impl TrafficAttributionTracker {
                 .get(id)
                 .copied()
                 .unwrap_or(TrafficBytes::ZERO);
-            // If an individual connection counter dropped without a global reset, treat it as a
-            // newly started connection that reused the ID.
-            let conn_delta = TrafficBytes {
-                upload: if curr.upload >= prev.upload {
-                    curr.upload - prev.upload
-                } else {
-                    curr.upload
-                },
-                download: if curr.download >= prev.download {
-                    curr.download - prev.download
-                } else {
-                    curr.download
-                },
+            // If an individual connection counter dropped in either direction without a global
+            // reset, treat it as a newly started connection that reused the ID (resetting both
+            // upload and download baselines consistently with `core_restarted`).
+            let conn_reused = curr.upload < prev.upload || curr.download < prev.download;
+            let conn_delta = if conn_reused {
+                curr
+            } else {
+                TrafficBytes {
+                    upload: curr.upload - prev.upload,
+                    download: curr.download - prev.download,
+                }
             };
 
             next_connections.insert(id.to_string(), curr);

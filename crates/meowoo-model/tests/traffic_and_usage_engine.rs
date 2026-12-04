@@ -5,14 +5,14 @@
 
 use std::collections::BTreeMap;
 
+use meowoo_model::traffic_stats::TRAFFIC_RETENTION_HOURS;
 use meowoo_model::{
     BillingCycle, BillingCycleRule, CalibrationSource, CivilDate, ConnectionEntry,
     ConnectionsSnapshot, FORECAST_WINDOW_DAYS, HourlyTrafficLedger, MAX_CALIBRATION_RECORDS,
     NodeMultiplier, SubscriptionHeaderUsage, SubscriptionMeta, SubscriptionUsageProfile,
-    TRAFFIC_RETENTION_HOURS, TrafficAttributionTracker, TrafficBreakdown, TrafficBytes,
-    TrafficCategory, TrafficTickDelta, UsageSource, classify_chains, effective_node_multiplier,
-    forecast_usage, local_date_and_hour, local_hour_from_unix, parse_node_multiplier,
-    resolve_subscription_usage,
+    TrafficAttributionTracker, TrafficBreakdown, TrafficBytes, TrafficCategory, TrafficTickDelta,
+    UsageSource, classify_chains, effective_node_multiplier, forecast_usage, local_date_and_hour,
+    local_hour_from_unix, parse_node_multiplier, resolve_subscription_usage,
 };
 
 const GIB: u64 = 1_073_741_824;
@@ -508,4 +508,174 @@ fn calibration_history_is_bounded_and_end_to_end_pipeline_resolves_usage() {
     assert!((r2.usage_ratio.unwrap() - 0.15).abs() < 1e-9);
     assert!(!r2.is_over_quota);
     assert_eq!(r2.latest_calibration, Some(*latest));
+}
+
+#[test]
+fn multiplier_parser_handles_modified_beilv_labels_and_spaced_times_signs() {
+    // Descriptive Chinese modifiers (`低倍率`, `高倍率`, `免倍率`) must not hijack node indices
+    // or override explicit multiplier tags unless followed by an explicit key-value separator.
+    assert_eq!(
+        parse_node_multiplier("香港 低倍率 2 [0.2x]"),
+        Some(NodeMultiplier::from_milli(200))
+    );
+    assert_eq!(
+        parse_node_multiplier("香港 0.5x 低倍率 3"),
+        Some(NodeMultiplier::from_milli(500))
+    );
+    assert_eq!(
+        parse_node_multiplier("香港 低倍率:0.2"),
+        Some(NodeMultiplier::from_milli(200))
+    );
+    assert_eq!(
+        parse_node_multiplier("香港 高倍率：3"),
+        Some(NodeMultiplier::from_milli(3_000))
+    );
+    for no_mult in [
+        "香港 低倍率 2",
+        "香港 低倍率-2",
+        "高倍率_3",
+        "免倍率 01",
+        "香港 4 × 4",
+        "香港 2 × 0.5",
+        "香港 3 × 0.2",
+    ] {
+        assert_eq!(
+            parse_node_multiplier(no_mult),
+            None,
+            "unexpected multiplier on '{no_mult}'"
+        );
+    }
+
+    // Unambiguous `×` bindings still parse cleanly.
+    assert_eq!(
+        parse_node_multiplier("香港 2 ×0.5"),
+        Some(NodeMultiplier::from_milli(500))
+    );
+    assert_eq!(
+        parse_node_multiplier("香港 0.5 ×"),
+        Some(NodeMultiplier::from_milli(500))
+    );
+    assert_eq!(
+        parse_node_multiplier("香港 × 0.5"),
+        Some(NodeMultiplier::from_milli(500))
+    );
+    assert_eq!(
+        parse_node_multiplier("香港 2× 节点"),
+        Some(NodeMultiplier::from_milli(2_000))
+    );
+}
+
+#[test]
+fn calibration_on_annual_fixed_window_survives_90_day_pruning_without_losing_traffic() {
+    let mut ledger = HourlyTrafficLedger::new();
+    let mut profile = SubscriptionUsageProfile {
+        billing_rule: BillingCycleRule::FixedWindow {
+            start: d(2026, 1, 1),
+            end: d(2027, 1, 1),
+        },
+        quota_bytes: Some(500 * GIB),
+        ..SubscriptionUsageProfile::default()
+    };
+
+    let make_tick = |gb: u64| TrafficTickDelta {
+        global_delta: TrafficBytes::new(0, gb * GIB),
+        breakdown: TrafficBreakdown {
+            proxy: TrafficBytes::new(0, gb * GIB),
+            ..TrafficBreakdown::ZERO
+        },
+        proxy_weighted: TrafficBytes::new(0, gb * GIB),
+        core_restarted: false,
+    };
+
+    // Jan 1..=5: 50 GiB accumulated early in the annual pack.
+    for day in 1..=5 {
+        ledger.record(local_ts(d(2026, 1, day), 12, 0, UTC8), UTC8, &make_tick(10));
+    }
+
+    // Mar 25 (Day 84): calibrate to 60 GiB (same hour also gets +5 GiB after calibration).
+    let t_cal = local_ts(d(2026, 3, 25), 14, 30, UTC8);
+    let rec = profile.calibrate(60 * GIB, CalibrationSource::Manual, &ledger, t_cal, UTC8);
+    assert_eq!(rec.predicted_bytes, 50 * GIB);
+    assert_eq!(rec.drift_bytes, 10 * GIB as i64);
+
+    // Same hour as calibration (+5 GiB) -> 65 GiB.
+    ledger.record(local_ts(d(2026, 3, 25), 14, 45, UTC8), UTC8, &make_tick(5));
+    assert_eq!(
+        profile
+            .estimate_local_cycle_used(&ledger, t_cal + 900, UTC8)
+            .used_bytes,
+        65 * GIB
+    );
+
+    // Apr 15 (Day 105): +35 GiB recorded. Jan 1..=5 buckets are now >90 days old and pruned!
+    let t_apr15 = local_ts(d(2026, 4, 15), 10, 0, UTC8);
+    ledger.record(t_apr15, UTC8, &make_tick(35));
+    assert!(
+        ledger.earliest_local_hour().unwrap() >= d(2026, 1, 15).start_local_hour(),
+        "Jan 1..5 buckets should be pruned after 90 days"
+    );
+
+    // Total must be 60 GiB (baseline) + 5 GiB (same hour) + 35 GiB (later hours) = 100 GiB!
+    let est = profile.estimate_local_cycle_used(&ledger, t_apr15, UTC8);
+    assert!(est.is_calibrated);
+    assert_eq!(est.used_bytes, 100 * GIB);
+}
+
+#[test]
+fn connection_id_reuse_partial_drop_and_extreme_forecast_boundaries_behave_safely() {
+    // 1. Per-connection ID reuse with partial counter drop (upload drops, download grows):
+    //    both directions must treat it as a fresh connection.
+    let mut tracker = TrafficAttributionTracker::new();
+    let s1 = ConnectionsSnapshot {
+        upload_total: 1_000,
+        download_total: 2_000,
+        memory: 0,
+        connections: vec![conn("c1", 500, 1_000, &["香港 01", "节点选择"])],
+    };
+    let d1 = tracker.ingest(&s1, None);
+    assert!(d1.conserves_traffic());
+
+    // c1 is reused by a new connection with upload=200 (<500), download=1500 (>=1000).
+    let s2 = ConnectionsSnapshot {
+        upload_total: 1_200,   // +200
+        download_total: 3_500, // +1500
+        memory: 0,
+        connections: vec![conn("c1", 200, 1_500, &["香港 01", "节点选择"])],
+    };
+    let d2 = tracker.ingest(&s2, None);
+    assert!(!d2.core_restarted);
+    assert!(d2.conserves_traffic());
+    assert_eq!(d2.breakdown.proxy, TrafficBytes::new(200, 1_500));
+    assert_eq!(d2.breakdown.unattributed, TrafficBytes::ZERO);
+
+    // 2. Extreme earliest bucket key never overflows in forecast_usage, and expired FixedWindow
+    //    clamps over-quota exhaustion date strictly inside `[cycle.start, cycle.end)`.
+    let mut extreme_ledger = HourlyTrafficLedger::new();
+    extreme_ledger.buckets.insert(
+        i64::MIN / 2,
+        meowoo_model::HourlyTrafficBucket {
+            breakdown: TrafficBreakdown {
+                proxy: TrafficBytes::new(0, GIB),
+                ..TrafficBreakdown::ZERO
+            },
+            proxy_weighted: TrafficBytes::new(0, GIB),
+        },
+    );
+    let expired_cycle = BillingCycle {
+        start: d(2025, 1, 1),
+        end: d(2026, 1, 1),
+    };
+    let now_after_end = local_ts(d(2026, 12, 4), 12, 0, UTC8);
+    let fc = forecast_usage(
+        200 * GIB,
+        Some(100 * GIB),
+        expired_cycle,
+        &extreme_ledger,
+        now_after_end,
+        UTC8,
+    );
+    assert_eq!(fc.window_days, FORECAST_WINDOW_DAYS);
+    assert!(fc.will_exhaust_in_cycle);
+    assert_eq!(fc.estimated_exhaustion_date, Some(d(2025, 12, 31)));
+    assert_eq!(fc.days_until_exhaustion, Some(0));
 }

@@ -204,15 +204,19 @@ pub enum CalibrationSource {
     Header,
 }
 
-/// Cycle-scoped anchor tying a calibrated byte total to the ledger's cumulative weighted proxy
-/// traffic at the exact instant of calibration (preventing same-hour double counting or loss).
+/// Cycle-scoped anchor tying a calibrated byte total to the calibrated hour bucket's weighted
+/// proxy bytes at the exact instant of calibration.
+///
+/// Storing the single calibrated hour's weighted bytes (rather than the cumulative cycle sum)
+/// prevents same-hour double counting or loss AND ensures >90-day `FixedWindow` cycles never
+/// lose post-calibration traffic when older pre-calibration buckets are pruned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationAnchor {
     pub cycle_start: CivilDate,
     pub calibrated_at_unix_secs: i64,
     pub calibrated_local_hour: i64,
     pub baseline_used_bytes: u64,
-    pub ledger_weighted_at_calibration: u64,
+    pub calibrated_hour_weighted: u64,
     pub source: CalibrationSource,
 }
 
@@ -287,16 +291,27 @@ impl SubscriptionUsageProfile {
         let cycle = self.billing_rule.cycle_for_date(today);
 
         let cycle_end_exclusive = cycle.end_local_hour().min(now_local_hour.saturating_add(1));
-        let ledger_cycle_weighted = ledger
-            .sum_hour_range(cycle.start_local_hour(), cycle_end_exclusive)
-            .proxy_weighted
-            .total();
 
         if let Some(anchor) = self.calibration_anchor
             && anchor.cycle_start == cycle.start
         {
-            let delta_since_anchor =
-                ledger_cycle_weighted.saturating_sub(anchor.ledger_weighted_at_calibration);
+            let delta_since_anchor = if now_local_hour < anchor.calibrated_local_hour {
+                0
+            } else {
+                let same_hour_delta = ledger
+                    .buckets
+                    .get(&anchor.calibrated_local_hour)
+                    .map_or(0, |b| b.proxy_weighted.total())
+                    .saturating_sub(anchor.calibrated_hour_weighted);
+                let later_hours_delta = ledger
+                    .sum_hour_range(
+                        anchor.calibrated_local_hour.saturating_add(1),
+                        cycle_end_exclusive,
+                    )
+                    .proxy_weighted
+                    .total();
+                same_hour_delta.saturating_add(later_hours_delta)
+            };
             return LocalUsageEstimate {
                 used_bytes: anchor
                     .baseline_used_bytes
@@ -305,6 +320,11 @@ impl SubscriptionUsageProfile {
                 cycle,
             };
         }
+
+        let ledger_cycle_weighted = ledger
+            .sum_hour_range(cycle.start_local_hour(), cycle_end_exclusive)
+            .proxy_weighted
+            .total();
 
         LocalUsageEstimate {
             used_bytes: ledger_cycle_weighted,
@@ -325,14 +345,10 @@ impl SubscriptionUsageProfile {
     ) -> CalibrationRecord {
         let estimate = self.estimate_local_cycle_used(ledger, now_unix_secs, tz_offset_secs);
         let now_local_hour = local_hour_from_unix(now_unix_secs, tz_offset_secs);
-        let cycle_end_exclusive = estimate
-            .cycle
-            .end_local_hour()
-            .min(now_local_hour.saturating_add(1));
-        let ledger_cycle_weighted = ledger
-            .sum_hour_range(estimate.cycle.start_local_hour(), cycle_end_exclusive)
-            .proxy_weighted
-            .total();
+        let calibrated_hour_weighted = ledger
+            .buckets
+            .get(&now_local_hour)
+            .map_or(0, |b| b.proxy_weighted.total());
 
         let drift = signed_byte_diff(actual_used_bytes, estimate.used_bytes);
         let record = CalibrationRecord {
@@ -349,7 +365,7 @@ impl SubscriptionUsageProfile {
             calibrated_at_unix_secs: now_unix_secs,
             calibrated_local_hour: now_local_hour,
             baseline_used_bytes: actual_used_bytes,
-            ledger_weighted_at_calibration: ledger_cycle_weighted,
+            calibrated_hour_weighted,
             source,
         });
 
@@ -447,7 +463,7 @@ pub fn forecast_usage(
             let elapsed_hours = now_local_hour
                 .saturating_sub(earliest)
                 .saturating_add(1)
-                .max(1);
+                .clamp(1, window_hours);
             let elapsed_days = (elapsed_hours + 23) / 24;
             elapsed_days.clamp(1, i64::from(FORECAST_WINDOW_DAYS)) as u8
         }
@@ -472,7 +488,10 @@ pub fn forecast_usage(
     let (will_exhaust_in_cycle, estimated_exhaustion_date, days_until_exhaustion) =
         match total_bytes.filter(|&t| t > 0) {
             None => (false, None, None),
-            Some(total) if used_bytes >= total => (true, Some(today), Some(0)),
+            Some(total) if used_bytes >= total => {
+                let last_cycle_day = cycle.end.add_days(-1);
+                (true, Some(today.min(last_cycle_day)), Some(0))
+            }
             Some(_) if avg_daily_bytes == 0 => (false, None, None),
             Some(total) => {
                 let remaining_bytes = total - used_bytes;

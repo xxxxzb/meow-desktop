@@ -201,7 +201,6 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
     rt.wheel(640.0, 400.0, -500.0);
     rt.frame(0.08);
 
-    // Default Subscription strategy collapses override-only DNS rows until DNS override is enabled.
     assert!(rt.find("dns-mode-redir").is_none());
     click_key(&mut rt, "set-dns-override", 0.09);
     assert_eq!(
@@ -209,7 +208,6 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
         UiCommand::SetDnsStrategy(meowoo_model::DnsConfigStrategy::Override)
     );
 
-    // Scroll slightly further so expanded DNS override rows sit squarely inside the viewport.
     rt.wheel(640.0, 400.0, -160.0);
     rt.frame(0.095);
 
@@ -6830,18 +6828,15 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
     );
     assert!(!rt.state.app.settings.ipv6);
 
-    // Scroll down so DNS card controls are inside the viewport.
     rt.wheel(640.0, 400.0, -460.0);
     rt.frame(0.05);
 
-    // Default Subscription state: shows override & IPv6 switches, hides override-only controls.
     assert!(rt.find("set-dns-override").is_some());
     assert!(rt.find("set-ipv6").is_some());
     assert!(rt.find("dns-mode-fakeip").is_none());
     assert!(rt.find("dns-mode-redir").is_none());
     assert!(rt.find("set-dns-upstream").is_none());
 
-    // Tapping IPv6 dispatches SetIpv6(true) and updates UI state optimistically.
     click_key(&mut rt, "set-ipv6", 0.10);
     assert!(rt.state.app.settings.ipv6);
     assert_eq!(
@@ -6849,7 +6844,6 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
         UiCommand::SetIpv6(true)
     );
 
-    // Tapping DNS override dispatches SetDnsStrategy(Override) and reveals mode & upstream rows.
     click_key(&mut rt, "set-dns-override", 0.15);
     assert_eq!(
         rt.state.app.settings.dns_strategy,
@@ -6863,7 +6857,6 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
     assert!(rt.find("dns-mode-redir").is_some());
     assert!(rt.find("set-dns-upstream").is_some());
 
-    // Scroll slightly more so upstream button is comfortably clickable, then cycle preset.
     rt.wheel(640.0, 400.0, -140.0);
     rt.frame(0.18);
     click_key(&mut rt, "set-dns-upstream", 0.20);
@@ -6872,7 +6865,6 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
         UiCommand::SetDnsUpstream("https://doh.pub/dns-query".into())
     );
 
-    // Tapping DNS override off collapses override-only rows again.
     rt.wheel(640.0, 400.0, 140.0);
     rt.frame(0.22);
     click_key(&mut rt, "set-dns-override", 0.25);
@@ -6888,7 +6880,6 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
     assert!(rt.find("dns-mode-redir").is_none());
     assert!(rt.find("set-dns-upstream").is_none());
 
-    // DNS page header & cache pill stay consistent with active DNS strategy.
     let (mut dns_rt, _) = make_runtime(Page::Dns);
     let sub_texts: Vec<String> = dns_rt
         .elements()
@@ -6922,8 +6913,6 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
         "DNS page must not show subscription copy under Override strategy"
     );
 
-    // Zero overlap or clipping inside `set-dns-card` across 960x640 & 1280x820, Dark & Light,
-    // both collapsed (`Subscription`) and expanded (`Override`).
     let rects_overlap = |a: [f32; 4], b: [f32; 4]| -> bool {
         let ax2 = a[0] + a[2];
         let ay2 = a[1] + a[3];

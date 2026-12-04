@@ -217,7 +217,6 @@ mod tests {
         }
         assert!(!backup_path.exists());
 
-        // Second entry pushes total > 64 bytes, triggering rotation into `meowoo.log.1`.
         {
             let mut w = writer.make_writer();
             w.write_all(b"second-entry-012345678901234567890123456789\n")
@@ -243,7 +242,6 @@ mod tests {
             assert_eq!(backup_mode, 0o600, "rotated meowoo.log.1 must stay 0600");
         }
 
-        // Third entry rotates again, replacing `meowoo.log.1` cleanly so storage stays bounded.
         {
             let mut w = writer.make_writer();
             w.write_all(b"third-entry-012345678901234567890123456789\n")

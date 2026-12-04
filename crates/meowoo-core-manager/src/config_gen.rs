@@ -746,7 +746,6 @@ rules:
         assert!(parsed["hosts"].get("bad host.test").is_none());
         assert!(parsed["hosts"].get("bad-val.test").is_none());
 
-        // When TUN is enabled, subscription `dns.enable: false` is forced to `true`.
         let tun_yaml =
             build_runtime_config(&settings, OutboundMode::Rule, true, Some(sub)).unwrap();
         let tun_parsed: Value = serde_saphyr::from_str(&tun_yaml).unwrap();
@@ -834,7 +833,6 @@ rules:
             json!(["https://223.5.5.5/dns-query"])
         );
 
-        // Blank upstream falls back to single default DoH without empty element.
         settings.dns_upstream = "   ".into();
         let blank_yaml =
             build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();
@@ -844,7 +842,6 @@ rules:
             json!(["https://223.5.5.5/dns-query"])
         );
 
-        // Custom upstream prepends before fallback without duplicating.
         settings.dns_upstream = "https://1.1.1.1/dns-query".into();
         let custom_yaml =
             build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();

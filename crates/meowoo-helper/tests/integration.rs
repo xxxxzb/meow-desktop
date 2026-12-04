@@ -941,7 +941,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             HelperProcessGuard::spawn(sock.clone(), &helper_root, Some(&real_meow), my_uid);
         guard.wait_socket_ready().await;
 
-        // Deterministic local HTTP 204 endpoint so real `meow` delay tests work fully offline.
         let delay_srv_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind local 204 test server");
@@ -1012,7 +1011,6 @@ rules:
         let core_client = CoreClient::new(ControlEndpoint::Unix(api_sock.clone()), None);
         let test_url = format!("http://127.0.0.1:{delay_srv_port}/generate_204");
 
-        // Selecting a proxy and testing delay on names containing `/` and `.` must succeed via api.sock.
         core_client
             .select_proxy("节点 / 分组 1.0", "流量：10.5G / 100G")
             .await
@@ -1031,7 +1029,6 @@ rules:
             "group delay response missing slash/dot proxy: {group_delays:?}"
         );
 
-        // Adversarial traversal and non-proxy-route %2F/%2E attempts MUST remain 403 Forbidden.
         for raw_req in [
             "PUT /proxies/..%2Fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"name\":\"DIRECT\"}",
             "PUT /proxies/%2F..%2Fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"name\":\"DIRECT\"}",

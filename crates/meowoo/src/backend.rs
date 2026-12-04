@@ -12865,7 +12865,6 @@ rules:
             .await;
         });
 
-        // Wait for core Running.
         let mut running = false;
         let dl = tokio::time::Instant::now() + Duration::from_secs(8);
         while tokio::time::Instant::now() < dl {
@@ -12881,7 +12880,6 @@ rules:
         }
         assert!(running, "backend did not reach Running");
 
-        // Import local profile so subscription DNS & hosts are active.
         cmd_tx
             .send(UiCommand::AddLocalProfile {
                 name: "DNS Test".into(),
@@ -12905,7 +12903,6 @@ rules:
         }
         let sub_id = imported_id.expect("active subscription id after import");
 
-        // Under default Subscription strategy + ipv6=false, config.yaml preserves hosts & safe DNS.
         let cfg_initial: serde_json::Value = serde_saphyr::from_str(
             &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
         )
@@ -12923,7 +12920,6 @@ rules:
             "edge-origin.example.test"
         );
 
-        // 1. SetIpv6(true) persists to settings.json and updates config.yaml while keeping hosts.
         cmd_tx.send(UiCommand::SetIpv6(true)).expect("SetIpv6 true");
         let dl_v6 = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
@@ -12950,7 +12946,6 @@ rules:
             "edge-origin.example.test"
         );
 
-        // 2. SetDnsStrategy(Override) switches to built-in DNS, drops hosts, and persists.
         cmd_tx
             .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
             .expect("SetDnsStrategy Override");
@@ -12981,8 +12976,6 @@ rules:
         assert_eq!(cfg_ov["ipv6"], true);
         assert_eq!(cfg_ov["dns"]["ipv6"], true);
 
-        // 3. Rollback on failure: corrupt cached profile YAML so `hot_apply_config` fails; both
-        // `SetDnsStrategy(Subscription)` and `SetIpv6(false)` must roll back in-memory & on disk.
         let cached_profile = dirs.profile_path(&sub_id);
         let original_profile =
             std::fs::read_to_string(&cached_profile).expect("read cached profile");
@@ -13016,8 +13009,6 @@ rules:
             "expected 2 rollback error toasts, got {error_toasts}"
         );
 
-        // Restore valid cached profile and trigger `SetLogLevel` (which saves in-memory `settings`)
-        // to prove in-memory state rolled back to `Override` + `ipv6=true` too!
         std::fs::write(&cached_profile, &original_profile).expect("restore cached profile");
         cmd_tx
             .send(UiCommand::SetLogLevel(LogLevel::Warning))

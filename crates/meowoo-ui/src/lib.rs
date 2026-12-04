@@ -61,6 +61,15 @@ static SCENES: &[SceneSpec] = &[
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
     }),
+    ("overview-usage-estimate", |s| {
+        load_overview_usage_scene(s, ThemePreference::Dark, "backup-local", false)
+    }),
+    ("overview-usage-estimate-light", |s| {
+        load_overview_usage_scene(s, ThemePreference::Light, "backup-local", false)
+    }),
+    ("overview-usage-unset", |s| {
+        load_overview_usage_scene(s, ThemePreference::Dark, "backup-local", true)
+    }),
     ("overview-5m", |s| {
         load_overview_5m_scene(s, ThemePreference::Dark, ColorTheme::Catppuccin, false)
     }),
@@ -360,6 +369,14 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("menubar-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false);
+        s.menubar_only = true;
+    }),
+    ("menubar-usage-estimate", |s| {
+        load_overview_usage_scene(s, ThemePreference::Dark, "backup-local", false);
+        s.menubar_only = true;
+    }),
+    ("menubar-usage-estimate-light", |s| {
+        load_overview_usage_scene(s, ThemePreference::Light, "backup-local", false);
         s.menubar_only = true;
     }),
     ("menubar-aurora", |s| {
@@ -732,6 +749,20 @@ fn load_overview_5m_scene(
             up_bps,
         })
         .collect();
+    }
+}
+
+fn load_overview_usage_scene(
+    s: &mut UiState,
+    theme: ThemePreference,
+    sub_id: &str,
+    clear_local_quota: bool,
+) {
+    load_scene(s, Page::Overview, theme, false);
+    s.app.settings.active_subscription_id = Some(sub_id.into());
+    s.app.stats.selected_subscription_id = Some(sub_id.into());
+    if clear_local_quota {
+        s.app.settings.usage_estimates.remove(sub_id);
     }
 }
 

@@ -16,10 +16,12 @@ use crate::settings::{
     SystemProxyTakeoverPrompt, TunStatus,
 };
 use crate::stats::{
-    ResolvedUsageView, SplitPeriodData, StatsState, StatsUsageConfig,
-    build_split_period_from_accounting, resolve_usage_view,
+    ResolvedUsageView, SplitPeriodData, StatsRange, StatsState, StatsUsageConfig,
+    aggregate_connection_node_bytes, build_split_period_from_accounting,
+    resolve_usage_view_with_node_bytes,
 };
-use crate::traffic_ledger::{SubscriptionUsageConfig, TrafficAccountingSummary};
+use crate::traffic_ledger::{SubscriptionUsageConfig, TrafficAccountingSummary, TrafficRoute};
+use crate::traffic_stats::{TrafficCategory, classify_chains};
 use crate::types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
     Port, ProxySort, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,
@@ -90,6 +92,26 @@ pub struct HostTrafficSummary {
     pub app: String,
     pub badge_char: String,
     pub total_bytes: u64,
+}
+
+/// Top destination host row aggregated for "Today" on the Overview page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodayHostItem {
+    pub host: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub total_bytes: u64,
+    pub route: TrafficRoute,
+}
+
+/// Top rule hit row ranked by "Today" connection count on the Overview page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodayRuleHitItem {
+    pub rule_text: String,
+    pub policy: String,
+    pub connections: u64,
+    pub pct: u8,
+    pub route: TrafficRoute,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,10 +283,14 @@ pub struct AppState {
     // Live traffic & memory
     pub current_down_bps: u64,
     pub current_up_bps: u64,
+    pub current_proxy_bps: u64,
+    pub current_direct_bps: u64,
     pub session_down_bytes: u64,
     pub session_up_bytes: u64,
     pub down_history: VecDeque<u64>,
     pub up_history: VecDeque<u64>,
+    pub proxy_history: VecDeque<u64>,
+    pub direct_history: VecDeque<u64>,
     pub traffic_window: TrafficWindow,
     pub traffic_accounting: TrafficAccountingSummary,
     pub client_memory_bytes: Option<u64>,
@@ -323,6 +349,9 @@ pub struct AppState {
 
     // Previous byte totals per connection id for delta speed calculation
     prev_conn_bytes: BTreeMap<String, (u64, u64)>,
+    // Lightweight per-node proxy totals retained only in `popover_snapshot()` so menubar
+    // local estimation stays bit-for-bit identical to main views without cloning connections.
+    popover_node_raw_bytes: Vec<(String, u64)>,
 }
 
 impl Default for AppState {
@@ -345,10 +374,14 @@ impl Default for AppState {
             config_path_display: "~/Library/Application Support/Meowoo/config.yaml".into(),
             current_down_bps: 0,
             current_up_bps: 0,
+            current_proxy_bps: 0,
+            current_direct_bps: 0,
             session_down_bytes: 0,
             session_up_bytes: 0,
             down_history: VecDeque::from(vec![0; 60]),
             up_history: VecDeque::from(vec![0; 60]),
+            proxy_history: VecDeque::from(vec![0; 60]),
+            direct_history: VecDeque::from(vec![0; 60]),
             traffic_window: TrafficWindow::Seconds60,
             traffic_accounting: TrafficAccountingSummary::default(),
             client_memory_bytes: None,
@@ -394,6 +427,7 @@ impl Default for AppState {
             toast_details_open: false,
             stats: StatsState::default(),
             prev_conn_bytes: BTreeMap::new(),
+            popover_node_raw_bytes: Vec::new(),
         }
     }
 }
@@ -439,6 +473,19 @@ impl AppState {
                 }
                 self.down_history.push_back(sample.down);
                 self.up_history.push_back(sample.up);
+
+                let (proxy_bps, direct_bps) =
+                    self.split_live_throughput_bps(sample.down.saturating_add(sample.up));
+                self.current_proxy_bps = proxy_bps;
+                self.current_direct_bps = direct_bps;
+                if self.proxy_history.len() >= TRAFFIC_HISTORY_CAPACITY {
+                    self.proxy_history.pop_front();
+                }
+                if self.direct_history.len() >= TRAFFIC_HISTORY_CAPACITY {
+                    self.direct_history.pop_front();
+                }
+                self.proxy_history.push_back(proxy_bps);
+                self.direct_history.push_back(direct_bps);
             }
             BackendEvent::TrafficAccounting(summary) => {
                 self.traffic_accounting = *summary;
@@ -623,14 +670,55 @@ impl AppState {
         self.active_port.unwrap_or(self.settings.mixed_port)
     }
 
-    /// Returns the subscription currently targeted on the Subscription Usage tab.
+    /// Partitions a live total throughput sample (`down + up` B/s) into `(proxy_bps, direct_bps)`
+    /// while conserving `proxy_bps + direct_bps == total_bps`.
     #[must_use]
-    pub fn stats_target_subscription(&self) -> Option<&SubscriptionMeta> {
-        if let Some(id) = self.stats.selected_subscription_id.as_deref()
-            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
-        {
-            return Some(sub);
+    pub fn split_live_throughput_bps(&self, total_bps: u64) -> (u64, u64) {
+        if total_bps == 0 {
+            return (0, 0);
         }
+        if self.mode == OutboundMode::Direct {
+            return (0, total_bps);
+        }
+
+        let mut conn_proxy = 0u64;
+        let mut conn_direct = 0u64;
+        for c in &self.connections.connections {
+            let speed = c.down_speed.saturating_add(c.up_speed);
+            if speed == 0 {
+                continue;
+            }
+            match classify_chains(&c.chains).0 {
+                TrafficCategory::Proxy => conn_proxy = conn_proxy.saturating_add(speed),
+                TrafficCategory::Direct => conn_direct = conn_direct.saturating_add(speed),
+                TrafficCategory::Reject | TrafficCategory::Unattributed => {}
+            }
+        }
+        let conn_sum = conn_proxy.saturating_add(conn_direct);
+        if conn_sum > 0 {
+            let proxy_bps =
+                ((u128::from(total_bps) * u128::from(conn_proxy)) / u128::from(conn_sum)) as u64;
+            return (proxy_bps, total_bps.saturating_sub(proxy_bps));
+        }
+
+        if self.proxies.leaf_node_count() == 0 {
+            return (0, total_bps);
+        }
+
+        let today = self.traffic_accounting.today;
+        let today_sum = today.proxy_total().saturating_add(today.direct_total());
+        if today_sum > 0 {
+            let proxy_bps = ((u128::from(total_bps) * u128::from(today.proxy_total()))
+                / u128::from(today_sum)) as u64;
+            return (proxy_bps, total_bps.saturating_sub(proxy_bps));
+        }
+
+        (total_bps, 0)
+    }
+
+    /// Returns the currently active subscription (explicit `active_subscription_id`, or first).
+    #[must_use]
+    pub fn active_subscription(&self) -> Option<&SubscriptionMeta> {
         if let Some(id) = self.settings.active_subscription_id.as_deref()
             && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
         {
@@ -639,26 +727,50 @@ impl AppState {
         self.settings.subscriptions.first()
     }
 
+    /// Returns the subscription currently targeted on the Subscription Usage tab.
+    #[must_use]
+    pub fn stats_target_subscription(&self) -> Option<&SubscriptionMeta> {
+        if let Some(id) = self.stats.selected_subscription_id.as_deref()
+            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
+        {
+            return Some(sub);
+        }
+        self.active_subscription()
+    }
+
     /// Resolves the split-routing dataset for the active window, preferring explicit fixture data
     /// when loaded and otherwise deriving live analytics from [`TrafficAccountingSummary`] and
     /// active connections.
     #[must_use]
     pub fn resolved_split_period(&self) -> SplitPeriodData {
-        if let Some(fixture) = self.stats.active_split() {
-            return fixture.clone();
-        }
-        build_split_period_from_accounting(
-            self.stats.range,
-            &self.traffic_accounting,
-            &self.connections,
-        )
+        self.resolved_split_period_for(self.stats.range)
     }
 
-    /// Resolves the subscription usage view model for the Stats page, integrating live backend
-    /// [`TrafficAccountingSummary`] and real billing-cycle dates when present.
+    /// Resolves the split-routing dataset for a specific [`StatsRange`].
     #[must_use]
-    pub fn resolved_stats_usage(&self) -> ResolvedUsageView {
-        let sub = self.stats_target_subscription();
+    pub fn resolved_split_period_for(&self, range: StatsRange) -> SplitPeriodData {
+        if let Some(fixture) = self.stats.split_by_range.get(&range) {
+            return fixture.clone();
+        }
+        build_split_period_from_accounting(range, &self.traffic_accounting, &self.connections)
+    }
+
+    /// Resolves today's (`StatsRange::Today`) split-routing dataset for the Overview page.
+    #[must_use]
+    pub fn resolved_today_split(&self) -> SplitPeriodData {
+        self.resolved_split_period_for(StatsRange::Today)
+    }
+
+    /// Unified subscription usage resolver shared across Overview, Menubar, Settings, and Stats.
+    ///
+    /// Evaluates authoritative provider headers first, falling back seamlessly to per-subscription
+    /// local estimation (`usage_estimates`, fixture telemetry, persisted `TrafficAccountingSummary`,
+    /// and live connection node breakdown).
+    #[must_use]
+    pub fn resolve_subscription_usage_view(
+        &self,
+        sub: Option<&SubscriptionMeta>,
+    ) -> ResolvedUsageView {
         let sub_id = sub.map(|s| s.id.as_str());
         let cfg = self.settings.usage_estimate_for(sub_id);
         let tel = sub_id.and_then(|id| self.stats.usage_telemetry_by_sub.get(id));
@@ -666,8 +778,28 @@ impl AppState {
             || !self.traffic_accounting.daily_history.is_empty()
             || !self.traffic_accounting.subscription_usages.is_empty())
         .then_some(&self.traffic_accounting);
-        let connections = (!self.connections.connections.is_empty()).then_some(&self.connections);
-        resolve_usage_view(sub, &cfg, tel, accounting, connections)
+        let conn_nodes = if !self.connections.connections.is_empty() {
+            Some(aggregate_connection_node_bytes(&self.connections))
+        } else if !self.popover_node_raw_bytes.is_empty() {
+            Some(self.popover_node_raw_bytes.clone())
+        } else {
+            None
+        };
+        resolve_usage_view_with_node_bytes(sub, &cfg, tel, accounting, conn_nodes.as_deref())
+    }
+
+    /// Resolves the subscription usage view model for the currently active subscription
+    /// (used by Overview and Menubar).
+    #[must_use]
+    pub fn resolved_active_subscription_usage(&self) -> ResolvedUsageView {
+        self.resolve_subscription_usage_view(self.active_subscription())
+    }
+
+    /// Resolves the subscription usage view model for the Stats page, integrating live backend
+    /// [`TrafficAccountingSummary`] and real billing-cycle dates when present.
+    #[must_use]
+    pub fn resolved_stats_usage(&self) -> ResolvedUsageView {
+        self.resolve_subscription_usage_view(self.stats_target_subscription())
     }
 
     /// Calibrates `uptime_secs` from `CoreStatus::Running { started_at_unix, .. }` against `now_unix`.
@@ -709,6 +841,15 @@ impl AppState {
             let skip = src.len().saturating_sub(POPOVER_SPARKLINE_HISTORY_CAPACITY);
             src.iter().skip(skip).copied().collect()
         };
+        let popover_node_raw_bytes = if !self.connections.connections.is_empty() {
+            aggregate_connection_node_bytes(&self.connections)
+        } else {
+            Vec::new()
+        };
+        let popover_stats = StatsState {
+            usage_telemetry_by_sub: self.stats.usage_telemetry_by_sub.clone(),
+            ..StatsState::default()
+        };
         Self {
             mode: self.mode,
             settings: self.settings.clone(),
@@ -721,11 +862,18 @@ impl AppState {
             helper_service: self.helper_service,
             current_down_bps: self.current_down_bps,
             current_up_bps: self.current_up_bps,
+            current_proxy_bps: self.current_proxy_bps,
+            current_direct_bps: self.current_direct_bps,
             down_history: take_tail(&self.down_history),
             up_history: take_tail(&self.up_history),
+            proxy_history: take_tail(&self.proxy_history),
+            direct_history: take_tail(&self.direct_history),
+            traffic_accounting: self.traffic_accounting.clone(),
             proxies: self.proxies.clone(),
             exit_ip: self.exit_ip.clone(),
             exit_location: self.exit_location.clone(),
+            stats: popover_stats,
+            popover_node_raw_bytes,
             ..Self::empty_popover()
         }
     }
@@ -736,6 +884,8 @@ impl AppState {
         Self {
             down_history: VecDeque::new(),
             up_history: VecDeque::new(),
+            proxy_history: VecDeque::new(),
+            direct_history: VecDeque::new(),
             config_path_display: String::new(),
             dns_query_draft: String::new(),
             port_draft: String::new(),
@@ -975,6 +1125,134 @@ impl AppState {
         rows
     }
 
+    /// Top 5 destination hosts aggregated for "Today" (`StatsRange::Today`) with Proxy/Direct/Reject route tags.
+    #[must_use]
+    pub fn today_top_hosts(&self) -> Vec<TodayHostItem> {
+        let today = self.resolved_today_split();
+        today
+            .top_domains
+            .into_iter()
+            .take(5)
+            .map(|item| {
+                let route = classify_rank_item_route(&item);
+                TodayHostItem {
+                    host: item.name,
+                    subtitle: item.subtitle,
+                    badge: item.badge,
+                    total_bytes: item.bytes,
+                    route,
+                }
+            })
+            .collect()
+    }
+
+    /// Top 5 rule hits for "Today" ranked strictly by connection count (descending).
+    #[must_use]
+    pub fn today_top_rule_hits(&self) -> Vec<TodayRuleHitItem> {
+        let (mut items, total_connections) = if let Some(fixture) =
+            self.stats.split_by_range.get(&StatsRange::Today)
+        {
+            let rows: Vec<(String, String, u64, u64, TrafficRoute)> = fixture
+                .top_rules
+                .iter()
+                .filter(|r| r.connections > 0)
+                .map(|r| {
+                    (
+                        r.name.clone(),
+                        r.subtitle.clone(),
+                        r.connections,
+                        r.bytes,
+                        classify_rank_item_route(r),
+                    )
+                })
+                .collect();
+            let sum: u64 = rows.iter().map(|r| r.2).sum();
+            (rows, fixture.new_connections.max(sum))
+        } else {
+            // Live mode: aggregate directly across all connections so high-connection,
+            // low-byte rules are never truncated before sorting by connection count.
+            let mut by_rule: BTreeMap<String, (String, u64, u64, u64, u64, u64)> = BTreeMap::new();
+            let mut total = 0u64;
+            for conn in &self.connections.connections {
+                total = total.saturating_add(1);
+                let rule_key = if conn.rule_payload.is_empty() {
+                    if conn.rule.is_empty() {
+                        "MATCH".to_string()
+                    } else {
+                        conn.rule.clone()
+                    }
+                } else {
+                    format!("{},{}", conn.rule, conn.rule_payload)
+                };
+                let policy = conn
+                    .chains
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "DIRECT".into());
+                let bytes = conn.upload.saturating_add(conn.download);
+                let (cat, _) = classify_chains(&conn.chains);
+                let entry = by_rule
+                    .entry(rule_key)
+                    .or_insert_with(|| (policy, 0, 0, 0, 0, 0));
+                entry.1 = entry.1.saturating_add(1);
+                entry.2 = entry.2.saturating_add(bytes);
+                match cat {
+                    TrafficCategory::Proxy => entry.3 = entry.3.saturating_add(bytes),
+                    TrafficCategory::Direct => entry.4 = entry.4.saturating_add(bytes),
+                    TrafficCategory::Reject => entry.5 = entry.5.saturating_add(1),
+                    TrafficCategory::Unattributed => {}
+                }
+            }
+            let rows: Vec<(String, String, u64, u64, TrafficRoute)> = by_rule
+                .into_iter()
+                .map(
+                    |(rule_text, (policy, conns, bytes, proxy_b, direct_b, blocked))| {
+                        let route = if blocked > 0 && proxy_b == 0 && direct_b == 0 {
+                            TrafficRoute::Reject
+                        } else if direct_b > proxy_b
+                            || (direct_b == 0
+                                && proxy_b == 0
+                                && policy.eq_ignore_ascii_case("DIRECT"))
+                        {
+                            TrafficRoute::Direct
+                        } else if policy.eq_ignore_ascii_case("REJECT") {
+                            TrafficRoute::Reject
+                        } else {
+                            TrafficRoute::Proxy
+                        };
+                        (rule_text, policy, conns, bytes, route)
+                    },
+                )
+                .collect();
+            (rows, total)
+        };
+
+        if total_connections == 0 || items.is_empty() {
+            return Vec::new();
+        }
+        items.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        items
+            .into_iter()
+            .take(5)
+            .map(|(rule_text, policy, connections, _bytes, route)| {
+                let pct = ((connections as f64 / total_connections as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                TodayRuleHitItem {
+                    rule_text,
+                    policy,
+                    connections,
+                    pct,
+                    route,
+                }
+            })
+            .collect()
+    }
+
     /// Counts `(tcp, udp)` active connections.
     #[must_use]
     pub fn tcp_udp_counts(&self) -> (usize, usize) {
@@ -1059,18 +1337,30 @@ impl AppState {
         };
         let mut down_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
         let mut up_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
+        let mut proxy_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
+        let mut direct_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
         let mut base = 9.0e6_f64;
         for _ in 0..TRAFFIC_HISTORY_CAPACITY {
             base = (base + (next_f() - 0.48) * 3.0e6).clamp(2.5e6, 16.5e6);
             let d = (base * (0.8 + next_f() * 0.4)) as u64;
             let u = (base * 0.08 * (0.6 + next_f() * 0.8)) as u64;
+            let total = d.saturating_add(u);
+            let proxy_share = 0.66 + next_f() * 0.16;
+            let p_bps = (total as f64 * proxy_share).round() as u64;
+            let dir_bps = total.saturating_sub(p_bps);
             down_hist.push_back(d);
             up_hist.push_back(u);
+            proxy_hist.push_back(p_bps);
+            direct_hist.push_back(dir_bps);
         }
         state.current_down_bps = *down_hist.back().unwrap_or(&13_002_342);
         state.current_up_bps = *up_hist.back().unwrap_or(&966_656);
+        state.current_proxy_bps = *proxy_hist.back().unwrap_or(&10_240_000);
+        state.current_direct_bps = *direct_hist.back().unwrap_or(&3_728_998);
         state.down_history = down_hist;
         state.up_history = up_hist;
+        state.proxy_history = proxy_hist;
+        state.direct_history = direct_hist;
 
         // Nodes and strategy groups
         let node_defs: &[(&str, &str, Option<u16>, bool)] = &[
@@ -1630,6 +1920,24 @@ impl AppState {
     }
 }
 
+fn classify_rank_item_route(item: &crate::stats::SplitRankItem) -> TrafficRoute {
+    if item.blocked_count > 0 && item.proxy_bytes == 0 && item.direct_bytes == 0 {
+        return TrafficRoute::Reject;
+    }
+    if item.subtitle.eq_ignore_ascii_case("REJECT") || item.name.eq_ignore_ascii_case("REJECT") {
+        return TrafficRoute::Reject;
+    }
+    if item.direct_bytes > item.proxy_bytes
+        || (item.direct_bytes == 0
+            && item.proxy_bytes == 0
+            && (item.subtitle.eq_ignore_ascii_case("DIRECT")
+                || item.name.eq_ignore_ascii_case("DIRECT")))
+    {
+        return TrafficRoute::Direct;
+    }
+    TrafficRoute::Proxy
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2113,5 +2421,168 @@ mod tests {
             state.traffic_accounting, summary,
             "persisted traffic accounting summary must survive window close/reopen"
         );
+    }
+
+    #[test]
+    fn unified_subscription_usage_resolution_matches_across_active_stats_and_popover_snapshot() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
+
+        // 1. ProviderData subscription (nebula)
+        state.settings.active_subscription_id = Some("nebula".into());
+        state.stats.selected_subscription_id = Some("nebula".into());
+        let active_usage = state.resolved_active_subscription_usage();
+        let stats_usage = state.resolved_stats_usage();
+        let sub_usage = state.resolve_subscription_usage_view(
+            state
+                .settings
+                .subscriptions
+                .iter()
+                .find(|s| s.id == "nebula"),
+        );
+        let popover_usage = state
+            .popover_snapshot()
+            .resolved_active_subscription_usage();
+        assert_eq!(active_usage.used_bytes, stats_usage.used_bytes);
+        assert_eq!(active_usage.quota_bytes, stats_usage.quota_bytes);
+        assert_eq!(active_usage.source_state, stats_usage.source_state);
+        assert_eq!(active_usage, sub_usage);
+        assert_eq!(popover_usage.used_bytes, active_usage.used_bytes);
+        assert_eq!(popover_usage.quota_bytes, active_usage.quota_bytes);
+        assert_eq!(popover_usage.source_state, active_usage.source_state);
+
+        // 2. LocalEstimate subscription (backup-local) via fixture telemetry
+        state.settings.active_subscription_id = Some("backup-local".into());
+        state.stats.selected_subscription_id = Some("backup-local".into());
+        let active_est = state.resolved_active_subscription_usage();
+        let stats_est = state.resolved_stats_usage();
+        let popover_est = state
+            .popover_snapshot()
+            .resolved_active_subscription_usage();
+        assert_eq!(
+            active_est.source_state,
+            crate::stats::UsageSourceState::LocalEstimate
+        );
+        assert!(active_est.used_bytes > 0);
+        assert_eq!(active_est.used_bytes, stats_est.used_bytes);
+        assert_eq!(active_est.quota_bytes, stats_est.quota_bytes);
+        assert_eq!(popover_est.used_bytes, active_est.used_bytes);
+        assert_eq!(popover_est.quota_bytes, active_est.quota_bytes);
+        assert_eq!(popover_est.source_state, active_est.source_state);
+
+        // 3. Live connections with 2x multiplier node & no fixture telemetry: popover_snapshot
+        // must still produce bit-for-bit identical weighted local estimate without keeping connections.
+        state.stats.usage_telemetry_by_sub.clear();
+        state.connections.connections = vec![ConnectionEntry {
+            id: "live-2x".into(),
+            upload: 200_000_000,
+            download: 800_000_000,
+            chains: vec!["香港 01 · 2x".into(), "节点选择".into()],
+            ..ConnectionEntry::default()
+        }];
+        let live_main = state.resolved_active_subscription_usage();
+        let snap = state.popover_snapshot();
+        assert!(snap.connections.connections.is_empty());
+        assert_eq!(snap.connections.connections.capacity(), 0);
+        let live_popover = snap.resolved_active_subscription_usage();
+        assert_eq!(live_main.used_bytes, 2_000_000_000);
+        assert_eq!(live_popover.used_bytes, live_main.used_bytes);
+        assert_eq!(live_popover.quota_bytes, live_main.quota_bytes);
+        assert_eq!(live_popover.source_state, live_main.source_state);
+    }
+
+    #[test]
+    fn live_traffic_event_conserves_total_across_proxy_and_direct_series() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
+        state.apply_event(BackendEvent::Traffic(TrafficSample {
+            down: 8_000_000,
+            up: 2_000_000,
+            down_total: state.session_down_bytes,
+            up_total: state.session_up_bytes,
+        }));
+        assert_eq!(
+            state
+                .current_proxy_bps
+                .saturating_add(state.current_direct_bps),
+            10_000_000,
+            "proxy_bps + direct_bps must conserve total throughput"
+        );
+        assert!(state.current_proxy_bps > 0);
+        assert!(state.current_direct_bps > 0);
+        assert_eq!(state.proxy_history.back(), Some(&state.current_proxy_bps));
+        assert_eq!(state.direct_history.back(), Some(&state.current_direct_bps));
+
+        // Direct mode sends 100% of throughput to direct_bps.
+        state.mode = OutboundMode::Direct;
+        state.apply_event(BackendEvent::Traffic(TrafficSample {
+            down: 4_000_000,
+            up: 500_000,
+            down_total: state.session_down_bytes,
+            up_total: state.session_up_bytes,
+        }));
+        assert_eq!(state.current_proxy_bps, 0);
+        assert_eq!(state.current_direct_bps, 4_500_000);
+    }
+
+    #[test]
+    fn today_top_hosts_carry_route_tags_and_today_rule_hits_rank_by_connection_count() {
+        let state = AppState::demo_fixture(ThemePreference::Dark, false);
+        let hosts = state.today_top_hosts();
+        assert_eq!(hosts.len(), 5);
+        assert_eq!(hosts[0].host, "api.anthropic.com");
+        assert_eq!(hosts[0].route, TrafficRoute::Proxy);
+        assert!(
+            hosts
+                .iter()
+                .any(|h| h.host == "www.bilibili.com" && h.route == TrafficRoute::Direct)
+        );
+        assert!(
+            hosts
+                .iter()
+                .any(|h| h.host == "doubleclick.net" && h.route == TrafficRoute::Reject)
+        );
+
+        let rules = state.today_top_rule_hits();
+        assert_eq!(rules.len(), 5);
+        for pair in rules.windows(2) {
+            assert!(
+                pair[0].connections >= pair[1].connections,
+                "today rule hits must be sorted by connection count descending: {rules:?}"
+            );
+        }
+        assert_eq!(rules[0].rule_text, "GEOSITE,geolocation-!cn");
+        assert_eq!(rules[0].connections, 1_310);
+
+        // Live mode: a rule with many small connections must outrank a rule with 1 huge connection.
+        let mut live = AppState::default();
+        let mut conns = Vec::new();
+        conns.push(ConnectionEntry {
+            id: "big".into(),
+            download: 500_000_000,
+            rule: "GEOSITE".into(),
+            rule_payload: "youtube".into(),
+            chains: vec!["东京 03".into(), "节点选择".into()],
+            ..ConnectionEntry::default()
+        });
+        for i in 0..4 {
+            conns.push(ConnectionEntry {
+                id: format!("cn-{i}"),
+                download: 1_024,
+                rule: "GEOIP".into(),
+                rule_payload: "CN".into(),
+                chains: vec!["DIRECT".into()],
+                ..ConnectionEntry::default()
+            });
+        }
+        live.connections.connections = conns;
+        let live_rules = live.today_top_rule_hits();
+        assert_eq!(live_rules.len(), 2);
+        assert_eq!(live_rules[0].rule_text, "GEOIP,CN");
+        assert_eq!(live_rules[0].connections, 4);
+        assert_eq!(live_rules[0].pct, 80);
+        assert_eq!(live_rules[0].route, TrafficRoute::Direct);
+        assert_eq!(live_rules[1].rule_text, "GEOSITE,youtube");
+        assert_eq!(live_rules[1].connections, 1);
+        assert_eq!(live_rules[1].pct, 20);
+        assert_eq!(live_rules[1].route, TrafficRoute::Proxy);
     }
 }

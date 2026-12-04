@@ -762,6 +762,23 @@ pub struct ResolvedUsageView {
     pub alert_level: UsageAlertLevel,
 }
 
+/// Aggregates per-leaf-node raw proxy byte totals from an active [`ConnectionsSnapshot`].
+#[must_use]
+pub fn aggregate_connection_node_bytes(connections: &ConnectionsSnapshot) -> Vec<(String, u64)> {
+    let mut by_node: BTreeMap<String, u64> = BTreeMap::new();
+    for c in &connections.connections {
+        let (cat, leaf) = classify_chains(&c.chains);
+        if cat == TrafficCategory::Proxy
+            && let Some(node) = leaf
+        {
+            let bytes = c.upload.saturating_add(c.download);
+            let entry = by_node.entry(node.to_string()).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
+    }
+    by_node.into_iter().collect()
+}
+
 /// Resolves the subscription usage view model from subscription metadata, config, optional demo
 /// telemetry, and live backend [`TrafficAccountingSummary`] / [`ConnectionsSnapshot`].
 #[must_use]
@@ -771,6 +788,21 @@ pub fn resolve_usage_view(
     telemetry: Option<&UsageCycleTelemetry>,
     accounting: Option<&TrafficAccountingSummary>,
     connections: Option<&ConnectionsSnapshot>,
+) -> ResolvedUsageView {
+    let conn_nodes = connections.map(aggregate_connection_node_bytes);
+    resolve_usage_view_with_node_bytes(sub, cfg, telemetry, accounting, conn_nodes.as_deref())
+}
+
+/// Resolves the subscription usage view model using pre-aggregated per-node raw proxy bytes
+/// (allowing lightweight surfaces such as the menu bar popover snapshot to preserve exact
+/// multiplier-weighted parity without cloning full connection tables).
+#[must_use]
+pub fn resolve_usage_view_with_node_bytes(
+    sub: Option<&SubscriptionMeta>,
+    cfg: &StatsUsageConfig,
+    telemetry: Option<&UsageCycleTelemetry>,
+    accounting: Option<&TrafficAccountingSummary>,
+    fallback_node_raw_bytes: Option<&[(String, u64)]>,
 ) -> ResolvedUsageView {
     let sub_id = sub.map(|s| s.id.clone()).unwrap_or_default();
     let sub_name = sub
@@ -835,24 +867,13 @@ pub fn resolve_usage_view(
             (c_key, total_d, elapsed_d, rem_d, Vec::new(), 0u64)
         };
 
-    // Per-node breakdown: prefer fixture telemetry when provided, else aggregate active proxy nodes.
+    // Per-node breakdown: prefer fixture telemetry when provided, else use pre-aggregated active proxy nodes.
     let raw_nodes: Vec<(String, u64)> = if let Some(tel) = telemetry
         && !tel.node_raw_bytes.is_empty()
     {
         tel.node_raw_bytes.clone()
-    } else if let Some(conns) = connections {
-        let mut by_node: BTreeMap<String, u64> = BTreeMap::new();
-        for c in &conns.connections {
-            let (cat, leaf) = classify_chains(&c.chains);
-            if cat == TrafficCategory::Proxy
-                && let Some(node) = leaf
-            {
-                let bytes = c.upload.saturating_add(c.download);
-                let entry = by_node.entry(node.to_string()).or_insert(0);
-                *entry = entry.saturating_add(bytes);
-            }
-        }
-        by_node.into_iter().collect()
+    } else if let Some(nodes) = fallback_node_raw_bytes {
+        nodes.to_vec()
     } else {
         Vec::new()
     };

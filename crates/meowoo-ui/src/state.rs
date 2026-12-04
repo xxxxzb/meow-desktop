@@ -296,6 +296,8 @@ impl UiState {
         if !was_hibernating && now_hibernating {
             self.app.current_down_bps = 0;
             self.app.current_up_bps = 0;
+            self.app.current_proxy_bps = 0;
+            self.app.current_direct_bps = 0;
             native_tray::sync(&self.app, false);
         }
         self.report_visibility();

@@ -53,7 +53,364 @@ pub(crate) fn traffic_chart_build_count() -> usize {
     TRAFFIC_CHART_BUILDS.with(Cell::get)
 }
 
+/// Full 176pt Overview real-time traffic chart (Proxy base + Direct stacked area + grid + axis labels).
+pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: Palette) -> El {
+    #[cfg(test)]
+    TRAFFIC_CHART_BUILDS.with(|c| c.set(c.get() + 1));
+
+    let (shape, nice_step) = build_proxy_direct_stacked_shape(proxy, direct, p);
+
+    let axis_labels: Vec<El> = (0..=3)
+        .rev()
+        .map(|k| {
+            let label = if k == 0 {
+                "0".into()
+            } else {
+                let (v, u) = format_rate((nice_step * k as f64) as u64);
+                let short_u = match u {
+                    "MB/s" => "M",
+                    "KB/s" => "K",
+                    _ => "B",
+                };
+                format!("{v}{short_u}")
+            };
+            text(label).font(mono(10.0, 400.0)).color(p.ink3)
+        })
+        .collect();
+
+    row()
+        .w_full()
+        .h(176.0)
+        .gap(8.0)
+        .items_stretch()
+        .instant_changes()
+        .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
+        .child(
+            col()
+                .w(42.0)
+                .h_full()
+                .py(6.0)
+                .justify_between()
+                .items_end()
+                .children(axis_labels),
+        )
+}
+
+fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: Palette) -> (Shape, f64) {
+    let n = proxy.len().max(direct.len()).max(2);
+    let max_val = (0..n)
+        .map(|i| {
+            proxy
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(direct.get(i).copied().unwrap_or(0))
+        })
+        .max()
+        .unwrap_or(0)
+        .max(1024);
+
+    let raw_step = (max_val as f64 * 1.15) / 3.0;
+    let mag = 10f64.powf(raw_step.log10().floor());
+    let nice_step = (raw_step / mag).ceil() * mag;
+    let top = (nice_step * 3.0).max(3.0);
+
+    let vb_w = 640.0_f32;
+    let vb_h = 176.0_f32;
+    let pad_top = 12.0_f32;
+    let pad_bot = 8.0_f32;
+    let plot_h = vb_h - pad_top - pad_bot;
+    let baseline = vb_h - pad_bot;
+
+    let px = |i: usize| -> f32 { (i as f32 / (n - 1) as f32) * vb_w };
+    let py = |v: u64| -> f32 {
+        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
+        baseline - ratio * plot_h
+    };
+
+    let proxy_pts: Vec<[f32; 2]> = (0..n)
+        .map(|i| [px(i), py(proxy.get(i).copied().unwrap_or(0))])
+        .collect();
+    let total_pts: Vec<[f32; 2]> = (0..n)
+        .map(|i| {
+            let sum = proxy
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(direct.get(i).copied().unwrap_or(0));
+            [px(i), py(sum)]
+        })
+        .collect();
+
+    let mut shape = Shape::new().view_box(vb_w, vb_h);
+
+    // Horizontal reference lines (0, 1/3, 2/3, 3/3)
+    for k in 0..=3 {
+        let y = py((nice_step * k as f64) as u64);
+        let c = if k == 0 { p.line2 } else { p.line };
+        shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
+    }
+
+    let steps = adaptive_steps_per_seg(n, OVERVIEW_STROKE_TARGET_PTS);
+    let mut curve_proxy = sample_smooth_pts(&proxy_pts, steps);
+    let mut curve_total = sample_smooth_pts(&total_pts, steps);
+    for (p_pt, t_pt) in curve_proxy.iter_mut().zip(curve_total.iter_mut()) {
+        p_pt[1] = p_pt[1].clamp(pad_top, baseline);
+        // Prevent spline overshoot from dipping the stacked total curve below the proxy curve.
+        t_pt[1] = t_pt[1].clamp(pad_top, p_pt[1]);
+    }
+
+    // Simplify proxy base curve for bounded multi-slice fade fills, and build an x-aligned
+    // paired polyline (<= OVERVIEW_FILL_MAX_PTS) for the upper stacked Direct band.
+    let fill_proxy = simplify_fill_curve(
+        &curve_proxy,
+        OVERVIEW_FILL_RDP_EPSILON,
+        OVERVIEW_FILL_MAX_PTS,
+    );
+    let (band_total, band_proxy) =
+        simplify_paired_curves(&curve_total, &curve_proxy, OVERVIEW_FILL_MAX_PTS);
+
+    // 1. Upper stacked layer (Direct): translucent band strictly between `total` and `proxy`.
+    let direct_fill = p.up.alpha(if p.dark { 0.24 } else { 0.26 });
+    shape = push_stacked_band_fills(shape, &band_total, &band_proxy, direct_fill);
+
+    // 2. Base layer (Proxy): smooth vertical fade (or 3-stop pastel sweep) down to baseline.
+    let y_min = fill_proxy.iter().map(|pt| pt[1]).fold(baseline, f32::min);
+    if p.multi_pastel {
+        shape = fill_tri_gradient_area(
+            shape,
+            &fill_proxy,
+            vb_w,
+            y_min,
+            baseline,
+            p.chart_stops,
+            OVERVIEW_MULTI_COLS,
+            OVERVIEW_MULTI_V_SLICES,
+            if p.dark { 0.026 } else { 0.029 },
+        );
+        shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
+        shape = stroke_tri_gradient_curve(
+            shape,
+            &curve_proxy,
+            vb_w,
+            1.9,
+            p.chart_stops,
+            TRI_STROKE_BUCKETS,
+        );
+    } else {
+        let slice_alpha = if p.dark { 0.012 } else { 0.020 };
+        let fill_color = p.accent_fill.alpha(slice_alpha);
+        for s in 1..=OVERVIEW_SINGLE_V_SLICES {
+            let t = s as f32 / OVERVIEW_SINGLE_V_SLICES as f32;
+            let y_cut = y_min + t * (baseline - y_min);
+            shape = push_fade_band_fills(shape, &fill_proxy, y_cut, fill_color);
+        }
+        shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
+        shape = shape.stroke_with(curve_proxy, false, 1.85, LineCap::Round, p.accent_fill);
+    }
+
+    // 3. Active endpoint markers + vertical hairline.
+    if let (Some(&last_p), Some(&last_t)) = (proxy_pts.last(), total_pts.last()) {
+        let (dot_core, dot_halo, hairline) = if p.multi_pastel {
+            let end_c = p.chart_stops[2];
+            (end_c, end_c.alpha(0.24), end_c.alpha(0.35))
+        } else {
+            (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35))
+        };
+        let top_y = last_t[1].min(last_p[1]);
+        shape = shape.line(
+            [last_p[0], top_y],
+            [last_p[0], baseline],
+            1.0,
+            LineCap::Butt,
+            hairline,
+        );
+        if (last_p[1] - last_t[1]) >= 2.0 {
+            shape = shape.fill(circle_poly(last_t, 2.8, 12), p.up);
+        }
+        shape = shape
+            .fill(circle_poly(last_p, 6.2, 16), dot_halo)
+            .fill(circle_poly(last_p, 3.2, 16), dot_core);
+    }
+
+    (shape, nice_step)
+}
+
+/// Samples a matched `(upper, lower)` curve pair down to at most `max_pts` aligned vertices,
+/// preserving endpoints so stacked area polygons stay strictly simple and bounded.
+fn simplify_paired_curves(
+    upper: &[[f32; 2]],
+    lower: &[[f32; 2]],
+    max_pts: usize,
+) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+    let len = upper.len().min(lower.len());
+    if len <= max_pts || max_pts < 2 {
+        return (upper[..len].to_vec(), lower[..len].to_vec());
+    }
+    let last_idx = len - 1;
+    let mut u_out = Vec::with_capacity(max_pts);
+    let mut l_out = Vec::with_capacity(max_pts);
+    for i in 0..max_pts {
+        let idx = (i * last_idx) / (max_pts - 1);
+        u_out.push(upper[idx]);
+        l_out.push(lower[idx]);
+    }
+    (u_out, l_out)
+}
+
+/// Emits strictly simple closed polygons for contiguous regions where `lower[i][1] - upper[i][1]`
+/// exceeds `MIN_BAND_HEIGHT`, avoiding self-touching pinch vertices in ear-clipping triangulation.
+fn push_stacked_band_fills(
+    mut shape: Shape,
+    upper: &[[f32; 2]],
+    lower: &[[f32; 2]],
+    color: Color,
+) -> Shape {
+    let len = upper.len().min(lower.len());
+    if len < 2 {
+        return shape;
+    }
+
+    let mut run_start: Option<usize> = None;
+    for i in 0..len {
+        let gap = lower[i][1] - upper[i][1];
+        let active = gap >= MIN_BAND_HEIGHT;
+        match (run_start, active) {
+            (None, true) => run_start = Some(i),
+            (Some(start), false) => {
+                shape = emit_stacked_run(shape, upper, lower, start, i - 1, color);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        shape = emit_stacked_run(shape, upper, lower, start, len - 1, color);
+    }
+    shape
+}
+
+fn emit_stacked_run(
+    shape: Shape,
+    upper: &[[f32; 2]],
+    lower: &[[f32; 2]],
+    start: usize,
+    end: usize,
+    color: Color,
+) -> Shape {
+    let lo = start.saturating_sub(1);
+    let hi = (end + 1).min(upper.len().min(lower.len()) - 1);
+    if hi <= lo {
+        return shape;
+    }
+    let mut poly = Vec::with_capacity((hi - lo + 1) * 2);
+    for pt in &upper[lo..=hi] {
+        poly.push(*pt);
+    }
+    for idx in (lo..=hi).rev() {
+        let pt = lower[idx];
+        // Skip duplicate pinch vertex if `upper` and `lower` meet at the run boundary.
+        if poly
+            .last()
+            .is_some_and(|&prev| (prev[0] - pt[0]).abs() < 1e-3 && (prev[1] - pt[1]).abs() < 1e-3)
+        {
+            continue;
+        }
+        if idx == lo
+            && poly.first().is_some_and(|&first| {
+                (first[0] - pt[0]).abs() < 1e-3 && (first[1] - pt[1]).abs() < 1e-3
+            })
+        {
+            continue;
+        }
+        poly.push(pt);
+    }
+    if poly.len() >= 3 {
+        shape.fill(poly, color)
+    } else {
+        shape
+    }
+}
+
+/// Compact 84pt Rune vector usage ring used on the Overview Subscription Usage card.
+pub fn usage_ring_chart(
+    usage_pct: Option<f64>,
+    ring_color: Color,
+    center_label: String,
+    sub_label: &str,
+    p: Palette,
+) -> El {
+    let size = 84.0_f32;
+    let center = [size * 0.5, size * 0.5];
+    let outer_r = 38.0_f32;
+    let inner_r = 28.5_f32;
+
+    let mut shape = Shape::new().view_box(size, size);
+    shape = shape
+        .fill(
+            annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 28),
+            p.bar_track,
+        )
+        .fill(
+            annular_arc_poly(
+                center,
+                inner_r,
+                outer_r,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                28,
+            ),
+            p.bar_track,
+        );
+
+    if let Some(pct) = usage_pct {
+        let ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        if ratio >= 0.995 {
+            shape = shape
+                .fill(
+                    annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 32),
+                    ring_color,
+                )
+                .fill(
+                    annular_arc_poly(
+                        center,
+                        inner_r,
+                        outer_r,
+                        std::f32::consts::PI,
+                        std::f32::consts::TAU,
+                        32,
+                    ),
+                    ring_color,
+                );
+        } else if ratio > 0.005 {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = ratio * std::f32::consts::TAU;
+            let steps = ((ratio * 64.0).ceil() as usize).max(6);
+            shape = shape.fill(
+                annular_arc_poly(center, inner_r, outer_r, start, start + sweep, steps),
+                ring_color,
+            );
+        }
+    }
+
+    el().key("ov-usage-ring")
+        .size(size, size)
+        .child(canvas(shape).size(size, size))
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    col()
+                        .items_center()
+                        .gap(1.0)
+                        .child(text(center_label).font(mono(15.0, 600.0)).color(p.ink))
+                        .child(text(sub_label).font(sans(9.5, 400.0)).color(p.ink3)),
+                ),
+        )
+}
+
 /// Full 176pt Overview real-time traffic chart (download curve + translucent area + upload curve + grid + axis labels).
+#[allow(dead_code)]
 pub fn traffic_chart(down: &[u64], up: &[u64], p: Palette) -> El {
     #[cfg(test)]
     TRAFFIC_CHART_BUILDS.with(|c| c.set(c.get() + 1));

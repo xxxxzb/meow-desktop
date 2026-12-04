@@ -3874,13 +3874,14 @@ fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
     for theme in [ThemePreference::Dark, ThemePreference::Light] {
         let dark = theme == ThemePreference::Dark;
 
-        // 1. Overview: traffic card + equal-height 3-card bottom row (both populated & asymmetric empty).
+        // 1. Overview: traffic card + equal-height Row 2 (exit + usage) & Row 3 (hosts + rule hits).
         for empty_connections in [false, true] {
             let label = format!("overview-{theme:?}-emptyconn-{empty_connections}");
             let mut app = AppState::demo_fixture(theme, false);
             app.page = Page::Overview;
             if empty_connections {
                 app.connections.connections.clear();
+                app.stats.split_by_range.clear();
             }
             let mut rt = Runtime::new(
                 UiState::new(app, None),
@@ -3892,13 +3893,15 @@ fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
 
             let (traffic, _) = assert_card_bounds_invariant(&rt, "ov-traffic-card", &label);
             let (exit, _) = assert_card_bounds_invariant(&rt, "ov-exit-card", &label);
-            let (hits, _) = assert_card_bounds_invariant(&rt, "ov-rule-hits-card", &label);
+            let (usage, _) = assert_card_bounds_invariant(&rt, "ov-usage-card", &label);
             let (hosts, _) = assert_card_bounds_invariant(&rt, "ov-top-hosts-card", &label);
+            let (hits, _) = assert_card_bounds_invariant(&rt, "ov-rule-hits-card", &label);
             for (k, r) in [
                 ("ov-traffic-card", traffic),
                 ("ov-exit-card", exit),
-                ("ov-rule-hits-card", hits),
+                ("ov-usage-card", usage),
                 ("ov-top-hosts-card", hosts),
+                ("ov-rule-hits-card", hits),
             ] {
                 assert!(
                     r[0] + r[2] <= max_right,
@@ -3907,11 +3910,16 @@ fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                 );
             }
             assert!(
-                (exit[3] - hits[3]).abs() <= 0.5 && (exit[3] - hosts[3]).abs() <= 0.5,
-                "{label}: overview bottom 3 cards must remain equal height (exit={}, hits={}, hosts={})",
+                (exit[3] - usage[3]).abs() <= 0.5,
+                "{label}: overview Row 2 cards must remain equal height (exit={}, usage={})",
                 exit[3],
-                hits[3],
-                hosts[3]
+                usage[3]
+            );
+            assert!(
+                (hosts[3] - hits[3]).abs() <= 0.5,
+                "{label}: overview Row 3 cards must remain equal height (hosts={}, hits={})",
+                hosts[3],
+                hits[3]
             );
         }
 
@@ -5809,7 +5817,7 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
         // Decoupling proof: high-frequency rate text & non-history updates must hit rune::memo
         // and perform ZERO traffic_chart rebuilds.
         crate::chart::reset_traffic_chart_build_count();
-        for (down_bps, up_bps) in [
+        for (proxy_bps, direct_bps) in [
             (8_u64, 4_u64),
             (42, 18),
             (966_656, 65_536),
@@ -5817,15 +5825,15 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
             (134_637_158, 10_328_474),
         ] {
             rt.update(|s, _| {
-                s.app.current_down_bps = down_bps;
-                s.app.current_up_bps = up_bps;
+                s.app.current_proxy_bps = proxy_bps;
+                s.app.current_direct_bps = direct_bps;
                 s.app.uptime_secs = s.app.uptime_secs.saturating_add(1);
-                s.app.session_down_bytes = s.app.session_down_bytes.saturating_add(down_bps);
+                s.app.session_down_bytes = s.app.session_down_bytes.saturating_add(proxy_bps);
             });
             let active = rt.frame(1.0 / 60.0);
             assert!(
                 !active,
-                "{size_label}: rate text change ({down_bps} / {up_bps}) must land instantly with 0 spring frames"
+                "{size_label}: rate text change ({proxy_bps} / {direct_bps}) must land instantly with 0 spring frames"
             );
         }
         assert_eq!(
@@ -5871,7 +5879,7 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
             "{size_label}: switching back to 5m should rebuild chart exactly once (even while seg indicator animates)"
         );
 
-        // Measure upload column anchor & unit gaps across full BackendEvent::Traffic B/s <-> KB/s <-> MB/s jumps.
+        // Measure direct column anchor & unit gaps across full BackendEvent::Traffic B/s <-> KB/s <-> MB/s jumps.
         let find_rect = |rt: &Runtime<UiState>, key: &str| -> [f32; 4] {
             rt.elements()
                 .into_iter()
@@ -5880,20 +5888,20 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
                 .rect
         };
         let card_rect = find_rect(&rt, "ov-traffic-card");
-        let baseline_up_x = find_rect(&rt, "ov-up-col")[0];
+        let baseline_direct_x = find_rect(&rt, "ov-direct-col")[0];
 
-        let samples: &[(u64, u64, &str, &str)] = &[
-            (8, 5, "B/s", "B/s"),
-            (42, 512, "B/s", "B/s"),
-            (966_656, 65_536, "KB/s", "KB/s"),
-            (13_002_342, 840_704, "MB/s", "KB/s"),
-            (134_637_158, 10_328_474, "MB/s", "MB/s"),
-            (1_048_471_142, 1_048_471_142, "MB/s", "MB/s"),
-            (655_360, 49_152, "KB/s", "KB/s"),
-            (3_586_130, 319_488, "MB/s", "KB/s"),
+        let samples: &[(u64, u64)] = &[
+            (8, 5),
+            (42, 512),
+            (966_656, 65_536),
+            (13_002_342, 840_704),
+            (134_637_158, 10_328_474),
+            (900_000_000, 120_000_000),
+            (655_360, 49_152),
+            (3_586_130, 319_488),
         ];
 
-        for &(down_bps, up_bps, expect_d_unit, expect_u_unit) in samples {
+        for &(down_bps, up_bps) in samples {
             rt.update(|s, _| {
                 s.app
                     .apply_event(BackendEvent::Traffic(meowoo_model::TrafficSample {
@@ -5910,30 +5918,30 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
                 "{size_label}: Traffic sample ({down_bps}/{up_bps}) must land without triggering layout springs"
             );
 
-            let d_num = find_rect(&rt, "ov-down-num");
-            let d_unit = find_rect(&rt, "ov-down-unit");
-            let u_col = find_rect(&rt, "ov-up-col");
-            let u_num = find_rect(&rt, "ov-up-num");
-            let u_unit = find_rect(&rt, "ov-up-unit");
+            let p_num = find_rect(&rt, "ov-proxy-num");
+            let p_unit = find_rect(&rt, "ov-proxy-unit");
+            let d_col = find_rect(&rt, "ov-direct-col");
+            let d_num = find_rect(&rt, "ov-direct-num");
+            let d_unit = find_rect(&rt, "ov-direct-unit");
 
+            let p_gap = p_unit[0] - (p_num[0] + p_num[2]);
             let d_gap = d_unit[0] - (d_num[0] + d_num[2]);
-            let u_gap = u_unit[0] - (u_num[0] + u_num[2]);
+            assert!(
+                (p_gap - 6.0).abs() <= 1.2,
+                "{size_label} ({down_bps}): proxy num->unit gap drifted to {p_gap:.2}pt (num={p_num:?}, unit={p_unit:?})"
+            );
             assert!(
                 (d_gap - 6.0).abs() <= 1.2,
-                "{size_label} ({down_bps} -> {expect_d_unit}): download num->unit gap drifted to {d_gap:.2}pt (num={d_num:?}, unit={d_unit:?})"
+                "{size_label} ({up_bps}): direct num->unit gap drifted to {d_gap:.2}pt (num={d_num:?}, unit={d_unit:?})"
             );
             assert!(
-                (u_gap - 6.0).abs() <= 1.2,
-                "{size_label} ({up_bps} -> {expect_u_unit}): upload num->unit gap drifted to {u_gap:.2}pt (num={u_num:?}, unit={u_unit:?})"
+                (d_col[0] - baseline_direct_x).abs() <= 0.5,
+                "{size_label} ({down_bps}/{up_bps}): direct column jumped horizontally from {baseline_direct_x:.2} to {:.2}",
+                d_col[0]
             );
             assert!(
-                (u_col[0] - baseline_up_x).abs() <= 0.5,
-                "{size_label} ({down_bps}/{up_bps}): upload column jumped horizontally from {baseline_up_x:.2} to {:.2}",
-                u_col[0]
-            );
-            assert!(
-                u_unit[0] + u_unit[2] <= card_rect[0] + card_rect[2] - 292.0,
-                "{size_label} ({down_bps}/{up_bps}): upload rate ({u_unit:?}) overflowed into right stats column (card={card_rect:?})"
+                d_unit[0] + d_unit[2] <= card_rect[0] + card_rect[2] - 292.0,
+                "{size_label} ({down_bps}/{up_bps}): direct rate ({d_unit:?}) overflowed into right stats column (card={card_rect:?})"
             );
         }
     }
@@ -6536,4 +6544,265 @@ fn stats_modal_pinned_target_aborts_cleanly_if_subscription_deleted_in_backgroun
         "deleting pinned modal target must never corrupt another subscription"
     );
     assert!(cmd_rx.try_recv().is_err());
+}
+
+#[test]
+fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
+    for theme in [ThemePreference::Dark, ThemePreference::Light] {
+        for (size_label, size) in [("1280x820", (1280.0, 820.0)), ("960x640", (960.0, 640.0))] {
+            let label = format!("ov-redesign-{theme:?}-{size_label}");
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Overview;
+            app.settings.active_subscription_id = Some("backup-local".into());
+
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                size,
+                Env::new(theme == ThemePreference::Dark, 2.0),
+            );
+            rt.frame(0.0);
+
+            for key in [
+                "ov-traffic-card",
+                "ov-proxy-col",
+                "ov-direct-col",
+                "ov-traffic-chart",
+                "ov-today-cell",
+                "ov-today-total",
+                "ov-today-ratio-bar",
+                "ov-today-proxy",
+                "ov-today-direct",
+                "ov-conn-cell",
+                "ov-mem-cell",
+                "ov-mid-row",
+                "ov-exit-card",
+                "ov-usage-card",
+                "ov-usage-ring",
+                "ov-usage-source-badge",
+                "ov-usage-go-stats",
+                "ov-usage-amount",
+                "ov-bottom-row",
+                "ov-top-hosts-card",
+                "ov-host-row-0",
+                "ov-host-route-0",
+                "ov-rule-hits-card",
+                "ov-rule-row-0",
+            ] {
+                assert!(
+                    rt.find(key).is_some(),
+                    "{label}: expected redesigned overview key '{key}' to be present"
+                );
+            }
+
+            // LocalEstimate badge must appear on Overview usage card when active sub uses local estimation.
+            assert_eq!(
+                texts_under_key(&rt, "ov-usage-source-badge"),
+                vec!["本地估算"],
+                "{label}: active local-estimate subscription must show '本地估算' badge"
+            );
+
+            // Row 3: hosts carry Proxy/Direct/Reject tags and rule hits show today's connection counts.
+            assert_eq!(texts_under_key(&rt, "ov-host-route-0"), vec!["代理"]);
+            assert_eq!(texts_under_key(&rt, "ov-host-route-3"), vec!["直连"]);
+            assert_eq!(texts_under_key(&rt, "ov-host-route-4"), vec!["拦截"]);
+            let rule_texts = texts_under_key(&rt, "ov-rule-hits-card");
+            assert!(
+                rule_texts.iter().any(|t| t.contains("今天 · 按连接数")),
+                "{label}: rule hits card must indicate today's connection-count basis: {rule_texts:?}"
+            );
+            assert!(
+                rule_texts.iter().any(|t| t.contains("1,310 次")),
+                "{label}: rule hits card must display today's connection counts: {rule_texts:?}"
+            );
+
+            // Clicking "查看统计" jumps straight to Page::Stats -> StatsTab::Usage targeting the active subscription.
+            click_key(&mut rt, "ov-usage-go-stats", 0.05);
+            assert_eq!(
+                rt.state.app.page,
+                Page::Stats,
+                "{label}: expected Page::Stats"
+            );
+            assert_eq!(
+                rt.state.app.stats.tab,
+                meowoo_model::StatsTab::Usage,
+                "{label}: expected StatsTab::Usage"
+            );
+            assert_eq!(
+                rt.state.app.stats.selected_subscription_id.as_deref(),
+                Some("backup-local"),
+                "{label}: stats usage jump must target the active subscription"
+            );
+            assert!(rt.find("page-Stats").is_some());
+            assert!(rt.find("stats-usage-view").is_some());
+        }
+    }
+
+    // Unconfigured subscription shows "未设置" and "配置估算" CTA jumping to Stats -> Usage.
+    let mut unset_app = AppState::demo_fixture(ThemePreference::Dark, false);
+    unset_app.page = Page::Overview;
+    unset_app.settings.active_subscription_id = Some("backup-local".into());
+    unset_app.settings.usage_estimates.remove("backup-local");
+    let mut rt = Runtime::new(
+        UiState::new(unset_app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&rt, "ov-usage-source-badge"),
+        vec!["未设置"]
+    );
+    assert!(rt.find("ov-usage-setup-btn").is_some());
+    click_key(&mut rt, "ov-usage-setup-btn", 0.05);
+    assert_eq!(rt.state.app.page, Page::Stats);
+    assert_eq!(rt.state.app.stats.tab, meowoo_model::StatsTab::Usage);
+}
+
+#[test]
+fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
+    use meowoo_model::format::format_bytes;
+
+    for (sub_id, expect_estimated) in [("nebula", false), ("backup-local", true)] {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.settings.active_subscription_id = Some(sub_id.into());
+        app.stats.selected_subscription_id = Some(sub_id.into());
+
+        let expected = app.resolved_active_subscription_usage();
+        let expected_quota = expected.quota_bytes.expect("fixture sub has quota");
+        let expected_full = format!(
+            "{} / {}",
+            format_bytes(expected.used_bytes),
+            format_bytes(expected_quota)
+        );
+        let expected_used_gb = format!("{:.1}", expected.used_bytes as f64 / 1_073_741_824.0);
+
+        // 1. Overview
+        let mut ov_rt = Runtime::new(
+            UiState::new(app.clone(), None),
+            shell::view,
+            (1280.0, 820.0),
+            Env::new(true, 2.0),
+        );
+        ov_rt.frame(0.0);
+        assert_eq!(
+            texts_under_key(&ov_rt, "ov-usage-amount"),
+            vec![expected_full.clone()],
+            "{sub_id}: Overview usage amount must match unified resolver"
+        );
+        assert_eq!(
+            texts_under_key(&ov_rt, "ov-usage-source-badge"),
+            vec![if expect_estimated {
+                "本地估算"
+            } else {
+                "机场数据"
+            }]
+        );
+
+        // 2. Menubar (rendered from real `popover_snapshot()`)
+        let mut mb_state = UiState::new(app.popover_snapshot(), None);
+        mb_state.menubar_only = true;
+        let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
+        mb_rt.frame(0.0);
+        let mb_quota_texts = texts_under_key(&mb_rt, "mb-sub-quota");
+        assert!(
+            mb_quota_texts
+                .iter()
+                .any(|t| t.contains(&expected_used_gb) && t.contains("200 GB")),
+            "{sub_id}: Menubar quota ({mb_quota_texts:?}) must match unified used_bytes ({expected_used_gb} GB / 200 GB)"
+        );
+        assert_eq!(
+            mb_rt.find("mb-sub-est-badge").is_some(),
+            expect_estimated,
+            "{sub_id}: Menubar estimation badge presence must match LocalEstimate state"
+        );
+
+        // 3. Settings
+        let mut set_app = app.clone();
+        set_app.page = Page::Settings;
+        let mut set_rt = Runtime::new(
+            UiState::new(set_app, None),
+            shell::view,
+            (1280.0, 820.0),
+            Env::new(true, 2.0),
+        );
+        set_rt.frame(0.0);
+        let usage_key = format!("sub-usage-{sub_id}");
+        let est_key = format!("sub-est-{sub_id}");
+        assert_eq!(
+            texts_under_key(&set_rt, &usage_key),
+            vec![expected_full.clone()],
+            "{sub_id}: Settings subscription row usage must match unified resolver"
+        );
+        assert_eq!(
+            set_rt.find(&est_key).is_some(),
+            expect_estimated,
+            "{sub_id}: Settings estimation badge presence must match LocalEstimate state"
+        );
+
+        // 4. Stats (Usage tab)
+        let mut st_app = app.clone();
+        st_app.page = Page::Stats;
+        st_app.stats.tab = meowoo_model::StatsTab::Usage;
+        let mut st_rt = Runtime::new(
+            UiState::new(st_app, None),
+            shell::view,
+            (1280.0, 820.0),
+            Env::new(true, 2.0),
+        );
+        st_rt.frame(0.0);
+        let st_hero_texts = texts_under_key(&st_rt, "stats-usage-hero-card");
+        assert!(
+            st_hero_texts.iter().any(|t| t.contains(&expected_used_gb)),
+            "{sub_id}: Stats hero card ({st_hero_texts:?}) must display unified used_bytes ({expected_used_gb})"
+        );
+        assert_eq!(
+            texts_under_key(&st_rt, "stats-source-badge"),
+            vec![if expect_estimated {
+                "本地估算"
+            } else {
+                "机场数据"
+            }]
+        );
+    }
+
+    // Calibrating `backup-local` on Stats must synchronize identically across all 4 surfaces.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        s.app.settings.active_subscription_id = Some("backup-local".into());
+        s.app.stats.tab = meowoo_model::StatsTab::Usage;
+        s.app.stats.selected_subscription_id = Some("backup-local".into());
+        s.stats_calibrate_edit.replace_text("155");
+    });
+    rt.frame(0.05);
+    click_key(&mut rt, "stats-calibrate-btn", 0.10);
+
+    let cal_expected = format!(
+        "{} / {}",
+        format_bytes(155 * 1_073_741_824),
+        format_bytes(200 * 1_073_741_824)
+    );
+    // Overview
+    click_key(&mut rt, "nav-Overview", 0.15);
+    assert_eq!(
+        texts_under_key(&rt, "ov-usage-amount"),
+        vec![cal_expected.clone()]
+    );
+    // Settings
+    click_key(&mut rt, "nav-Settings", 0.20);
+    assert_eq!(
+        texts_under_key(&rt, "sub-usage-backup-local"),
+        vec![cal_expected]
+    );
+    // Menubar popover snapshot
+    let mut mb_state = UiState::new(rt.state.app.popover_snapshot(), None);
+    mb_state.menubar_only = true;
+    let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
+    mb_rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&mb_rt, "mb-sub-quota"),
+        vec!["155.0 / 200 GB"]
+    );
+    assert!(mb_rt.find("mb-sub-est-badge").is_some());
 }

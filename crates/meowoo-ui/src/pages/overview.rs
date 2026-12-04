@@ -1,27 +1,35 @@
-//! Overview page: live throughput hero card + 60s/5m chart + 4 stats + exit card + rule hits + top hosts.
+//! Overview page:
+//! - Row 1: Real-time Proxy/Direct stacked area chart + live rates (left) & Today's traffic split,
+//!   compact active connections, and compact dual-process memory (right).
+//! - Row 2: Streamlined current exit card (left) & Subscription usage ring card with estimation
+//!   badge and direct navigation to `Page::Stats` (right).
+//! - Row 3: Today's top destination hosts with Proxy/Direct/Reject route tags (left) & Today's
+//!   rule hits ranked by connection count (right).
 
 use std::collections::VecDeque;
 
-use meowoo_model::format::{format_bytes, format_bytes_parts, format_rate};
-use meowoo_model::{Page, TrafficWindow};
-use rune::{El, MotionIntent, col, el, icon, memo, row, text};
+use meowoo_model::format::{format_bytes, format_bytes_parts, format_count, format_rate};
+use meowoo_model::{
+    Page, StatsTab, TrafficRoute, TrafficWindow, UsageAlertLevel, UsageSourceState,
+};
+use rune::{Cursor, El, MotionIntent, col, el, icon, memo, row, text};
 
-use crate::chart::traffic_chart;
+use crate::chart::{proxy_direct_stacked_chart, usage_ring_chart};
 use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, sans};
 use crate::widgets::{
-    app_avatar, button_ghost, card, country_badge_box, pill, progress_bar_fluid_colored,
-    seg_container, seg_item,
+    button_ghost, button_tonal, card, country_badge_box, pill, progress_bar_fluid_colored,
+    seg_container, seg_item, tag,
 };
 
-/// Stable horizontal slot width for the Overview download rate column so digit-count shifts
-/// across `B/s`, `KB/s`, and `MB/s` (up to 5-char numbers like `128.4 MB/s`) never push the
-/// right-hand upload column sideways, while fitting within the 960x640 minimum window width.
-const RATE_DOWN_COL_MIN_W: f32 = 168.0;
-const RATE_COLS_GAP: f32 = 32.0;
+/// Stable horizontal slot width for the Overview proxy rate column so digit-count shifts across
+/// `B/s`, `KB/s`, and `MB/s` never push the right-hand direct column sideways, while still fitting
+/// comfortably inside the 960x640 minimum window width.
+const RATE_PROXY_COL_MIN_W: f32 = 160.0;
+const RATE_COLS_GAP: f32 = 24.0;
 
-fn traffic_history_hash(down: &VecDeque<u64>, up: &VecDeque<u64>, sample_n: usize) -> u64 {
+fn traffic_history_hash(proxy: &VecDeque<u64>, direct: &VecDeque<u64>, sample_n: usize) -> u64 {
     // 64-bit FNV-1a over the visible window tail with zero allocations.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u64| {
@@ -29,23 +37,23 @@ fn traffic_history_hash(down: &VecDeque<u64>, up: &VecDeque<u64>, sample_n: usiz
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
     mix(sample_n as u64);
-    mix(down.len().min(sample_n) as u64);
-    for &v in down.iter().rev().take(sample_n) {
+    mix(proxy.len().min(sample_n) as u64);
+    for &v in proxy.iter().rev().take(sample_n) {
         mix(v);
     }
-    mix(up.len().min(sample_n) as u64);
-    for &v in up.iter().rev().take(sample_n) {
+    mix(direct.len().min(sample_n) as u64);
+    for &v in direct.iter().rev().take(sample_n) {
         mix(v);
     }
     h
 }
 
 pub fn view(s: &UiState, p: Palette) -> El {
-    let (down_num, down_unit) = format_rate(s.app.current_down_bps);
-    let (up_num, up_unit) = format_rate(s.app.current_up_bps);
+    let (proxy_num, proxy_unit) = format_rate(s.app.current_proxy_bps);
+    let (direct_num, direct_unit) = format_rate(s.app.current_direct_bps);
 
     let sample_n = s.app.traffic_window.sample_count();
-    let history_hash = traffic_history_hash(&s.app.down_history, &s.app.up_history, sample_n);
+    let history_hash = traffic_history_hash(&s.app.proxy_history, &s.app.direct_history, sample_n);
     let chart_version = (
         s.app.traffic_window,
         s.app.settings.color_theme,
@@ -53,9 +61,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
         history_hash,
     );
     let chart_el = memo("ov-traffic-chart", chart_version, || {
-        let down_slice: Vec<u64> = s
+        let proxy_slice: Vec<u64> = s
             .app
-            .down_history
+            .proxy_history
             .iter()
             .rev()
             .take(sample_n)
@@ -64,9 +72,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
             .into_iter()
             .rev()
             .collect();
-        let up_slice: Vec<u64> = s
+        let direct_slice: Vec<u64> = s
             .app
-            .up_history
+            .direct_history
             .iter()
             .rev()
             .take(sample_n)
@@ -80,12 +88,8 @@ pub fn view(s: &UiState, p: Palette) -> El {
             .pl(12.0)
             .pr(8.0)
             .pt(8.0)
-            .child(traffic_chart(&down_slice, &up_slice, p))
+            .child(proxy_direct_stacked_chart(&proxy_slice, &direct_slice, p))
     });
-
-    let (dl_val, dl_unit) = format_bytes_parts(s.app.session_down_bytes);
-    let (ul_val, ul_unit) = format_bytes_parts(s.app.session_up_bytes);
-    let (tcp_count, udp_count) = s.app.tcp_udp_counts();
 
     let window_seg = seg_container(
         "overview:window-seg",
@@ -108,8 +112,8 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ],
     );
 
-    let dl_legend_dash = if p.multi_pastel {
-        el().size(12.0, 2.5).radius(1.25).linear_gradient(
+    let proxy_legend_swatch = if p.multi_pastel {
+        el().size(10.0, 6.0).radius(2.0).linear_gradient(
             std::f32::consts::FRAC_PI_2,
             [
                 (0.0, p.chart_stops[0]),
@@ -118,24 +122,24 @@ pub fn view(s: &UiState, p: Palette) -> El {
             ],
         )
     } else {
-        el().size(8.0, 2.0).radius(1.0).fill(p.accent)
+        el().size(8.0, 8.0).radius(2.0).fill(p.accent_fill)
     };
     let legend = row()
         .items_center()
-        .gap(14.0)
+        .gap(12.0)
         .child(
             row()
                 .items_center()
-                .gap(6.0)
-                .child(dl_legend_dash)
-                .child(text("下载").font(sans(11.0, 400.0)).color(p.ink3)),
+                .gap(5.0)
+                .child(proxy_legend_swatch)
+                .child(text("代理").font(sans(11.0, 400.0)).color(p.ink3)),
         )
         .child(
             row()
                 .items_center()
-                .gap(6.0)
-                .child(el().size(8.0, 2.0).radius(1.0).fill(p.up))
-                .child(text("上传").font(sans(11.0, 400.0)).color(p.ink3)),
+                .gap(5.0)
+                .child(el().size(8.0, 8.0).radius(2.0).fill(p.up))
+                .child(text("直连").font(sans(11.0, 400.0)).color(p.ink3)),
         );
 
     let left_traffic = col()
@@ -149,6 +153,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 .pt(16.0)
                 .items_center()
                 .justify_between()
+                .gap(10.0)
                 .child(text("实时流量").font(sans(12.0, 500.0)).color(p.ink2))
                 .child(
                     row()
@@ -162,38 +167,38 @@ pub fn view(s: &UiState, p: Palette) -> El {
             row()
                 .key("ov-rate-row")
                 .px(20.0)
-                .pt(18.0)
+                .pt(16.0)
                 .pb(4.0)
                 .gap(RATE_COLS_GAP)
                 .instant_changes()
                 .motion_intent(MotionIntent::STEP)
                 .child(
                     col()
-                        .key("ov-down-col")
-                        .min_w(RATE_DOWN_COL_MIN_W)
-                        .gap(6.0)
+                        .key("ov-proxy-col")
+                        .min_w(RATE_PROXY_COL_MIN_W)
+                        .gap(5.0)
                         .child(
                             row()
                                 .items_center()
-                                .gap(5.0)
-                                .child(icon(&icons::ARROW_DOWN, 13.0).color(p.accent))
-                                .child(text("下载").font(sans(12.0, 400.0)).color(p.accent)),
+                                .gap(6.0)
+                                .child(el().size(7.0, 7.0).radius(3.5).fill(p.accent_fill))
+                                .child(text("代理").font(sans(12.0, 500.0)).color(p.accent_text)),
                         )
                         .child(
                             row()
-                                .key("ov-down-rate")
+                                .key("ov-proxy-rate")
                                 .items_end()
                                 .gap(6.0)
                                 .child(
-                                    text(down_num)
-                                        .key("ov-down-num")
-                                        .font(mono(40.0, 500.0).lh(42.0))
+                                    text(proxy_num)
+                                        .key("ov-proxy-num")
+                                        .font(mono(34.0, 500.0).lh(38.0))
                                         .color(p.ink),
                                 )
                                 .child(
-                                    text(down_unit)
-                                        .key("ov-down-unit")
-                                        .font(sans(13.0, 400.0))
+                                    text(proxy_unit)
+                                        .key("ov-proxy-unit")
+                                        .font(sans(12.5, 400.0))
                                         .color(p.ink2)
                                         .pb(4.0),
                                 ),
@@ -201,30 +206,30 @@ pub fn view(s: &UiState, p: Palette) -> El {
                 )
                 .child(
                     col()
-                        .key("ov-up-col")
-                        .gap(6.0)
+                        .key("ov-direct-col")
+                        .gap(5.0)
                         .child(
                             row()
                                 .items_center()
-                                .gap(5.0)
-                                .child(icon(&icons::ARROW_UP, 13.0).color(p.ink3))
-                                .child(text("上传").font(sans(12.0, 400.0)).color(p.ink3)),
+                                .gap(6.0)
+                                .child(el().size(7.0, 7.0).radius(3.5).fill(p.up))
+                                .child(text("直连").font(sans(12.0, 500.0)).color(p.up_ink)),
                         )
                         .child(
                             row()
-                                .key("ov-up-rate")
+                                .key("ov-direct-rate")
                                 .items_end()
                                 .gap(6.0)
                                 .child(
-                                    text(up_num)
-                                        .key("ov-up-num")
-                                        .font(mono(40.0, 500.0).lh(42.0))
+                                    text(direct_num)
+                                        .key("ov-direct-num")
+                                        .font(mono(34.0, 500.0).lh(38.0))
                                         .color(p.up_ink),
                                 )
                                 .child(
-                                    text(up_unit)
-                                        .key("ov-up-unit")
-                                        .font(sans(13.0, 400.0))
+                                    text(direct_unit)
+                                        .key("ov-direct-unit")
+                                        .font(sans(12.5, 400.0))
                                         .color(p.ink2)
                                         .pb(4.0),
                                 ),
@@ -233,49 +238,13 @@ pub fn view(s: &UiState, p: Palette) -> El {
         )
         .child(chart_el);
 
-    let stat_cell = |label: &str, val: String, unit: &str, meta: Option<String>| {
-        let mut val_row = row()
-            .w_full()
-            .items_end()
-            .gap(5.0)
-            .instant_changes()
-            .motion_intent(MotionIntent::STEP)
-            .child(text(val).font(mono(20.0, 500.0)).color(p.ink))
-            .child(text(unit).font(sans(12.0, 400.0)).color(p.ink2).pb(2.0));
-        if let Some(m) = meta {
-            val_row = val_row.child(
-                el().grow(1.0).child(
-                    row()
-                        .w_full()
-                        .justify_end()
-                        .child(text(m).font(sans(11.0, 400.0)).color(p.ink3).pb(2.0)),
-                ),
-            );
-        }
-        col()
-            .grow(1.0)
-            .w_full()
-            .px(20.0)
-            .justify_center()
-            .gap(4.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-            .child(text(label).font(sans(11.0, 400.0)).color(p.ink3))
-            .child(val_row)
-    };
-
     let right_stats = col()
         .w(292.0)
         .my(14.0)
         .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
-        .child(stat_cell("本次下载", dl_val, dl_unit, None))
-        .child(stat_cell("本次上传", ul_val, ul_unit, None))
-        .child(stat_cell(
-            "活跃连接",
-            s.app.connections.connections.len().to_string(),
-            "条",
-            Some(format!("TCP {tcp_count} · UDP {udp_count}")),
-        ))
-        .child(memory_stat_cell(s, p));
+        .child(today_traffic_cell(s, p))
+        .child(compact_connections_cell(s, p))
+        .child(compact_memory_cell(s, p));
 
     let traffic_card = card(p)
         .key("ov-traffic-card")
@@ -289,22 +258,213 @@ pub fn view(s: &UiState, p: Palette) -> El {
         )
         .into_el();
 
-    let bottom_row = row()
+    let mid_row = row()
+        .key("ov-mid-row")
         .w_full()
         .gap(16.0)
         .items_stretch()
         .child(exit_card(s, p))
-        .child(rule_hits_card(s, p))
-        .child(top_hosts_card(s, p));
+        .child(subscription_usage_card(s, p));
+
+    let bottom_row = row()
+        .key("ov-bottom-row")
+        .w_full()
+        .gap(16.0)
+        .items_stretch()
+        .child(top_hosts_card(s, p))
+        .child(rule_hits_card(s, p));
 
     col()
         .w_full()
         .gap(16.0)
         .child(traffic_card)
+        .child(mid_row)
         .child(bottom_row)
 }
 
-fn memory_stat_cell(s: &UiState, p: Palette) -> El {
+fn today_traffic_cell(s: &UiState, p: Palette) -> El {
+    let today = s.app.resolved_today_split();
+    let (total_val, total_unit) = format_bytes_parts(today.total_bytes);
+    let proxy_pct = today.proxy_share_pct();
+    let direct_pct = today.direct_share_pct();
+
+    let denom = today.share_denominator();
+    let (proxy_frac, direct_frac) = if denom == 0 {
+        (0.0_f32, 0.0_f32)
+    } else {
+        let raw_p = (today.proxy_bytes as f64 / denom as f64) as f32;
+        let raw_d = (today.direct_bytes as f64 / denom as f64) as f32;
+        let p_f = if today.proxy_bytes > 0 {
+            raw_p.max(0.025)
+        } else {
+            0.0
+        };
+        let d_f = if today.direct_bytes > 0 {
+            raw_d.max(0.025)
+        } else {
+            0.0
+        };
+        let sum = p_f + d_f;
+        if sum > 1.0 {
+            (p_f / sum, d_f / sum)
+        } else {
+            (p_f, d_f)
+        }
+    };
+
+    let mut ratio_track = row()
+        .key("ov-today-ratio-bar")
+        .w_full()
+        .h(7.0)
+        .radius(3.5)
+        .clip_rounded(3.5)
+        .fill(p.bar_track);
+    if proxy_frac > 0.0 {
+        ratio_track = ratio_track.child(el().w_frac(proxy_frac).h_full().fill(p.accent_fill));
+    }
+    if proxy_frac > 0.0 && direct_frac > 0.0 {
+        ratio_track = ratio_track.child(el().w(1.5).h_full().fill(p.card_top));
+    }
+    if direct_frac > 0.0 {
+        ratio_track = ratio_track.child(el().w_frac(direct_frac).h_full().fill(p.up));
+    }
+
+    let split_row = |key: &str, dot: rune::Color, label: &str, bytes: u64, pct: f64| {
+        row()
+            .key(key)
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
+                    .child(text(label).font(sans(11.5, 400.0)).color(p.ink2)),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(format_bytes(bytes))
+                            .font(mono(11.5, 500.0))
+                            .color(p.ink),
+                    )
+                    .child(
+                        text(format!("{pct:.0}%"))
+                            .font(mono(11.0, 400.0))
+                            .color(p.ink3)
+                            .w(32.0),
+                    ),
+            )
+    };
+
+    let header_meta = if today.new_connections > 0 {
+        format!("{} 连接", format_count(today.new_connections))
+    } else {
+        "今天".into()
+    };
+
+    col()
+        .key("ov-today-cell")
+        .grow(1.0)
+        .w_full()
+        .px(20.0)
+        .pt(2.0)
+        .pb(12.0)
+        .justify_center()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(text("今日流量").font(sans(11.5, 500.0)).color(p.ink3))
+                .child(text(header_meta).font(sans(11.0, 400.0)).color(p.ink3)),
+        )
+        .child(
+            row()
+                .key("ov-today-total")
+                .w_full()
+                .items_end()
+                .gap(5.0)
+                .instant_changes()
+                .motion_intent(MotionIntent::STEP)
+                .child(
+                    text(total_val)
+                        .font(mono(26.0, 600.0).lh(28.0))
+                        .color(p.ink),
+                )
+                .child(
+                    text(total_unit)
+                        .font(sans(12.0, 400.0))
+                        .color(p.ink2)
+                        .pb(2.0),
+                ),
+        )
+        .child(ratio_track)
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(split_row(
+                    "ov-today-proxy",
+                    p.accent_fill,
+                    "代理",
+                    today.proxy_bytes,
+                    proxy_pct,
+                ))
+                .child(split_row(
+                    "ov-today-direct",
+                    p.up,
+                    "直连",
+                    today.direct_bytes,
+                    direct_pct,
+                )),
+        )
+}
+
+fn compact_connections_cell(s: &UiState, p: Palette) -> El {
+    let (tcp_count, udp_count) = s.app.tcp_udp_counts();
+    row()
+        .key("ov-conn-cell")
+        .w_full()
+        .px(20.0)
+        .py(11.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+        .instant_changes()
+        .motion_intent(MotionIntent::STEP)
+        .child(
+            row()
+                .items_end()
+                .gap(6.0)
+                .child(
+                    text("活跃连接")
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3)
+                        .pb(1.0),
+                )
+                .child(
+                    text(s.app.connections.connections.len().to_string())
+                        .key("ov-conn-count")
+                        .font(mono(15.0, 600.0))
+                        .color(p.ink),
+                )
+                .child(text("条").font(sans(11.0, 400.0)).color(p.ink2).pb(1.0)),
+        )
+        .child(
+            text(format!("TCP {tcp_count} · UDP {udp_count}"))
+                .font(mono(11.0, 400.0))
+                .color(p.ink3),
+        )
+}
+
+fn compact_memory_cell(s: &UiState, p: Palette) -> El {
     let (mem_val, mem_unit) = if s.app.has_memory_sample() {
         format_bytes_parts(s.app.total_memory_bytes())
     } else {
@@ -329,25 +489,31 @@ fn memory_stat_cell(s: &UiState, p: Palette) -> El {
     let mut total_part = row()
         .key("ov-mem-total")
         .items_end()
-        .gap(5.0)
-        .child(text(mem_val).font(mono(20.0, 500.0)).color(p.ink));
+        .gap(4.0)
+        .child(text(mem_val).font(mono(15.0, 600.0)).color(p.ink));
     if !mem_unit.is_empty() {
-        total_part = total_part.child(text(mem_unit).font(sans(12.0, 400.0)).color(p.ink2).pb(2.0));
+        total_part = total_part.child(text(mem_unit).font(sans(11.0, 400.0)).color(p.ink2).pb(1.0));
     }
 
-    let val_row = row().w_full().items_end().gap(8.0).child(total_part).child(
-        el().grow(1.0).min_w(0.0).child(
-            row().w_full().min_w(0.0).justify_end().child(
-                text(peak_label)
-                    .key("ov-mem-peak")
-                    .font(sans(11.0, 400.0))
-                    .color(p.ink3)
-                    .pb(2.0)
-                    .min_w(0.0)
-                    .truncate(),
+    let val_row = row()
+        .w_full()
+        .items_end()
+        .gap(6.0)
+        .child(text("内存").font(sans(11.0, 400.0)).color(p.ink3).pb(1.0))
+        .child(total_part)
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                row().w_full().min_w(0.0).justify_end().child(
+                    text(peak_label)
+                        .key("ov-mem-peak")
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3)
+                        .pb(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
             ),
-        ),
-    );
+        );
 
     let breakdown_row = row()
         .key("ov-mem-breakdown")
@@ -374,14 +540,13 @@ fn memory_stat_cell(s: &UiState, p: Palette) -> El {
 
     col()
         .key("ov-mem-cell")
-        .grow(1.0)
         .w_full()
         .px(20.0)
-        .pt(6.0)
+        .pt(10.0)
         .pb(2.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .justify_center()
-        .gap(3.0)
-        .child(text("内存占用").font(sans(11.0, 400.0)).color(p.ink3))
+        .gap(4.0)
         .child(val_row)
         .child(breakdown_row)
 }
@@ -408,97 +573,103 @@ fn exit_card(s: &UiState, p: Palette) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(3.0)
+                .gap(2.0)
                 .child(
                     text(&exit.name)
-                        .font(sans(20.0, 600.0))
+                        .font(sans(18.0, 600.0))
                         .color(p.ink)
-                        .truncate(),
+                        .truncate()
+                        .min_w(0.0),
                 )
                 .child(
                     text(&exit.subtitle)
-                        .font(sans(12.0, 400.0))
+                        .font(sans(11.5, 400.0))
                         .color(p.ink3)
-                        .truncate(),
+                        .truncate()
+                        .min_w(0.0),
                 ),
         );
     if let Some(dp) = delay_pill {
         top = top.child(dp);
     }
 
-    let mut hops_row = row().w_full().flex_wrap().items_center().gap(6.0);
+    let mut hops_row = row().w_full().items_center().gap(5.0);
     let last_idx = exit.route_hops.len().saturating_sub(1);
     for (idx, hop) in exit.route_hops.iter().enumerate() {
         let is_end = idx == last_idx;
         let hop_el = el()
-            .h(24.0)
-            .px(8.0)
-            .radius(6.0)
+            .h(21.0)
+            .px(7.0)
+            .radius(5.0)
             .fill(if is_end { p.accent_soft } else { p.tag_bg })
             .border(1.0, if is_end { p.accent_line } else { p.line })
             .center()
             .child(
                 text(hop)
-                    .font(sans(12.0, if is_end { 500.0 } else { 400.0 }))
+                    .font(sans(11.0, if is_end { 500.0 } else { 400.0 }))
                     .color(if is_end { p.accent_text } else { p.ink2 }),
             );
         hops_row = hops_row.child(hop_el);
         if !is_end {
-            hops_row = hops_row.child(text("→").font(sans(11.0, 400.0)).color(p.ink3));
+            hops_row = hops_row.child(text("›").font(sans(11.0, 400.0)).color(p.ink3));
         }
     }
 
     let foot = row()
         .key("ov-exit-foot")
         .w_full()
-        .pt(14.0)
+        .pt(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .gap(12.0)
         .child(
             col()
                 .key("ov-exit-ip")
                 .grow(1.0)
-                .gap(4.0)
-                .child(text("出口 IP").font(sans(11.0, 400.0)).color(p.ink3))
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text("出口 IP").font(sans(10.5, 400.0)).color(p.ink3))
                 .child(
                     text(exit.exit_ip.as_deref().unwrap_or("—"))
-                        .font(mono(13.0, 400.0))
+                        .font(mono(12.5, 400.0))
                         .color(p.ink)
-                        .truncate(),
+                        .truncate()
+                        .min_w(0.0),
                 ),
         )
         .child(
             col()
                 .key("ov-exit-location")
                 .grow(1.0)
-                .gap(4.0)
-                .child(text("所在地").font(sans(11.0, 400.0)).color(p.ink3))
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text("所在地").font(sans(10.5, 400.0)).color(p.ink3))
                 .child(
                     text(exit.location.as_deref().unwrap_or("—"))
-                        .font(sans(13.0, 400.0))
+                        .font(sans(12.5, 400.0))
                         .color(p.ink)
-                        .truncate(),
+                        .truncate()
+                        .min_w(0.0),
                 ),
         )
         .child(
             col()
                 .key("ov-exit-stability")
-                .w(68.0)
-                .gap(4.0)
-                .child(text("稳定性").font(sans(11.0, 400.0)).color(p.ink3))
+                .w(64.0)
+                .gap(3.0)
+                .child(text("稳定性").font(sans(10.5, 400.0)).color(p.ink3))
                 .child(
                     text(exit.stability.as_deref().unwrap_or("—"))
-                        .font(mono(13.0, 400.0))
+                        .font(mono(12.5, 400.0))
                         .color(p.ink),
                 ),
         );
 
     card(p)
         .key("ov-exit-card")
-        .grow(1.25)
+        .grow(1.08)
         .min_w(0.0)
-        .padding(20.0)
-        .gap(16.0)
+        .padding(18.0)
+        .gap(12.0)
         .child(
             row()
                 .w_full()
@@ -526,12 +697,321 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         .into_el()
 }
 
+fn subscription_usage_card(s: &UiState, p: Palette) -> El {
+    let usage = s.app.resolved_active_subscription_usage();
+    let active_sub_id = s.app.active_subscription().map(|sub| sub.id.clone());
+
+    let (source_fg, source_bg) = match usage.source_state {
+        UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
+        UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
+        UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+    };
+
+    let ring_color = match usage.alert_level {
+        UsageAlertLevel::Critical { .. } => p.bad,
+        UsageAlertLevel::Warning { .. } => p.warn,
+        UsageAlertLevel::None => p.accent_fill,
+    };
+
+    let center_label = usage
+        .usage_pct
+        .map(|pct| format!("{pct:.0}%"))
+        .unwrap_or_else(|| "—".into());
+    let ring_sub = match usage.source_state {
+        UsageSourceState::ProviderData => "已用",
+        UsageSourceState::LocalEstimate => "估算",
+        UsageSourceState::Unconfigured => "未设置",
+    };
+
+    let nav_id_header = active_sub_id.clone();
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(text("订阅用量").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(el().key("ov-usage-source-badge").child(pill(
+                    usage.source_state.label(),
+                    source_fg,
+                    source_bg,
+                    false,
+                ))),
+        )
+        .child(
+            row()
+                .key("ov-usage-go-stats")
+                .h(26.0)
+                .px(8.0)
+                .radius(6.0)
+                .items_center()
+                .gap(3.0)
+                .hover(p.nav_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut UiState| {
+                    st.app.stats.tab = StatsTab::Usage;
+                    st.app.stats.selected_subscription_id = nav_id_header.clone();
+                    st.go(Page::Stats);
+                })
+                .child(text("查看统计").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.ink3)),
+        );
+
+    let details: El = if let Some(quota) = usage.quota_bytes {
+        let mut title_row = row().w_full().items_center().gap(8.0).child(
+            text(&usage.subscription_name)
+                .key("ov-usage-sub-name")
+                .font(sans(14.0, 600.0))
+                .color(p.ink)
+                .truncate()
+                .min_w(0.0),
+        );
+        match usage.alert_level {
+            UsageAlertLevel::Warning { threshold_pct } => {
+                title_row = title_row.child(el().key("ov-usage-alert-badge").child(pill(
+                    format!("达 {threshold_pct}%"),
+                    p.warn_ink,
+                    p.warn_soft,
+                    false,
+                )));
+            }
+            UsageAlertLevel::Critical { .. } => {
+                title_row = title_row.child(
+                    el().key("ov-usage-alert-badge")
+                        .child(pill("超额", p.bad_ink, p.bad_soft, false)),
+                );
+            }
+            UsageAlertLevel::None => {}
+        }
+
+        let amount_text = format!(
+            "{} / {}",
+            format_bytes(usage.used_bytes),
+            format_bytes(quota)
+        );
+        let remain_text = if usage.used_bytes > quota {
+            format!(
+                "已超出 {} · 余 {} 天重置",
+                format_bytes(usage.used_bytes.saturating_sub(quota)),
+                usage.days_remaining
+            )
+        } else {
+            format!(
+                "剩余 {} · 余 {} 天重置",
+                format_bytes(usage.remaining_bytes.unwrap_or(0)),
+                usage.days_remaining
+            )
+        };
+        let footnote = match usage.source_state {
+            UsageSourceState::LocalEstimate => usage
+                .calibration_label
+                .clone()
+                .unwrap_or_else(|| "基于本地代理流量与节点倍率估算".into()),
+            UsageSourceState::ProviderData => match &usage.expire_date {
+                Some(exp) => format!("到期 {exp} · 每月 {} 日重置", usage.reset_day),
+                None => format!("每月 {} 日重置", usage.reset_day),
+            },
+            UsageSourceState::Unconfigured => String::new(),
+        };
+
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .child(title_row)
+            .child(
+                text(amount_text)
+                    .key("ov-usage-amount")
+                    .font(mono(13.5, 600.0))
+                    .color(p.ink)
+                    .truncate()
+                    .min_w(0.0),
+            )
+            .child(
+                text(remain_text)
+                    .key("ov-usage-meta")
+                    .font(sans(11.5, 400.0))
+                    .color(p.ink2)
+                    .truncate()
+                    .min_w(0.0),
+            )
+            .child(
+                text(footnote)
+                    .key("ov-usage-footnote")
+                    .font(sans(11.0, 400.0))
+                    .color(p.ink3)
+                    .truncate()
+                    .min_w(0.0),
+            )
+    } else {
+        let nav_id_setup = active_sub_id;
+        let sub_hint = if usage.raw_proxy_bytes > 0 {
+            format!(
+                "本周期已记录代理流量 {}，配置套餐总额后即可启用估算与提醒。",
+                format_bytes(usage.raw_proxy_bytes)
+            )
+        } else {
+            "当前订阅未返回流量头，可在统计页设置套餐总额以启用本地估算。".into()
+        };
+
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(7.0)
+            .child(
+                text(&usage.subscription_name)
+                    .key("ov-usage-sub-name")
+                    .font(sans(14.0, 600.0))
+                    .color(p.ink)
+                    .truncate()
+                    .min_w(0.0),
+            )
+            .child(
+                text(sub_hint)
+                    .key("ov-usage-meta")
+                    .font(sans(11.5, 400.0).lh(17.0))
+                    .color(p.ink3)
+                    .wrap(),
+            )
+            .child(row().pt(2.0).child(button_tonal(
+                "ov-usage-setup-btn",
+                Some(&icons::SETTINGS),
+                "配置估算",
+                p,
+                move |st| {
+                    st.app.stats.tab = StatsTab::Usage;
+                    st.app.stats.selected_subscription_id = nav_id_setup.clone();
+                    st.go(Page::Stats);
+                },
+            )))
+    };
+
+    let body = row()
+        .w_full()
+        .grow(1.0)
+        .items_center()
+        .gap(14.0)
+        .child(usage_ring_chart(
+            usage.usage_pct,
+            ring_color,
+            center_label,
+            ring_sub,
+            p,
+        ))
+        .child(details);
+
+    let mut c = card(p)
+        .key("ov-usage-card")
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(18.0)
+        .gap(12.0);
+    c = match usage.alert_level {
+        UsageAlertLevel::Warning { .. } => c.border(1.5, p.warn.alpha(0.75)),
+        UsageAlertLevel::Critical { .. } => c.border(1.5, p.bad.alpha(0.85)),
+        UsageAlertLevel::None => c,
+    };
+    c.child(header).child(body).into_el()
+}
+
+fn route_pill(key: String, route: TrafficRoute, p: Palette) -> El {
+    let (label, fg, bg) = match route {
+        TrafficRoute::Proxy => ("代理", p.accent_text, p.accent_soft),
+        TrafficRoute::Direct => (
+            "直连",
+            p.up_ink,
+            p.up.alpha(if p.dark { 0.16 } else { 0.14 }),
+        ),
+        TrafficRoute::Reject => ("拦截", p.bad_ink, p.bad_soft),
+    };
+    el().key(key).child(
+        el().h(19.0)
+            .px(6.0)
+            .radius(5.0)
+            .fill(bg)
+            .center()
+            .child(text(label).font(sans(10.5, 500.0)).color(fg)),
+    )
+}
+
+fn top_hosts_card(s: &UiState, p: Palette) -> El {
+    let hosts = s.app.today_top_hosts();
+    let rows: Vec<El> = if hosts.is_empty() {
+        vec![
+            el().key("ov-hosts-empty").py(24.0).center().child(
+                text("今天暂无目标流量记录")
+                    .font(sans(12.0, 400.0))
+                    .color(p.ink3),
+            ),
+        ]
+    } else {
+        hosts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                row()
+                    .key(format!("ov-host-row-{idx}"))
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .child(tag(&h.badge, p))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(&h.host)
+                                    .font(mono(12.0, 500.0))
+                                    .color(p.ink)
+                                    .truncate()
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(&h.subtitle)
+                                    .font(sans(11.0, 400.0))
+                                    .color(p.ink3)
+                                    .truncate()
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(route_pill(format!("ov-host-route-{idx}"), h.route, p))
+                    .child(
+                        text(format_bytes(h.total_bytes))
+                            .font(mono(12.0, 500.0))
+                            .color(p.ink2),
+                    )
+            })
+            .collect()
+    };
+
+    card(p)
+        .key("ov-top-hosts-card")
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(18.0)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(text("流量最多的目标").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(text("今天").font(sans(11.0, 400.0)).color(p.ink3)),
+        )
+        .child(col().w_full().gap(11.0).children(rows))
+        .into_el()
+}
+
 fn rule_hits_card(s: &UiState, p: Palette) -> El {
-    let hits = s.app.top_rule_hits();
+    let hits = s.app.today_top_rule_hits();
     let rows: Vec<El> = if hits.is_empty() {
         vec![
-            el().py(24.0).center().child(
-                text("暂无规则命中记录")
+            el().key("ov-rules-empty").py(24.0).center().child(
+                text("今天暂无规则命中记录")
                     .font(sans(12.0, 400.0))
                     .color(p.ink3),
             ),
@@ -540,10 +1020,15 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
         hits.into_iter()
             .enumerate()
             .map(|(idx, h)| {
-                let bar_color = p.rule_hit_bar_color(&h.policy, h.muted, idx);
+                let bar_color = match h.route {
+                    TrafficRoute::Reject => p.bad,
+                    TrafficRoute::Direct => p.up,
+                    TrafficRoute::Proxy => p.rule_hit_bar_color(&h.policy, false, idx),
+                };
                 col()
+                    .key(format!("ov-rule-row-{idx}"))
                     .w_full()
-                    .gap(6.0)
+                    .gap(5.0)
                     .child(
                         row()
                             .w_full()
@@ -551,7 +1036,7 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                             .gap(6.0)
                             .child(
                                 text(&h.rule_text)
-                                    .font(sans(12.0, 400.0))
+                                    .font(sans(12.0, 500.0))
                                     .color(p.ink)
                                     .truncate()
                                     .min_w(0.0),
@@ -559,15 +1044,27 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                             .child(
                                 text(format!("→ {}", h.policy))
                                     .font(sans(11.0, 400.0))
-                                    .color(p.ink3),
+                                    .color(p.ink3)
+                                    .truncate()
+                                    .min_w(0.0),
                             )
                             .child(
-                                el().grow(1.0).child(
-                                    row().w_full().justify_end().child(
-                                        text(format!("{}%", h.pct))
-                                            .font(mono(11.0, 400.0))
-                                            .color(p.ink2),
-                                    ),
+                                el().grow(1.0).min_w(0.0).child(
+                                    row()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(6.0)
+                                        .child(
+                                            text(format!("{} 次", format_count(h.connections)))
+                                                .font(mono(11.0, 500.0))
+                                                .color(p.ink2),
+                                        )
+                                        .child(
+                                            text(format!("{}%", h.pct))
+                                                .font(mono(10.5, 400.0))
+                                                .color(p.ink3),
+                                        ),
                                 ),
                             ),
                     )
@@ -584,7 +1081,7 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
         .key("ov-rule-hits-card")
         .grow(1.0)
         .min_w(0.0)
-        .padding(20.0)
+        .padding(18.0)
         .gap(14.0)
         .child(
             row()
@@ -592,72 +1089,12 @@ fn rule_hits_card(s: &UiState, p: Palette) -> El {
                 .items_center()
                 .justify_between()
                 .child(text("规则命中").font(sans(12.0, 500.0)).color(p.ink2))
-                .child(text("本次会话").font(sans(11.0, 400.0)).color(p.ink3)),
+                .child(
+                    text("今天 · 按连接数")
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3),
+                ),
         )
-        .child(col().w_full().gap(12.0).children(rows))
-        .into_el()
-}
-
-fn top_hosts_card(s: &UiState, p: Palette) -> El {
-    let hosts = s.app.top_hosts();
-    let rows: Vec<El> = if hosts.is_empty() {
-        vec![
-            el().py(24.0).center().child(
-                text("暂无活跃目标流量")
-                    .font(sans(12.0, 400.0))
-                    .color(p.ink3),
-            ),
-        ]
-    } else {
-        hosts
-            .into_iter()
-            .map(|h| {
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(10.0)
-                    .child(app_avatar(&h.badge_char, &h.app, 22.0, p))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(1.0)
-                            .child(
-                                text(&h.host)
-                                    .font(sans(12.0, 500.0))
-                                    .color(p.ink)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(&h.app)
-                                    .font(sans(11.0, 400.0))
-                                    .color(p.ink3)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        text(format_bytes(h.total_bytes))
-                            .font(mono(12.0, 400.0))
-                            .color(p.ink2),
-                    )
-            })
-            .collect()
-    };
-
-    card(p)
-        .key("ov-top-hosts-card")
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(20.0)
-        .gap(14.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(text("流量最多的目标").font(sans(12.0, 500.0)).color(p.ink2))
-                .child(text("本次会话").font(sans(11.0, 400.0)).color(p.ink3)),
-        )
-        .child(col().w_full().gap(12.0).children(rows))
+        .child(col().w_full().gap(11.0).children(rows))
         .into_el()
 }

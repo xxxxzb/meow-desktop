@@ -5,7 +5,7 @@ use std::sync::Arc;
 use meowoo_model::format::{format_bytes, format_rate};
 use meowoo_model::{
     AppState, AppUpdateStatus, HelperServiceState, OutboundMode, Page, SystemProxyState,
-    ThemePreference, TunStatus, UiCommand,
+    ThemePreference, TunStatus, UiCommand, UsageSourceState,
 };
 use rune::{Cursor, Cx, El, Env, Runtime, SystemMaterial, Tx, col, el, icon, row, text};
 
@@ -773,11 +773,7 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         )
         .child(col().w_full().gap(1.0).children(quick_rows));
 
-    let active_sub = app
-        .settings
-        .active_subscription_id
-        .as_deref()
-        .and_then(|id| app.settings.subscriptions.iter().find(|sub| sub.id == id));
+    let active_sub = app.active_subscription();
 
     let mut footer = col().w_full().gap(2.0);
     match &app.app_update {
@@ -873,18 +869,36 @@ pub(crate) fn flyout_card<S: FlyoutTarget>(s: &S, p: Palette, surface: FlyoutSur
         _ => {}
     }
     if let Some(sub) = active_sub {
-        let usage_el = if let (Some(u), Some(t)) = (sub.used_bytes, sub.total_bytes) {
-            let ratio = if t > 0 { u as f32 / t as f32 } else { 0.0 };
-            row()
+        let usage = app.resolve_subscription_usage_view(Some(sub));
+        let usage_el = if usage.source_state != UsageSourceState::Unconfigured
+            && let Some(total) = usage.quota_bytes
+        {
+            let ratio = if total > 0 {
+                (usage.used_bytes as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut r = row()
+                .key("mb-sub-usage")
                 .items_center()
-                .gap(8.0)
-                .child(progress_bar(ratio, 48.0, false, p))
-                .child(
-                    text(compact_quota(u, t))
-                        .font(mono(11.0, 400.0))
-                        .color(p.ink3)
+                .gap(6.0)
+                .child(progress_bar(ratio, 44.0, false, p));
+            if usage.source_state == UsageSourceState::LocalEstimate {
+                r = r.child(
+                    text("估")
+                        .key("mb-sub-est-badge")
+                        .font(sans(10.0, 500.0))
+                        .color(p.accent_text)
                         .group_color(p.accent_ink),
-                )
+                );
+            }
+            r.child(
+                text(compact_quota(usage.used_bytes, total))
+                    .key("mb-sub-quota")
+                    .font(mono(11.0, 400.0))
+                    .color(p.ink3)
+                    .group_color(p.accent_ink),
+            )
         } else {
             el()
         };

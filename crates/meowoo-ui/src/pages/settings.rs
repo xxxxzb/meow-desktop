@@ -4,6 +4,7 @@ use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsMode, HelperServiceState, LogLevel, Port,
     SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
+    UsageSourceState,
 };
 use rune::{Cursor, El, Shadow, col, el, icon, row, text};
 
@@ -492,18 +493,34 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                 l1 = l1.child(tag("本地文件", p));
             }
 
+            let usage = s.app.resolve_subscription_usage_view(Some(sub));
             let mut l2 = row().items_center().gap(10.0);
-            if let (Some(used), Some(total)) = (sub.used_bytes, sub.total_bytes) {
+            if usage.source_state != UsageSourceState::Unconfigured
+                && let Some(total) = usage.quota_bytes
+            {
                 let ratio = if total > 0 {
-                    used as f32 / total as f32
+                    (usage.used_bytes as f32 / total as f32).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                l2 = l2.child(progress_bar(ratio, 160.0, !active, p)).child(
-                    text(format!("{} / {}", format_bytes(used), format_bytes(total)))
-                        .font(mono(11.0, 400.0))
-                        .color(p.ink3),
+                l2 = l2.child(progress_bar(ratio, 148.0, !active, p)).child(
+                    text(format!(
+                        "{} / {}",
+                        format_bytes(usage.used_bytes),
+                        format_bytes(total)
+                    ))
+                    .key(format!("sub-usage-{}", sub.id))
+                    .font(mono(11.0, 400.0))
+                    .color(p.ink3),
                 );
+                if usage.source_state == UsageSourceState::LocalEstimate {
+                    l2 = l2.child(el().key(format!("sub-est-{}", sub.id)).child(pill(
+                        "估算",
+                        p.accent_text,
+                        p.accent_soft,
+                        false,
+                    )));
+                }
             } else {
                 l2 = l2.child(
                     text(format!("{} 个节点", sub.node_count))

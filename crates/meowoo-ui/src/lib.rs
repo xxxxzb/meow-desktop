@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, ConnectionFilter, CoreStatus,
     HelperServiceState, LogLevel, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
-    ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyConflictKind,
+    ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, StatsTab, SystemProxyConflictKind,
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
     UiCommand,
 };
@@ -179,6 +179,36 @@ static SCENES: &[SceneSpec] = &[
     ("drawer-light", |s| {
         load_scene(s, Page::Connections, ThemePreference::Light, false);
         s.app.selected_conn_id = Some("c2".into());
+    }),
+    ("stats", |s| {
+        load_scene(s, Page::Stats, ThemePreference::Dark, false)
+    }),
+    ("stats-light", |s| {
+        load_scene(s, Page::Stats, ThemePreference::Light, false)
+    }),
+    ("stats-empty", |s| {
+        load_scene(s, Page::Stats, ThemePreference::Dark, false);
+        s.app.stats.split_by_range.clear();
+        s.app.traffic_accounting = Default::default();
+        s.app.connections.connections.clear();
+    }),
+    ("stats-usage-provider", |s| {
+        load_stats_usage_scene(s, ThemePreference::Dark, "nebula", false, false)
+    }),
+    ("stats-usage-provider-light", |s| {
+        load_stats_usage_scene(s, ThemePreference::Light, "nebula", false, false)
+    }),
+    ("stats-usage-estimate", |s| {
+        load_stats_usage_scene(s, ThemePreference::Dark, "backup-local", false, false)
+    }),
+    ("stats-usage-estimate-light", |s| {
+        load_stats_usage_scene(s, ThemePreference::Light, "backup-local", false, false)
+    }),
+    ("stats-usage-unset", |s| {
+        load_stats_usage_scene(s, ThemePreference::Dark, "backup-local", true, false)
+    }),
+    ("stats-usage-modal", |s| {
+        load_stats_usage_scene(s, ThemePreference::Dark, "backup-local", false, true)
     }),
     ("rules", |s| {
         load_scene(s, Page::Rules, ThemePreference::Dark, false)
@@ -665,6 +695,10 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.menubar_only = false;
     s.theme_popover_open = false;
     s.scene_rate_ticks.clear();
+    s.stats_config_modal_open = false;
+    s.stats_modal_error = None;
+    s.stats_calibrate_error = None;
+    s.stats_calibrate_edit.clear();
     s.port_error = None;
     s.sub_form_error = None;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
@@ -698,6 +732,24 @@ fn load_overview_5m_scene(
             up_bps,
         })
         .collect();
+    }
+}
+
+fn load_stats_usage_scene(
+    s: &mut UiState,
+    theme: ThemePreference,
+    sub_id: &str,
+    clear_local_quota: bool,
+    open_modal: bool,
+) {
+    load_scene(s, Page::Stats, theme, false);
+    s.app.stats.tab = StatsTab::Usage;
+    s.app.stats.selected_subscription_id = Some(sub_id.into());
+    if clear_local_quota {
+        s.app.settings.usage_estimates.remove(sub_id);
+    }
+    if open_modal {
+        s.open_stats_usage_modal();
     }
 }
 
@@ -1149,6 +1201,7 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
 
 fn on_main_close(s: &mut UiState, tx: &mut Tx) {
     s.theme_popover_open = false;
+    s.stats_config_modal_open = false;
     if !rune::quitting() {
         s.on_main_window_closed();
         if s.should_schedule_poll_timer() {
@@ -1218,18 +1271,22 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         Key::Command('4') => {
-            s.go(Page::Rules);
+            s.go(Page::Stats);
             return true;
         }
         Key::Command('5') => {
-            s.go(Page::Dns);
+            s.go(Page::Rules);
             return true;
         }
         Key::Command('6') => {
+            s.go(Page::Dns);
+            return true;
+        }
+        Key::Command('7') => {
             s.go(Page::Logs);
             return true;
         }
-        Key::Command(',') | Key::Command('7') => {
+        Key::Command(',') | Key::Command('8') => {
             s.go(Page::Settings);
             return true;
         }
@@ -1241,7 +1298,7 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 Page::Rules => Some("rule-search"),
                 Page::Dns => Some("dns-search"),
                 Page::Logs => Some("log-search"),
-                Page::Overview | Page::Settings => None,
+                Page::Overview | Page::Stats | Page::Settings => None,
             };
             if let Some(key) = target {
                 s.theme_popover_open = false;
@@ -1261,6 +1318,10 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     if matches!(ev.key, Key::Escape) {
+        if s.stats_config_modal_open {
+            s.close_stats_usage_modal();
+            return true;
+        }
         if s.theme_popover_open {
             s.theme_popover_open = false;
             return true;

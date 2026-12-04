@@ -3,10 +3,11 @@
 #[cfg(test)]
 use std::cell::Cell;
 
-use meowoo_model::format::format_rate;
+use meowoo_model::SplitBucket;
+use meowoo_model::format::{format_bytes_parts, format_rate};
 use rune::{Color, El, LineCap, Shape, canvas, col, el, row, text};
 
-use crate::theme::{Palette, mono, sample_tri_gradient};
+use crate::theme::{Palette, mono, sample_tri_gradient, sans};
 
 /// Target polyline density across the 640pt Overview chart width for smooth stroke curves.
 /// At 60 samples (10.8pt spacing) this subdivides each cubic segment 3× (178 pts, ~3.6pt spacing);
@@ -635,6 +636,517 @@ fn circle_poly(center: [f32; 2], radius: f32, steps: usize) -> Vec<[f32; 2]> {
             [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
         })
         .collect()
+}
+
+/// Formats a byte axis tick compactly (`0`, `512M`, `20G`, `1.5G`).
+fn format_bytes_axis(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0".into();
+    }
+    let (v, u) = format_bytes_parts(bytes);
+    let short_u = match u {
+        "GB" => "G",
+        "MB" => "M",
+        "KB" => "K",
+        _ => "B",
+    };
+    let clean_v = v
+        .strip_suffix(".00")
+        .or_else(|| v.strip_suffix(".0"))
+        .unwrap_or(&v);
+    format!("{clean_v}{short_u}")
+}
+
+fn nice_three_step_top(max_val: u64, min_floor: u64) -> (f64, f64) {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    const KIB: f64 = 1_024.0;
+
+    let raw_max = max_val.max(min_floor) as f64;
+    let unit = if raw_max >= GIB {
+        GIB
+    } else if raw_max >= MIB {
+        MIB
+    } else if raw_max >= KIB {
+        KIB
+    } else {
+        1.0
+    };
+
+    let raw_step_units = (raw_max / unit * 1.10) / 3.0;
+    let mag = 10f64.powf(raw_step_units.max(1e-6).log10().floor());
+    let norm = raw_step_units / mag;
+    let nice_norm = if norm <= 1.0 {
+        1.0
+    } else if norm <= 1.5 {
+        1.5
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 2.5 {
+        2.5
+    } else if norm <= 4.0 {
+        4.0
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let nice_step = (nice_norm * mag) * unit;
+    let top = (nice_step * 3.0).max(3.0);
+    (nice_step, top)
+}
+
+#[derive(Clone, Copy)]
+struct DashStyle {
+    dash: f32,
+    gap: f32,
+    width: f32,
+    cap: LineCap,
+    color: Color,
+}
+
+/// Draws a dashed straight line segment sequence inside a Rune `Shape`.
+fn draw_dashed_line(mut shape: Shape, a: [f32; 2], b: [f32; 2], style: DashStyle) -> Shape {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 0.5 || style.dash <= 0.0 {
+        return shape;
+    }
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let stride = style.dash + style.gap.max(0.5);
+    let mut pos = 0.0_f32;
+    while pos < dist {
+        let end = (pos + style.dash).min(dist);
+        shape = shape.line(
+            [a[0] + ux * pos, a[1] + uy * pos],
+            [a[0] + ux * end, a[1] + uy * end],
+            style.width,
+            style.cap,
+            style.color,
+        );
+        pos += stride;
+    }
+    shape
+}
+
+/// Builds a rectangle polygon with optional subtle rounded top corners.
+fn bar_rect_poly(x0: f32, y_top: f32, x1: f32, y_bot: f32, round_top: bool) -> Vec<[f32; 2]> {
+    let h = (y_bot - y_top).max(0.0);
+    let w = (x1 - x0).max(0.0);
+    let r = if round_top {
+        (w * 0.2).min(4.0).min(h * 0.45)
+    } else {
+        0.0
+    };
+    if r <= 0.4 {
+        vec![[x0, y_top], [x1, y_top], [x1, y_bot], [x0, y_bot]]
+    } else {
+        vec![
+            [x0, y_bot],
+            [x0, y_top + r],
+            [x0 + r * 0.35, y_top + r * 0.35],
+            [x0 + r, y_top],
+            [x1 - r, y_top],
+            [x1 - r * 0.35, y_top + r * 0.35],
+            [x1, y_top + r],
+            [x1, y_bot],
+        ]
+    }
+}
+
+/// Rune native vector stacked bar chart for proxy + direct traffic per time bucket.
+pub fn split_stacked_bar_chart(buckets: &[SplitBucket], p: Palette) -> El {
+    let n = buckets.len().max(1);
+    let max_bucket = buckets
+        .iter()
+        .map(|b| b.proxy_bytes.saturating_add(b.direct_bytes))
+        .max()
+        .unwrap_or(0);
+    let (nice_step, top) = nice_three_step_top(max_bucket, 1_048_576);
+
+    let vb_w = 560.0_f32;
+    let vb_h = 168.0_f32;
+    let pad_top = 10.0_f32;
+    let pad_bot = 6.0_f32;
+    let plot_h = vb_h - pad_top - pad_bot;
+    let baseline = vb_h - pad_bot;
+
+    let py = |v: u64| -> f32 {
+        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
+        baseline - ratio * plot_h
+    };
+
+    let mut shape = Shape::new().view_box(vb_w, vb_h);
+
+    for k in 0..=3 {
+        let y = py((nice_step * k as f64) as u64);
+        let c = if k == 0 { p.line2 } else { p.line };
+        shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
+    }
+
+    let slot_w = vb_w / n as f32;
+    let bar_w = (slot_w * 0.44).clamp(10.0, 34.0);
+    for (idx, b) in buckets.iter().enumerate() {
+        let cx = (idx as f32 + 0.5) * slot_w;
+        let x0 = cx - bar_w * 0.5;
+        let x1 = cx + bar_w * 0.5;
+        let proxy_top = py(b.proxy_bytes);
+        let total_top = py(b.proxy_bytes.saturating_add(b.direct_bytes));
+
+        let proxy_color = if p.multi_pastel {
+            let t = if n <= 1 {
+                0.5
+            } else {
+                idx as f32 / (n - 1) as f32
+            };
+            sample_tri_gradient(p.chart_stops, t)
+        } else {
+            p.accent_fill
+        };
+
+        let has_direct = b.direct_bytes > 0 && (proxy_top - total_top) >= 0.8;
+        if b.proxy_bytes > 0 && (baseline - proxy_top) >= 0.8 {
+            shape = shape.fill(
+                bar_rect_poly(x0, proxy_top, x1, baseline, !has_direct),
+                proxy_color,
+            );
+        }
+        if has_direct {
+            let gap = if b.proxy_bytes > 0 { 1.2_f32 } else { 0.0 };
+            let direct_bot = (proxy_top - gap).max(total_top + 0.5);
+            shape = shape.fill(bar_rect_poly(x0, total_top, x1, direct_bot, true), p.up);
+        }
+    }
+
+    let axis_labels: Vec<El> = (0..=3)
+        .rev()
+        .map(|k| {
+            let lbl = format_bytes_axis((nice_step * k as f64) as u64);
+            text(lbl).font(mono(10.0, 400.0)).color(p.ink3)
+        })
+        .collect();
+
+    let x_labels: Vec<El> = buckets
+        .iter()
+        .map(|b| {
+            el().grow(1.0).min_w(0.0).center().child(
+                text(&b.label)
+                    .font(mono(10.0, 400.0))
+                    .color(p.ink3)
+                    .truncate(),
+            )
+        })
+        .collect();
+
+    col()
+        .key("stats-split-bar-chart")
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .h(168.0)
+                .gap(8.0)
+                .items_stretch()
+                .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
+                .child(
+                    col()
+                        .w(42.0)
+                        .h_full()
+                        .py(4.0)
+                        .justify_between()
+                        .items_end()
+                        .children(axis_labels),
+                ),
+        )
+        .child(row().w_full().pr(50.0).children(x_labels))
+}
+
+/// Rune native vector donut ring showing proxy, direct, and unclassified traffic shares.
+pub fn split_donut_chart(
+    proxy_bytes: u64,
+    direct_bytes: u64,
+    unclassified_bytes: u64,
+    total_label: String,
+    p: Palette,
+) -> El {
+    let size = 136.0_f32;
+    let center = [size * 0.5, size * 0.5];
+    let outer_r = 59.5_f32;
+    let inner_r = 44.5_f32;
+
+    let mut shape = Shape::new().view_box(size, size);
+
+    // Subtle full background ring built from two seamless half-annulus polygons.
+    shape = shape
+        .fill(
+            annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 32),
+            p.bar_track,
+        )
+        .fill(
+            annular_arc_poly(
+                center,
+                inner_r,
+                outer_r,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                32,
+            ),
+            p.bar_track,
+        );
+
+    let segments = [
+        (proxy_bytes, p.accent_fill),
+        (direct_bytes, p.up),
+        (unclassified_bytes, p.warn),
+    ];
+    let sum: u64 = segments
+        .iter()
+        .fold(0u64, |acc, (v, _)| acc.saturating_add(*v));
+    let non_zero_count = segments.iter().filter(|(v, _)| *v > 0).count();
+
+    if sum > 0 {
+        if non_zero_count == 1 {
+            if let Some((_, color)) = segments.into_iter().find(|(v, _)| *v > 0) {
+                shape = shape
+                    .fill(
+                        annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 36),
+                        color,
+                    )
+                    .fill(
+                        annular_arc_poly(
+                            center,
+                            inner_r,
+                            outer_r,
+                            std::f32::consts::PI,
+                            std::f32::consts::TAU,
+                            36,
+                        ),
+                        color,
+                    );
+            }
+        } else {
+            let gap_rad = 0.045_f32;
+            let mut angle = -std::f32::consts::FRAC_PI_2;
+            for (val, color) in segments {
+                if val == 0 {
+                    continue;
+                }
+                let sweep = (val as f64 / sum as f64) as f32 * std::f32::consts::TAU;
+                let half_gap = (gap_rad * 0.5).min(sweep * 0.25);
+                let seg_start = angle + half_gap;
+                let seg_end = (angle + sweep - half_gap).max(seg_start + 0.008);
+                let draw_sweep = seg_end - seg_start;
+                let steps = ((draw_sweep / std::f32::consts::TAU) * 72.0).ceil() as usize;
+                shape = shape.fill(
+                    annular_arc_poly(center, inner_r, outer_r, seg_start, seg_end, steps.max(6)),
+                    color,
+                );
+                angle += sweep;
+            }
+        }
+    }
+
+    el().key("stats-split-donut-chart")
+        .size(size, size)
+        .child(canvas(shape).size(size, size))
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    col()
+                        .items_center()
+                        .gap(1.0)
+                        .child(text(total_label).font(mono(14.0, 600.0)).color(p.ink))
+                        .child(text("总流量").font(sans(10.5, 400.0)).color(p.ink3)),
+                ),
+        )
+}
+
+/// Builds a closed seam-free annular ring sector polygon (outer arc clockwise + inner arc reversed).
+fn annular_arc_poly(
+    center: [f32; 2],
+    inner_r: f32,
+    outer_r: f32,
+    start_rad: f32,
+    end_rad: f32,
+    steps: usize,
+) -> Vec<[f32; 2]> {
+    let steps = steps.max(2);
+    let mut pts = Vec::with_capacity((steps + 1) * 2);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start_rad + (end_rad - start_rad) * t;
+        pts.push([center[0] + outer_r * a.cos(), center[1] + outer_r * a.sin()]);
+    }
+    for i in (0..=steps).rev() {
+        let t = i as f32 / steps as f32;
+        let a = start_rad + (end_rad - start_rad) * t;
+        pts.push([center[0] + inner_r * a.cos(), center[1] + inner_r * a.sin()]);
+    }
+    pts
+}
+
+/// Rune native vector cumulative subscription usage curve with dashed cycle extrapolation and quota cap line.
+pub fn usage_projection_chart(
+    actual_curve: &[u64],
+    cycle_days: u16,
+    projected_end: u64,
+    quota_bytes: Option<u64>,
+    p: Palette,
+) -> El {
+    let cycle_days = cycle_days.max(2);
+    let actual_max = actual_curve.iter().copied().max().unwrap_or(0);
+    let max_val = actual_max.max(projected_end).max(quota_bytes.unwrap_or(0));
+    let (nice_step, top) = nice_three_step_top(max_val, 10_737_418_240);
+
+    let vb_w = 640.0_f32;
+    let vb_h = 176.0_f32;
+    let pad_top = 12.0_f32;
+    let pad_bot = 8.0_f32;
+    let plot_h = vb_h - pad_top - pad_bot;
+    let baseline = vb_h - pad_bot;
+
+    let px_day = |day_idx: usize| -> f32 {
+        let denom = (cycle_days as usize - 1).max(1) as f32;
+        ((day_idx as f32 / denom) * vb_w).clamp(0.0, vb_w)
+    };
+    let py = |v: u64| -> f32 {
+        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
+        baseline - ratio * plot_h
+    };
+
+    let mut shape = Shape::new().view_box(vb_w, vb_h);
+
+    // Subtle horizontal gridlines
+    for k in 0..=3 {
+        let y = py((nice_step * k as f64) as u64);
+        let c = if k == 0 { p.line2 } else { p.line };
+        shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
+    }
+
+    // Quota cap line (dashed red/amber reference line)
+    if let Some(q) = quota_bytes.filter(|&q| q > 0) {
+        let y_cap = py(q);
+        shape = draw_dashed_line(
+            shape,
+            [0.0, y_cap],
+            [vb_w, y_cap],
+            DashStyle {
+                dash: 7.0,
+                gap: 4.5,
+                width: 1.35,
+                cap: LineCap::Butt,
+                color: p.bad.alpha(0.78),
+            },
+        );
+    }
+
+    // Actual cumulative curve (days 1..=elapsed_days)
+    let pts: Vec<[f32; 2]> = if actual_curve.is_empty() {
+        vec![[0.0, baseline]]
+    } else if actual_curve.len() == 1 {
+        vec![[0.0, py(actual_curve[0])]]
+    } else {
+        actual_curve
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| [px_day(i), py(v)])
+            .collect()
+    };
+
+    let dense = sample_smooth_pts(&pts, 4);
+    let y_min = dense.iter().map(|pt| pt[1]).fold(baseline, f32::min);
+    if p.multi_pastel {
+        shape = fill_tri_gradient_area(
+            shape,
+            &dense,
+            vb_w,
+            y_min,
+            baseline,
+            p.chart_stops,
+            24,
+            12,
+            if p.dark { 0.020 } else { 0.022 },
+        );
+        shape = stroke_tri_gradient_curve(shape, &dense, vb_w, 2.0, p.chart_stops, 24);
+    } else {
+        let slices = 14usize;
+        let slice_alpha = if p.dark { 0.010 } else { 0.016 };
+        for s in 1..=slices {
+            let t = s as f32 / slices as f32;
+            let y_cut = y_min + t * (baseline - y_min);
+            shape = push_fade_band_fills(shape, &dense, y_cut, p.accent_fill.alpha(slice_alpha));
+        }
+        shape = shape.stroke(dense, 2.0, p.accent_fill);
+    }
+
+    // Dashed extrapolation from today through end of billing cycle
+    if let Some(&last_actual) = pts.last() {
+        let end_pt = [vb_w, py(projected_end)];
+        if end_pt[0] - last_actual[0] > 4.0 {
+            let proj_color = match quota_bytes {
+                Some(q) if q > 0 && projected_end > q => p.bad,
+                Some(q) if q > 0 && (projected_end as f64 / q as f64) >= 0.85 => p.warn,
+                _ => p.accent_fill.alpha(0.85),
+            };
+            shape = draw_dashed_line(
+                shape,
+                last_actual,
+                end_pt,
+                DashStyle {
+                    dash: 6.0,
+                    gap: 4.5,
+                    width: 1.75,
+                    cap: LineCap::Round,
+                    color: proj_color,
+                },
+            );
+            shape = shape.fill(
+                circle_poly([end_pt[0] - 2.0, end_pt[1]], 3.0, 14),
+                proj_color,
+            );
+        }
+
+        // Today marker + vertical hairline
+        shape = shape.line(
+            last_actual,
+            [last_actual[0], baseline],
+            1.0,
+            LineCap::Butt,
+            p.accent.alpha(0.32),
+        );
+        shape = shape
+            .fill(circle_poly(last_actual, 6.0, 16), p.accent.alpha(0.20))
+            .fill(circle_poly(last_actual, 3.2, 16), p.accent_2);
+    }
+
+    let axis_labels: Vec<El> = (0..=3)
+        .rev()
+        .map(|k| {
+            let lbl = format_bytes_axis((nice_step * k as f64) as u64);
+            text(lbl).font(mono(10.0, 400.0)).color(p.ink3)
+        })
+        .collect();
+
+    row()
+        .key("stats-usage-projection-chart")
+        .w_full()
+        .h(176.0)
+        .gap(8.0)
+        .items_stretch()
+        .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
+        .child(
+            col()
+                .w(46.0)
+                .h_full()
+                .py(6.0)
+                .justify_between()
+                .items_end()
+                .children(axis_labels),
+        )
 }
 
 #[cfg(test)]

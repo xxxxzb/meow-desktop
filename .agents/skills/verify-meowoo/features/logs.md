@@ -13,7 +13,7 @@ Logs let a user stream and inspect runtime core logs, filter by severity level (
 
 ## How to get to it (user POV)
 
-- Click `日志` (`nav-Logs`) in the left sidebar or press `Cmd+6`.
+- Click `日志` (`nav-Logs`) in the left sidebar or press `Cmd+7`.
 - Click a severity pill (`全部`, `调试`, `信息`, `警告`, `错误`), press `Cmd+F` to focus `log-search`, or click `暂停` (`log-pause`).
 
 ## Driving it with verify-meowoo

@@ -11,7 +11,7 @@ DNS lets a user inspect DNS resolver configuration and Fake-IP/cache status, run
 
 ## How to get to it (user POV)
 
-- Click `DNS` (`nav-Dns`) in the left sidebar or press `Cmd+5`.
+- Click `DNS` (`nav-Dns`) in the left sidebar or press `Cmd+6`.
 - Type a hostname into `dns-query-input` and click `解析` (`dns-query-btn`), or click either cache-flush button.
 
 ## Driving it with verify-meowoo

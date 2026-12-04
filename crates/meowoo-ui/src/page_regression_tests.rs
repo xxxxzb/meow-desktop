@@ -11,9 +11,10 @@ use meowoo_model::{
     ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DelayHistoryEntry,
     DnsMode, HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode,
     PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode,
-    SubscriptionKind, SubscriptionMeta, SystemProxyConflictKind, SystemProxyState,
-    SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TunStatus, UiCommand,
-    UpdateChannel,
+    StatsRange, StatsRankDimension, StatsTab, SubscriptionKind, SubscriptionMeta,
+    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
+    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UsageAlertLevel,
+    UsageSourceState,
 };
 use rune::{
     Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SystemMaterial, col, motion_gate, text,
@@ -5936,4 +5937,603 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
             );
         }
     }
+}
+
+#[test]
+fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
+    let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
+
+    // Navigate to Stats via sidebar button and Cmd+4 shortcut.
+    click_key(&mut rt, "nav-Stats", 0.05);
+    assert_eq!(rt.state.app.page, Page::Stats);
+    assert!(rt.find("page-Stats").is_some());
+
+    rt.update(|s, _| s.go(Page::Overview));
+    rt.frame(0.10);
+    rt.update(|s, tx| {
+        let handled = on_key(
+            s,
+            &KeyEvent {
+                key: Key::Command('4'),
+                mods: Mods::default(),
+            },
+            tx,
+        );
+        assert!(handled);
+    });
+    rt.frame(0.15);
+    assert_eq!(rt.state.app.page, Page::Stats);
+
+    // Core split-tab controls, 90-day retention note, 4 KPIs, stacked bar, and donut (with unclassified).
+    for required in [
+        "stats-tab-split",
+        "stats-tab-usage",
+        "stats-retention-note",
+        "stats-kpi-total",
+        "stats-kpi-proxy",
+        "stats-kpi-direct",
+        "stats-kpi-blocked",
+        "stats-split-bar-chart",
+        "stats-split-donut-chart",
+        "stats-donut-proxy",
+        "stats-donut-direct",
+        "stats-donut-unclassified",
+        "stats-split-rank-card",
+        "stats-rank-row-0",
+    ] {
+        assert!(
+            rt.find(required).is_some(),
+            "expected split-tab element '{required}' to render"
+        );
+    }
+
+    // Export button must NOT exist.
+    assert!(rt.find("stats-export").is_none());
+    assert!(rt.find("stats-export-btn").is_none());
+
+    // Switch across all 4 time windows.
+    for (idx, (key, expected)) in [
+        ("stats-range-today", StatsRange::Today),
+        ("stats-range-30d", StatsRange::Days30),
+        ("stats-range-90d", StatsRange::Days90),
+        ("stats-range-7d", StatsRange::Days7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        click_key(&mut rt, key, 0.20 + idx as f64 * 0.05);
+        assert_eq!(rt.state.app.stats.range, expected);
+        assert!(rt.find("stats-split-bar-chart").is_some());
+    }
+
+    // Scroll down slightly so rank switcher is comfortably inside viewport and click all 4 dimensions.
+    rt.wheel(640.0, 420.0, -240.0);
+    rt.frame(0.45);
+    for (idx, (key, expected)) in [
+        ("stats-rank-domain", StatsRankDimension::Domain),
+        ("stats-rank-rule", StatsRankDimension::Rule),
+        ("stats-rank-node", StatsRankDimension::Node),
+        ("stats-rank-app", StatsRankDimension::App),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        click_key(&mut rt, key, 0.50 + idx as f64 * 0.05);
+        assert_eq!(rt.state.app.stats.rank_dim, expected);
+        assert!(rt.find("stats-rank-row-0").is_some());
+    }
+
+    // Empty state renders cleanly when split dataset and live traffic accounting/connections are empty.
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.traffic_accounting = Default::default();
+        s.app.connections.connections.clear();
+    });
+    rt.frame(0.75);
+    assert!(rt.find("stats-split-empty").is_some());
+    assert!(rt.find("stats-kpi-row").is_none());
+}
+
+#[test]
+fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Stats);
+
+    // Switch to Subscription Usage tab.
+    click_key(&mut rt, "stats-tab-usage", 0.05);
+    assert_eq!(rt.state.app.stats.tab, StatsTab::Usage);
+
+    // 1. Default active subscription (`nebula`) is in ProviderData state.
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().source_state,
+        UsageSourceState::ProviderData
+    );
+    assert!(rt.find("stats-usage-hero-card").is_some());
+    assert!(rt.find("stats-usage-projection-chart").is_some());
+    assert!(rt.find("stats-usage-breakdown-card").is_some());
+
+    // One-click provider calibration syncs baseline and persists SaveSettings + CalibrateSubscriptionUsage.
+    click_key(&mut rt, "stats-calibrate-btn", 0.10);
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("SaveSettings after provider calibration"),
+        UiCommand::SaveSettings(_)
+    ));
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("CalibrateSubscriptionUsage after provider calibration"),
+        UiCommand::CalibrateSubscriptionUsage { ref subscription_id, .. } if subscription_id == "nebula"
+    ));
+    assert!(rt.state.app.toast.is_some());
+
+    // 2. Switch to `backup-local` (`LocalEstimate`, 164 GB / 200 GB = 82% -> Warning highlight).
+    click_key(&mut rt, "stats-sub-backup-local", 0.15);
+    let est = rt.state.app.resolved_stats_usage();
+    assert_eq!(est.source_state, UsageSourceState::LocalEstimate);
+    assert_eq!(
+        est.alert_level,
+        UsageAlertLevel::Warning { threshold_pct: 80 }
+    );
+    assert!(rt.find("stats-usage-alert-badge").is_some());
+    assert!(rt.find("stats-calibrate-in").is_some());
+
+    // Invalid calibration input triggers inline error without dispatching SaveSettings.
+    rt.update(|s, _| {
+        s.stats_calibrate_edit.replace_text("-5");
+        s.app.toast = None;
+    });
+    rt.frame(0.20);
+    click_key(&mut rt, "stats-calibrate-btn", 0.25);
+    assert!(rt.state.stats_calibrate_error.is_some());
+    assert!(rt.find("stats-calibrate-err").is_some());
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Valid calibration to 184 GB (92%) crosses 80% & 90% -> fires ONE Warning toast for 90%.
+    rt.update(|s, _| {
+        s.stats_calibrate_edit.replace_text("184");
+    });
+    rt.frame(0.30);
+    click_key(&mut rt, "stats-calibrate-btn", 0.35);
+    assert!(rt.state.stats_calibrate_error.is_none());
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("SaveSettings after local calibration"),
+        UiCommand::SaveSettings(_)
+    ));
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("CalibrateSubscriptionUsage after local calibration"),
+        UiCommand::CalibrateSubscriptionUsage { ref subscription_id, .. } if subscription_id == "backup-local"
+    ));
+    let first_toast = rt.state.app.toast.clone().expect("90% alert toast emitted");
+    assert_eq!(first_toast.level, ToastLevel::Warning);
+    assert!(first_toast.title.contains("90%"));
+
+    // Re-calibrating to 188 GB (94%) in the SAME cycle must NOT re-fire 80% or 90% alert toast.
+    rt.update(|s, _| {
+        s.app.toast = None;
+        s.stats_calibrate_edit.replace_text("188");
+    });
+    rt.frame(0.40);
+    click_key(&mut rt, "stats-calibrate-btn", 0.45);
+    let _ = cmd_rx.try_recv().expect("SaveSettings dispatched");
+    let _ = cmd_rx
+        .try_recv()
+        .expect("CalibrateSubscriptionUsage dispatched");
+    let second_toast = rt
+        .state
+        .app
+        .toast
+        .clone()
+        .expect("calibration success toast");
+    assert_eq!(second_toast.level, ToastLevel::Success);
+
+    // Calibrating to 206 GB (103%) crosses 100% -> fires Critical Error toast once.
+    rt.update(|s, _| {
+        s.app.toast = None;
+        s.stats_calibrate_edit.replace_text("206");
+    });
+    rt.frame(0.50);
+    click_key(&mut rt, "stats-calibrate-btn", 0.55);
+    let _ = cmd_rx.try_recv().expect("SaveSettings dispatched");
+    let _ = cmd_rx
+        .try_recv()
+        .expect("CalibrateSubscriptionUsage dispatched");
+    let crit_toast = rt.state.app.toast.clone().expect("100% critical toast");
+    assert_eq!(crit_toast.level, ToastLevel::Error);
+    assert!(crit_toast.title.contains("超出"));
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().alert_level,
+        UsageAlertLevel::Critical { threshold_pct: 100 }
+    );
+
+    // 3. Open Usage Config modal, test validation, toggle auto-multiplier, and save.
+    click_key(&mut rt, "stats-usage-settings-btn", 0.60);
+    assert!(rt.state.stats_config_modal_open);
+    assert!(rt.find("stats-usage-modal").is_some());
+
+    // Invalid reset day shows inline modal error.
+    rt.update(|s, _| {
+        s.stats_modal_reset_edit.replace_text("35");
+    });
+    rt.frame(0.65);
+    click_key(&mut rt, "stats-modal-save", 0.70);
+    assert!(rt.state.stats_modal_error.is_some());
+    assert!(rt.find("stats-modal-error").is_some());
+    assert!(rt.state.stats_config_modal_open);
+
+    // Fix reset day to 15, pick 500 GB preset, toggle auto-parse multiplier off, and save.
+    rt.update(|s, _| {
+        s.stats_modal_reset_edit.replace_text("15");
+    });
+    rt.frame(0.75);
+    click_key(&mut rt, "stats-quota-preset-500", 0.80);
+    click_key(&mut rt, "stats-modal-auto-mult", 0.85);
+    click_key(&mut rt, "stats-modal-save", 0.90);
+    assert!(!rt.state.stats_config_modal_open);
+    let saved_cmd = cmd_rx.try_recv().expect("SaveSettings after modal save");
+    let UiCommand::SaveSettings(saved_cfg) = saved_cmd else {
+        panic!("expected SaveSettings");
+    };
+    let ledger_cmd = cmd_rx
+        .try_recv()
+        .expect("ConfigureSubscriptionUsage after modal save");
+    assert!(matches!(
+        ledger_cmd,
+        UiCommand::ConfigureSubscriptionUsage {
+            ref subscription_id,
+            ref config,
+        } if subscription_id == "backup-local"
+            && config.enabled
+            && config.quota_bytes == Some(500 * 1_073_741_824)
+            && config.reset_day == Some(15)
+    ));
+    let saved_est = saved_cfg.usage_estimate_for(Some("backup-local"));
+    assert_eq!(saved_est.reset_day, 15);
+    assert_eq!(saved_est.quota_bytes, Some(500 * 1_073_741_824));
+    assert!(!saved_est.auto_parse_multiplier);
+
+    // 4. Open modal again and dismiss via Escape; reopen and clear local config -> Unconfigured state.
+    click_key(&mut rt, "stats-usage-settings-btn", 0.95);
+    assert!(rt.state.stats_config_modal_open);
+    rt.update(|s, tx| {
+        let handled = on_key(
+            s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+        assert!(handled);
+    });
+    rt.frame(1.0);
+    assert!(!rt.state.stats_config_modal_open);
+
+    click_key(&mut rt, "stats-usage-settings-btn", 1.05);
+    click_key(&mut rt, "stats-modal-clear", 1.10);
+    let _ = cmd_rx.try_recv().expect("SaveSettings after clear");
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("ConfigureSubscriptionUsage after clear"),
+        UiCommand::ConfigureSubscriptionUsage {
+            ref subscription_id,
+            ref config,
+        } if subscription_id == "backup-local" && !config.enabled && config.quota_bytes.is_none()
+    ));
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().source_state,
+        UsageSourceState::Unconfigured
+    );
+    assert!(rt.find("stats-usage-unset-card").is_some());
+    assert!(rt.find("stats-unset-config-btn").is_some());
+}
+
+#[test]
+fn stats_page_dark_light_and_sizes_have_no_overflow_clip_or_traffic_light_overlap() {
+    for mode in [ThemePreference::Dark, ThemePreference::Light] {
+        let is_dark = mode == ThemePreference::Dark;
+        for (w, h) in [(1280.0, 820.0), (960.0, 640.0)] {
+            // Check Split populated, Usage ProviderData, Usage LocalEstimate, Usage Unconfigured, and Open Modal.
+            let mut app = AppState::demo_fixture(mode, false);
+            app.page = Page::Stats;
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                (w, h),
+                Env::new(is_dark, 2.0),
+            );
+            rt.frame(0.0);
+
+            for key in [
+                "page-Stats",
+                "stats-kpi-total",
+                "stats-kpi-blocked",
+                "stats-split-bar-card",
+                "stats-split-donut-card",
+                "stats-split-rank-card",
+            ] {
+                let ([x, _y, cw, ch], _) = rt
+                    .presented(key)
+                    .unwrap_or_else(|| panic!("{mode:?} {w}x{h}: missing {key}"));
+                assert!(
+                    x >= -0.5 && x + cw <= w + 0.5 && ch > 20.0,
+                    "{mode:?} {w}x{h} {key}: invalid bounds [{x}, {cw}, {ch}]"
+                );
+            }
+
+            // Switch to Usage LocalEstimate + open modal and verify modal clears traffic lights & window bounds.
+            rt.update(|s, _| {
+                s.app.stats.tab = StatsTab::Usage;
+                s.app.stats.selected_subscription_id = Some("backup-local".into());
+            });
+            rt.frame(0.05);
+            for key in [
+                "stats-usage-hero-card",
+                "stats-usage-curve-card",
+                "stats-usage-breakdown-card",
+            ] {
+                let ([x, _y, cw, ch], _) = rt
+                    .presented(key)
+                    .unwrap_or_else(|| panic!("{mode:?} {w}x{h}: missing {key}"));
+                assert!(
+                    x >= -0.5 && x + cw <= w + 0.5 && ch > 40.0,
+                    "{mode:?} {w}x{h} {key}: invalid bounds [{x}, {cw}, {ch}]"
+                );
+            }
+
+            rt.update(|s, _| s.open_stats_usage_modal());
+            rt.frame(0.10);
+            let ([mx, my, mw, mh], _) = rt
+                .presented("stats-usage-modal")
+                .unwrap_or_else(|| panic!("{mode:?} {w}x{h}: missing stats-usage-modal"));
+            assert!(
+                mx >= 0.0 && my >= 46.0 && mx + mw <= w + 0.5 && my + mh <= h + 0.5,
+                "{mode:?} {w}x{h}: modal bounds [{mx}, {my}, {mw}, {mh}] overflow or collide with traffic lights"
+            );
+        }
+    }
+}
+
+#[test]
+fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_alerts() {
+    use meowoo_model::{
+        CivilDate, DailyTrafficBucket, SECS_PER_DAY, StatsUsageConfig, TrafficAccountingSummary,
+        TrafficSplitBytes,
+    };
+
+    const GIB: u64 = 1_073_741_824;
+
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+
+    // Start from a clean live AppState (NO demo fixtures in `stats.split_by_range` or `usage_telemetry_by_sub`).
+    let mut app = AppState::default();
+    app.page = Page::Stats;
+    app.settings.active_subscription_id = Some("live-sub".into());
+    app.settings.subscriptions = vec![SubscriptionMeta {
+        id: "live-sub".into(),
+        name: "Live Self-Hosted".into(),
+        kind: SubscriptionKind::LocalFile,
+        ..SubscriptionMeta::default()
+    }];
+    app.settings.usage_estimates.insert(
+        "live-sub".into(),
+        StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            reset_day: 1,
+            alerts_enabled: true,
+            alert_thresholds_pct: vec![80, 90, 100],
+            ..StatsUsageConfig::default()
+        },
+    );
+
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("stats-split-empty").is_some());
+
+    // Push live BackendEvent::TrafficAccounting at 2026-12-18 with 82 GB proxy traffic -> crosses 80%.
+    let dec18 = CivilDate::try_new(2026, 12, 18).expect("valid date");
+    let dec18_epoch = dec18.to_unix_days() as u64;
+    let acc_82 = TrafficAccountingSummary {
+        as_of_unix: dec18_epoch * SECS_PER_DAY + 43_200,
+        today: TrafficSplitBytes {
+            proxy_up: 2 * GIB,
+            proxy_down: 10 * GIB,
+            direct_up: GIB,
+            direct_down: 3 * GIB,
+        },
+        last_7d: TrafficSplitBytes {
+            proxy_up: 12 * GIB,
+            proxy_down: 70 * GIB,
+            direct_up: 4 * GIB,
+            direct_down: 16 * GIB,
+        },
+        daily_history: vec![DailyTrafficBucket {
+            day_epoch: dec18_epoch,
+            date: "2026-12-18".into(),
+            split: TrafficSplitBytes {
+                proxy_up: 12 * GIB,
+                proxy_down: 70 * GIB,
+                direct_up: 4 * GIB,
+                direct_down: 16 * GIB,
+            },
+        }],
+        ..TrafficAccountingSummary::default()
+    };
+    ev_tx
+        .send(BackendEvent::TrafficAccounting(Box::new(acc_82.clone())))
+        .expect("send live accounting");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.05);
+
+    // Split tab now renders live backend traffic (no longer stuck on empty state).
+    assert!(rt.find("stats-split-empty").is_none());
+    assert!(rt.find("stats-kpi-total").is_some());
+    assert!(rt.find("stats-split-bar-chart").is_some());
+
+    // Live 80% threshold alert fired automatically and persisted SaveSettings.
+    let t80 = rt.state.app.toast.clone().expect("80% live alert toast");
+    assert_eq!(t80.level, ToastLevel::Warning);
+    assert!(t80.title.contains("80%"));
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("SaveSettings persisted fired alert"),
+        UiCommand::SaveSettings(_)
+    ));
+
+    // Real billing cycle computed from as_of_unix (Dec 18 / 31 days -> NOT hardcoded elapsed=1 30x blowup!).
+    let usage = rt.state.app.resolved_stats_usage();
+    assert_eq!(usage.cycle_key, "2026-12-01");
+    assert_eq!(usage.cycle_days, 31);
+    assert_eq!(usage.elapsed_days, 18);
+    assert_eq!(usage.used_bytes, 82 * GIB);
+    assert!(
+        usage.projected_end_bytes < 160 * GIB,
+        "extrapolation must use real elapsed_days=18, got {}",
+        usage.projected_end_bytes
+    );
+
+    // Second live update at 85% in the SAME cycle must NOT re-emit 80% toast.
+    rt.update(|s, _| {
+        s.app.toast = None;
+    });
+    let mut acc_85 = acc_82;
+    acc_85.daily_history[0].split.proxy_down = 73 * GIB;
+    ev_tx
+        .send(BackendEvent::TrafficAccounting(Box::new(acc_85)))
+        .expect("send second live accounting");
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    assert!(rt.state.app.toast.is_none());
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Rolling into a new billing cycle (2027-01-05) allows 80% threshold to fire once again.
+    let jan5_epoch = CivilDate::try_new(2027, 1, 5)
+        .expect("valid date")
+        .to_unix_days() as u64;
+    let acc_next_cycle = TrafficAccountingSummary {
+        as_of_unix: jan5_epoch * SECS_PER_DAY + 43_200,
+        daily_history: vec![DailyTrafficBucket {
+            day_epoch: jan5_epoch,
+            date: "2027-01-05".into(),
+            split: TrafficSplitBytes {
+                proxy_up: 10 * GIB,
+                proxy_down: 71 * GIB,
+                ..TrafficSplitBytes::default()
+            },
+        }],
+        ..TrafficAccountingSummary::default()
+    };
+    ev_tx
+        .send(BackendEvent::TrafficAccounting(Box::new(acc_next_cycle)))
+        .expect("send next cycle accounting");
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    let next_toast = rt
+        .state
+        .app
+        .toast
+        .clone()
+        .expect("new cycle 80% alert fires once");
+    assert_eq!(next_toast.level, ToastLevel::Warning);
+    assert!(next_toast.title.contains("80%"));
+}
+
+#[test]
+fn stats_toggling_auto_multiplier_after_calibration_preserves_used_and_future_delta() {
+    const GIB: u64 = 1_073_741_824;
+
+    let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-tab-usage", 0.05);
+    click_key(&mut rt, "stats-sub-backup-local", 0.10);
+
+    // Calibrate to 170 GB while auto_parse_multiplier is ON.
+    rt.update(|s, _| {
+        s.stats_calibrate_edit.replace_text("170");
+    });
+    rt.frame(0.15);
+    click_key(&mut rt, "stats-calibrate-btn", 0.20);
+    assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 170 * GIB);
+
+    // Toggle auto_parse_multiplier OFF via modal -> used_bytes must remain 170 GB (no jump/drop).
+    click_key(&mut rt, "stats-usage-settings-btn", 0.25);
+    click_key(&mut rt, "stats-modal-auto-mult", 0.30);
+    click_key(&mut rt, "stats-modal-save", 0.35);
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().used_bytes,
+        170 * GIB,
+        "toggling auto_parse_multiplier after calibration must not jump or drop used_bytes"
+    );
+
+    // Add 5 GB raw traffic on a 2x node (now billed at 1x because auto-parse is OFF) -> must add 5 GB, NOT be swallowed!
+    rt.update(|s, _| {
+        if let Some(tel) = s.app.stats.usage_telemetry_by_sub.get_mut("backup-local") {
+            tel.node_raw_bytes[0].1 += 5 * GIB;
+        }
+    });
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().used_bytes,
+        175 * GIB,
+        "future traffic after toggling auto_parse_multiplier off must accumulate without being swallowed"
+    );
+}
+
+#[test]
+fn stats_modal_pinned_target_aborts_cleanly_if_subscription_deleted_in_background() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-tab-usage", 0.05);
+    click_key(&mut rt, "stats-sub-backup-local", 0.10);
+
+    // Open modal targeting `backup-local`.
+    click_key(&mut rt, "stats-usage-settings-btn", 0.15);
+    assert_eq!(
+        rt.state.stats_modal_target_sub_id.as_deref(),
+        Some("backup-local")
+    );
+
+    // Background deletion removes `backup-local` while modal is open.
+    rt.update(|s, _| {
+        s.app
+            .settings
+            .subscriptions
+            .retain(|sub| sub.id != "backup-local");
+    });
+    rt.frame(0.20);
+
+    // Clicking Save must abort cleanly without writing to `nebula`.
+    click_key(&mut rt, "stats-quota-preset-500", 0.25);
+    click_key(&mut rt, "stats-modal-save", 0.30);
+    assert!(!rt.state.stats_config_modal_open);
+    assert!(
+        rt.state
+            .app
+            .settings
+            .usage_estimate_for(Some("nebula"))
+            .quota_bytes
+            .is_none(),
+        "deleting pinned modal target must never corrupt another subscription"
+    );
+    assert!(cmd_rx.try_recv().is_err());
 }

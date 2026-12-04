@@ -15,7 +15,7 @@ Rules let a user inspect routing rules and rule providers, filter rules by targe
 
 ## How to get to it (user POV)
 
-- Click `规则` (`nav-Rules`) in the left sidebar or press `Cmd+4`.
+- Click `规则` (`nav-Rules`) in the left sidebar or press `Cmd+5`.
 - Click a target filter chip, press `Cmd+F` to focus `rule-search`, click `添加规则` (`rule-add-open`), or toggle a row's switch (`rule-sw-0`).
 
 ## Driving it with verify-meowoo

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::rule_overlay::{BOOTSTRAP_RULE_SCOPE, RuleOverlay};
+use crate::stats::StatsUsageConfig;
 use crate::types::{ColorTheme, DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,9 @@ pub struct AppSettings {
     /// Per-subscription (or bootstrap) structured rule overlays (`add` / `reorder` / `disable`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rule_overlays: BTreeMap<String, RuleOverlay>,
+    /// Per-subscription local quota estimation, billing reset day, node multiplier & alert configs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage_estimates: BTreeMap<String, StatsUsageConfig>,
 }
 
 impl Default for AppSettings {
@@ -105,6 +109,7 @@ impl Default for AppSettings {
             active_subscription_id: None,
             subscriptions: Vec::new(),
             rule_overlays: BTreeMap::new(),
+            usage_estimates: BTreeMap::new(),
         }
     }
 }
@@ -147,6 +152,28 @@ impl AppSettings {
             .is_some_and(RuleOverlay::is_empty)
         {
             self.rule_overlays.remove(key);
+        }
+    }
+
+    #[must_use]
+    pub fn usage_estimate_for(&self, subscription_id: Option<&str>) -> StatsUsageConfig {
+        let key = Self::rule_scope_key(subscription_id);
+        self.usage_estimates.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn usage_estimate_mut(&mut self, subscription_id: Option<&str>) -> &mut StatsUsageConfig {
+        let key = Self::rule_scope_key(subscription_id).to_string();
+        self.usage_estimates.entry(key).or_default()
+    }
+
+    pub fn prune_default_usage_estimate(&mut self, subscription_id: Option<&str>) {
+        let key = Self::rule_scope_key(subscription_id);
+        if self
+            .usage_estimates
+            .get(key)
+            .is_some_and(StatsUsageConfig::is_default_empty)
+        {
+            self.usage_estimates.remove(key);
         }
     }
 }

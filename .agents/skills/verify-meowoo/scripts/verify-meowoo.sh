@@ -46,7 +46,7 @@ cmd_doctor() {
   local count
   count="$(printf '%s\n' "$scenes" | wc -l | tr -d ' ')"
   echo "[doctor] binary: OK (${BIN}, ${count} scenes)"
-  for required in overview proxies proxies-empty connections drawer settings; do
+  for required in overview proxies proxies-empty connections stats drawer settings; do
     if ! printf '%s\n' "$scenes" | grep -qx "$required"; then
       echo "[doctor] FAIL: expected scene '${required}' missing" >&2
       exit 1

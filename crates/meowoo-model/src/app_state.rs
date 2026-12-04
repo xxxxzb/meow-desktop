@@ -15,6 +15,10 @@ use crate::settings::{
     AppSettings, HelperServiceState, SubscriptionKind, SubscriptionMeta, SystemProxyState,
     SystemProxyTakeoverPrompt, TunStatus,
 };
+use crate::stats::{
+    ResolvedUsageView, SplitPeriodData, StatsState, StatsUsageConfig,
+    build_split_period_from_accounting, resolve_usage_view,
+};
 use crate::traffic_ledger::{SubscriptionUsageConfig, TrafficAccountingSummary};
 use crate::types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
@@ -29,6 +33,7 @@ pub const MAX_LOG_ENTRIES: usize = 1_000;
 pub enum ToastLevel {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -314,6 +319,8 @@ pub struct AppState {
     pub toast: Option<ToastNotice>,
     pub toast_details_open: bool,
 
+    pub stats: StatsState,
+
     // Previous byte totals per connection id for delta speed calculation
     prev_conn_bytes: BTreeMap<String, (u64, u64)>,
 }
@@ -385,6 +392,7 @@ impl Default for AppState {
             port_draft: Port::DEFAULT_MIXED.to_string(),
             toast: None,
             toast_details_open: false,
+            stats: StatsState::default(),
             prev_conn_bytes: BTreeMap::new(),
         }
     }
@@ -613,6 +621,53 @@ impl AppState {
     #[must_use]
     pub fn active_mixed_port(&self) -> Port {
         self.active_port.unwrap_or(self.settings.mixed_port)
+    }
+
+    /// Returns the subscription currently targeted on the Subscription Usage tab.
+    #[must_use]
+    pub fn stats_target_subscription(&self) -> Option<&SubscriptionMeta> {
+        if let Some(id) = self.stats.selected_subscription_id.as_deref()
+            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
+        {
+            return Some(sub);
+        }
+        if let Some(id) = self.settings.active_subscription_id.as_deref()
+            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
+        {
+            return Some(sub);
+        }
+        self.settings.subscriptions.first()
+    }
+
+    /// Resolves the split-routing dataset for the active window, preferring explicit fixture data
+    /// when loaded and otherwise deriving live analytics from [`TrafficAccountingSummary`] and
+    /// active connections.
+    #[must_use]
+    pub fn resolved_split_period(&self) -> SplitPeriodData {
+        if let Some(fixture) = self.stats.active_split() {
+            return fixture.clone();
+        }
+        build_split_period_from_accounting(
+            self.stats.range,
+            &self.traffic_accounting,
+            &self.connections,
+        )
+    }
+
+    /// Resolves the subscription usage view model for the Stats page, integrating live backend
+    /// [`TrafficAccountingSummary`] and real billing-cycle dates when present.
+    #[must_use]
+    pub fn resolved_stats_usage(&self) -> ResolvedUsageView {
+        let sub = self.stats_target_subscription();
+        let sub_id = sub.map(|s| s.id.as_str());
+        let cfg = self.settings.usage_estimate_for(sub_id);
+        let tel = sub_id.and_then(|id| self.stats.usage_telemetry_by_sub.get(id));
+        let accounting = (self.traffic_accounting.as_of_unix > 0
+            || !self.traffic_accounting.daily_history.is_empty()
+            || !self.traffic_accounting.subscription_usages.is_empty())
+        .then_some(&self.traffic_accounting);
+        let connections = (!self.connections.connections.is_empty()).then_some(&self.connections);
+        resolve_usage_view(sub, &cfg, tel, accounting, connections)
     }
 
     /// Calibrates `uptime_secs` from `CoreStatus::Running { started_at_unix, .. }` against `now_unix`.
@@ -1558,6 +1613,18 @@ impl AppState {
                 updated_label: Some("已关联源文件".into()),
             },
         ];
+
+        // Stats fixture (split-routing 4 windows + usage telemetry + local estimate config for backup-local)
+        state.stats = StatsState::demo_fixture();
+        state.settings.usage_estimates.insert(
+            "backup-local".into(),
+            StatsUsageConfig {
+                quota_bytes: Some(200 * 1_073_741_824),
+                reset_day: 1,
+                auto_parse_multiplier: true,
+                ..StatsUsageConfig::default()
+            },
+        );
 
         state
     }

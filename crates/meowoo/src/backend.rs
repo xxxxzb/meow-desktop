@@ -3078,6 +3078,7 @@ async fn handle_command<
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             settings.subscriptions.retain(|s| s.id != id);
             settings.rule_overlays.remove(&id);
+            settings.usage_estimates.remove(&id);
             accounting.remove_subscription(&id, unix_now());
             let _ = std::fs::remove_file(dirs.profile_path(&id));
             let _ = std::fs::remove_file(dirs.profile_source_path(&id));
@@ -3179,6 +3180,7 @@ async fn handle_command<
         UiCommand::SaveSettings(next) => {
             settings.theme = next.theme;
             settings.color_theme = next.color_theme;
+            settings.usage_estimates = next.usage_estimates;
             save_settings(dirs, settings);
         }
         UiCommand::SetUiVisibility {

@@ -3,7 +3,7 @@
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
     AppUpdateStatus, ColorTheme, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode,
-    Page, TunStatus, UiCommand,
+    Page, STATS_RETENTION_DAYS, StatsTab, TunStatus, UiCommand,
 };
 use rune::{Cursor, Cx, El, MotionIntent, ScrollSpec, Spring, col, el, icon, row, text};
 
@@ -43,6 +43,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         Page::Overview => pages::overview::view(s, p),
         Page::Proxies => pages::proxies::view(s, p, content_w, content_h),
         Page::Connections => pages::connections::view(s, p),
+        Page::Stats => pages::stats::view(s, p, content_w),
         Page::Rules => pages::rules::view(s, p, content_w),
         Page::Dns => pages::dns::view(s, p),
         Page::Logs => pages::logs::view(s, p),
@@ -168,6 +169,19 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
+    // Stats usage estimation config modal (scrims avoid macOS traffic lights in top-left 84x46pt; Esc handled in on_key)
+    if s.app.page == Page::Stats && s.stats_config_modal_open {
+        root = root
+            .child(
+                el().key("stats-modal-scrim-top")
+                    .pin(Some(84.0), Some(0.0), Some(0.0), None)
+                    .h(46.0)
+                    .fill(p.shadow_color(if p.dark { 0.48 } else { 0.20 }))
+                    .on_press(|st: &mut UiState| st.close_stats_usage_modal()),
+            )
+            .child(pages::stats::usage_config_modal(s, p));
+    }
+
     // Floating single-slot notice (takeover confirmation stays at bottom-right and takes precedence;
     // global toast sits bottom-center of the main content area so right-aligned controls stay clear
     // even at the 960x640 minimum window size).
@@ -216,12 +230,13 @@ fn nav_item_y(page: Page) -> f32 {
         Page::Overview => 0,
         Page::Proxies => 1,
         Page::Connections => 2,
-        // Slot 3 is the "工具" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
-        Page::Rules => 4,
-        Page::Dns => 5,
-        Page::Logs => 6,
-        // Slot 7 is the "偏好" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
-        Page::Settings => 8,
+        Page::Stats => 3,
+        // Slot 4 is the "工具" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
+        Page::Rules => 5,
+        Page::Dns => 6,
+        Page::Logs => 7,
+        // Slot 8 is the "偏好" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
+        Page::Settings => 9,
     };
     slot as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
 }
@@ -316,6 +331,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
             &icons::CONNECTIONS,
             (conn_count > 0).then(|| format_count(conn_count as u64)),
         ))
+        .child(nav_btn(Page::Stats, &icons::STATS, None))
         .child(nav_section("工具"))
         .child(nav_btn(
             Page::Rules,
@@ -560,6 +576,10 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
                 "实时更新".into()
             }
         }
+        Page::Stats => match s.app.stats.tab {
+            StatsTab::Split => format!("分流统计 · 保留最近 {STATS_RETENTION_DAYS} 天"),
+            StatsTab::Usage => "订阅用量 · 消耗与周期外推".into(),
+        },
         Page::Rules => "自上而下匹配，命中第一条即停止".into(),
         Page::Dns => format!("{} · 加密上游", s.app.settings.dns_mode.label()),
         Page::Logs => "内核实时输出".into(),

@@ -9,6 +9,7 @@ pub mod core_machine;
 pub mod format;
 pub mod rule_overlay;
 pub mod settings;
+pub mod stats;
 pub mod subscription_usage;
 pub mod traffic_ledger;
 pub mod traffic_stats;
@@ -37,6 +38,13 @@ pub use rule_overlay::{
 pub use settings::{
     AppSettings, HelperServiceState, PAC_AUTO_CONFIG_ENDPOINT, SubscriptionKind, SubscriptionMeta,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
+};
+pub use stats::{
+    MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitBucket, SplitPeriodData,
+    SplitRankItem, StatsRange, StatsRankDimension, StatsState, StatsTab, StatsUsageConfig,
+    USAGE_ALERT_THRESHOLDS, UsageAlertLevel, UsageCalibration, UsageCycleTelemetry,
+    UsageNodeBreakdownRow, UsageSourceState, build_split_period_from_accounting,
+    evaluate_usage_alert, resolve_node_multiplier, resolve_usage_view,
 };
 pub use subscription_usage::{
     BillingCycle, BillingCycleRule, CalibrationAnchor, CalibrationRecord, CalibrationSource,

@@ -1513,6 +1513,32 @@ mod tests {
             verify_privileged_config(&long_host).is_err(),
             "oversized hosts value must be rejected"
         );
+        for bad_listen in [
+            "localhost:5353",
+            "::1:5353",
+            "[127.0.0.1]:5353",
+            "127.0.0.1:+5353",
+        ] {
+            let yaml = format!("dns:\n  enable: true\n  listen: \"{bad_listen}\"\n");
+            assert!(
+                verify_privileged_config(&yaml).is_err(),
+                "invalid dns.listen '{bad_listen}' must be rejected"
+            );
+        }
+        for bad_hosts in [
+            "hosts:\n  a.test: localhost\n",
+            "hosts:\n  a.test: system\n",
+            "hosts:\n  a.test: dhcp://en0\n",
+            "hosts:\n  a.test: 1.1.1.1,8.8.8.8\n",
+            "hosts:\n  a.test: 192.168.1.0/24\n",
+            "hosts:\n  a.test: \"[::1]\"\n",
+            "hosts:\n  a.test:\n    - 198.51.100.1\n    - target.example.test\n",
+        ] {
+            assert!(
+                verify_privileged_config(bad_hosts).is_err(),
+                "meow-incompatible hosts must be rejected: {bad_hosts}"
+            );
+        }
     }
 
     #[tokio::test]

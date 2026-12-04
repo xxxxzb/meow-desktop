@@ -20,6 +20,33 @@ mod lifecycle_tests {
         Port::try_new(l.local_addr().unwrap().port()).unwrap()
     }
 
+    async fn meow_test_output(
+        binary: &std::path::Path,
+        home: &std::path::Path,
+        config: &std::path::Path,
+    ) -> String {
+        let out = tokio::process::Command::new(binary)
+            .arg("-t")
+            .arg("-d")
+            .arg(home)
+            .arg("-f")
+            .arg(config)
+            .output()
+            .await
+            .expect("spawn meow -t");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success(),
+            "meow -t failed with status {:?}:\n{combined}",
+            out.status.code()
+        );
+        combined
+    }
+
     #[tokio::test]
     async fn generated_config_validates_spawns_and_health_checks_real_meow() {
         let tmp = tempfile::tempdir().unwrap();
@@ -130,6 +157,7 @@ dns:
     - udp://127.0.0.1:{dns_port}
   nameserver:
     - https://223.5.5.5/dns-query
+  respect-rules: true
   nftset:
     cn: inet#table#set
 proxies:
@@ -158,7 +186,8 @@ rules:
                 .unwrap();
         let parsed: serde_json::Value = serde_saphyr::from_str(&preserved_yaml).unwrap();
         assert_eq!(parsed["ipv6"], false);
-        assert_eq!(parsed["dns"]["ipv6"], false);
+        assert!(parsed["dns"].get("ipv6").is_none());
+        assert!(parsed["dns"].get("respect-rules").is_none());
         assert_eq!(parsed["dns"]["use-hosts"], true);
         assert_eq!(parsed["dns"]["listen"], format!("127.0.0.1:{dns_port}"));
         assert!(parsed["dns"].get("nftset").is_none());
@@ -168,23 +197,28 @@ rules:
         );
 
         atomic_write_private(&dirs.config_yaml, preserved_yaml.as_bytes()).unwrap();
-        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
-            .await
-            .expect("subscription-preserved DNS/hosts config must pass real `meow -t`");
+        let sub_check_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+        assert!(
+            !sub_check_log.contains("unknown keys in dns"),
+            "unexpected unknown DNS key warning:\n{sub_check_log}"
+        );
 
         let secret = ensure_secret_file(&dirs).unwrap();
         let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
         let client = CoreClient::new(
             ControlEndpoint::Unix(dirs.control_sock.clone()),
-            Some(secret),
+            Some(secret.clone()),
         );
         health_check(&client, mixed_port.get(), Duration::from_secs(5))
             .await
             .expect("real meow should run cleanly with preserved subscription DNS & hosts");
+        let live_cfg = client.configs().await.unwrap();
+        assert!(!live_cfg.ipv6);
         core.stop_gracefully().await;
 
+        let override_mixed_port = free_port();
         let override_settings = AppSettings {
-            mixed_port: free_port(),
+            mixed_port: override_mixed_port,
             dns_strategy: DnsConfigStrategy::Override,
             ipv6: true,
             ..AppSettings::default()
@@ -198,13 +232,351 @@ rules:
         .unwrap();
         let override_parsed: serde_json::Value = serde_saphyr::from_str(&override_yaml).unwrap();
         assert_eq!(override_parsed["ipv6"], true);
-        assert_eq!(override_parsed["dns"]["ipv6"], true);
+        assert!(override_parsed["dns"].get("ipv6").is_none());
         assert!(override_parsed.get("hosts").is_none());
         assert!(override_parsed["dns"].get("listen").is_none());
         atomic_write_private(&dirs.config_yaml, override_yaml.as_bytes()).unwrap();
-        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
-            .await
-            .expect("override DNS config with ipv6=true must pass real `meow -t`");
+        let override_check_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+        assert!(
+            !override_check_log.contains("unknown keys in dns"),
+            "unexpected unknown DNS key warning in override config:\n{override_check_log}"
+        );
+
+        let mut core_v6 = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client_v6 = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        health_check(
+            &client_v6,
+            override_mixed_port.get(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("real meow should run cleanly with override DNS and ipv6=true");
+        let live_cfg_v6 = client_v6.configs().await.unwrap();
+        assert!(live_cfg_v6.ipv6);
+        core_v6.stop_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn empty_nameserver_and_tun_disabled_dns_fall_back_and_resolve_on_real_meow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping empty-nameserver lifecycle test: no meow binary installed");
+            return;
+        };
+
+        let secret = ensure_secret_file(&dirs).unwrap();
+        for (label, sub_yaml) in [
+            (
+                "empty nameserver",
+                "dns:\n  enable: true\n  nameserver: []\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+            ),
+            (
+                "omitted nameserver",
+                "dns:\n  enable: true\n  enhanced-mode: fake-ip\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+            ),
+        ] {
+            let mixed_port = free_port();
+            let settings = AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            };
+            let yaml =
+                build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
+            atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+            let check_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+            assert!(!check_log.contains("unknown keys in dns"), "{label}");
+
+            let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+            let client = CoreClient::new(
+                ControlEndpoint::Unix(dirs.control_sock.clone()),
+                Some(secret.clone()),
+            );
+            health_check(&client, mixed_port.get(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            let ans = client.dns_query("example.com").await.unwrap();
+            assert!(
+                ans.answer.is_some(),
+                "{label}: expected DNS answer instead of blackhole, got {ans:?}"
+            );
+            core.stop_gracefully().await;
+        }
+
+        // Under TUN, `dns: { enable: false }` without nameservers must also fall back and pass `-t`.
+        let tun_settings = AppSettings {
+            mixed_port: free_port(),
+            ..AppSettings::default()
+        };
+        let tun_yaml = build_runtime_config(
+            &tun_settings,
+            OutboundMode::Rule,
+            true,
+            Some("dns:\n  enable: false\nproxies: []\nrules:\n  - MATCH,DIRECT\n"),
+        )
+        .unwrap();
+        let tun_parsed: serde_json::Value = serde_saphyr::from_str(&tun_yaml).unwrap();
+        assert_eq!(tun_parsed["dns"]["enable"], true);
+        assert_eq!(
+            tun_parsed["dns"]["nameserver"],
+            serde_json::json!(["https://223.5.5.5/dns-query"])
+        );
+        atomic_write_private(&dirs.config_yaml, tun_yaml.as_bytes()).unwrap();
+        let tun_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+        assert!(!tun_log.contains("unknown keys in dns"));
+    }
+
+    #[tokio::test]
+    async fn unsafe_dns_listen_and_torture_hosts_fixture_pass_real_meow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping unsafe dns.listen/hosts lifecycle test: no meow binary installed");
+            return;
+        };
+
+        let secret = ensure_secret_file(&dirs).unwrap();
+
+        // 1. Unprivileged wildcard/localhost listens rewrite to loopback and actually answer
+        //    loopback DNS queries on the rewritten port while `proxy-server-nameserver` works.
+        for raw_listen_prefix in ["0.0.0.0", "localhost"] {
+            let dns_port = free_port();
+            let mixed_port = free_port();
+            let sub = format!(
+                r#"
+hosts:
+  loop.example.test: 198.51.100.77
+dns:
+  enable: true
+  use-hosts: true
+  listen: {raw_listen_prefix}:{dns_port}
+  proxy-server-nameserver:
+    - udp://127.0.0.1:{dns_port}
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#
+            );
+            let settings = AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            };
+            let yaml =
+                build_runtime_config(&settings, OutboundMode::Rule, false, Some(&sub)).unwrap();
+            let parsed: serde_json::Value = serde_saphyr::from_str(&yaml).unwrap();
+            assert_eq!(parsed["dns"]["listen"], format!("127.0.0.1:{dns_port}"));
+
+            atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+            let check_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+            assert!(!check_log.contains("unknown keys in dns"));
+
+            let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+            let client = CoreClient::new(
+                ControlEndpoint::Unix(dirs.control_sock.clone()),
+                Some(secret.clone()),
+            );
+            health_check(&client, mixed_port.get(), Duration::from_secs(5))
+                .await
+                .unwrap();
+
+            // Send a real UDP DNS A query for `loop.example.test` directly to the rewritten loopback listener.
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let query_pkt: &[u8] = &[
+                0x12, 0x34, // ID
+                0x01, 0x00, // RD=1
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 1 question
+                4, b'l', b'o', b'o', b'p', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 4, b't',
+                b'e', b's', b't', 0, // loop.example.test
+                0x00, 0x01, 0x00, 0x01, // QTYPE=A, QCLASS=IN
+            ];
+            udp.send_to(query_pkt, format!("127.0.0.1:{dns_port}"))
+                .await
+                .unwrap();
+            let mut resp = [0u8; 512];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(3), udp.recv_from(&mut resp))
+                .await
+                .expect("rewritten loopback dns.listen must answer UDP DNS queries")
+                .unwrap();
+            assert!(n >= 12);
+            assert_eq!(&resp[0..2], &[0x12, 0x34]);
+            assert!(
+                resp[..n].windows(4).any(|w| w == [198, 51, 100, 77]),
+                "expected 198.51.100.77 A record in UDP DNS response"
+            );
+
+            let ans = client.dns_query("example.com").await.unwrap();
+            assert!(ans.answer.is_some());
+            core.stop_gracefully().await;
+        }
+
+        // 2. Privileged listens (`0.0.0.0:53`, `127.0.0.1:53`) are stripped and dangling loopback
+        //    `proxy-server-nameserver` entries are pruned so `meow` runs and proxies cleanly.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+
+        for priv_listen in ["0.0.0.0:53", "127.0.0.1:53"] {
+            let mixed_port = free_port();
+            let sub = format!(
+                r#"
+hosts:
+  local-echo.example.test: 127.0.0.1
+dns:
+  enable: true
+  use-hosts: true
+  listen: {priv_listen}
+  proxy-server-nameserver:
+    - udp://127.0.0.1:53
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#
+            );
+            let settings = AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            };
+            let yaml =
+                build_runtime_config(&settings, OutboundMode::Rule, false, Some(&sub)).unwrap();
+            let parsed: serde_json::Value = serde_saphyr::from_str(&yaml).unwrap();
+            assert!(parsed["dns"].get("listen").is_none());
+            assert!(parsed["dns"].get("proxy-server-nameserver").is_none());
+
+            atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+            let check_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+            assert!(!check_log.contains("unknown keys in dns"));
+
+            let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+            let client = CoreClient::new(
+                ControlEndpoint::Unix(dirs.control_sock.clone()),
+                Some(secret.clone()),
+            );
+            health_check(&client, mixed_port.get(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            let ans = client.dns_query("example.com").await.unwrap();
+            assert!(ans.answer.is_some());
+
+            // Verify HTTP proxy forwarding through mixed-port works end-to-end.
+            {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", mixed_port.get()))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "GET http://local-echo.example.test:{echo_port}/ping HTTP/1.1\r\nHost: local-echo.example.test:{echo_port}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut body = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut body))
+                    .await
+                    .expect("HTTP proxy request must complete cleanly")
+                    .unwrap();
+                let text = String::from_utf8_lossy(&body);
+                assert!(
+                    text.starts_with("HTTP/1.1 200") && text.ends_with("ok"),
+                    "unexpected proxy HTTP response: {text}"
+                );
+            }
+            core.stop_gracefully().await;
+        }
+        echo_task.abort();
+
+        // 3. Torture Clash `hosts` fixture: incompatible Clash entries are sanitized away while
+        //    valid IPs, dotted domain aliases, and IP arrays pass real `meow -t` cleanly.
+        let torture_hosts_sub = r#"
+hosts:
+  bad-localhost.example.test: localhost
+  bad-system.example.test: system
+  bad-dhcp.example.test: dhcp://en0
+  bad-comma.example.test: 1.1.1.1,8.8.8.8
+  bad-cidr.example.test: 192.168.1.0/24
+  bad-bracket.example.test: "[::1]"
+  mixed-array.example.test:
+    - 198.51.100.1
+    - target.example.test
+    - "2001:db8::1"
+  valid-ip.example.test: 198.51.100.10
+  valid-alias.example.test: target.example.test
+  valid-fqdn.example.test: target.example.test.
+  "*.lan": 127.0.0.1
+  "+.corp.example.test": "::1"
+  valid-ip-array.example.test:
+    - 198.51.100.20
+    - "2001:db8::20"
+dns:
+  enable: true
+  use-hosts: true
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let settings = AppSettings {
+            mixed_port: free_port(),
+            ..AppSettings::default()
+        };
+        let torture_yaml = build_runtime_config(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(torture_hosts_sub),
+        )
+        .unwrap();
+        let torture_parsed: serde_json::Value = serde_saphyr::from_str(&torture_yaml).unwrap();
+        let hosts = torture_parsed["hosts"].as_object().unwrap();
+        assert!(!hosts.contains_key("bad-localhost.example.test"));
+        assert!(!hosts.contains_key("bad-system.example.test"));
+        assert!(!hosts.contains_key("bad-dhcp.example.test"));
+        assert!(!hosts.contains_key("bad-comma.example.test"));
+        assert!(!hosts.contains_key("bad-cidr.example.test"));
+        assert!(!hosts.contains_key("bad-bracket.example.test"));
+        assert_eq!(
+            hosts["mixed-array.example.test"],
+            serde_json::json!(["198.51.100.1", "2001:db8::1"])
+        );
+        assert_eq!(hosts["valid-ip.example.test"], "198.51.100.10");
+        assert_eq!(hosts["valid-alias.example.test"], "target.example.test");
+        assert_eq!(hosts["valid-fqdn.example.test"], "target.example.test.");
+        assert_eq!(hosts["*.lan"], "127.0.0.1");
+        assert_eq!(hosts["+.corp.example.test"], "::1");
+        assert_eq!(
+            hosts["valid-ip-array.example.test"],
+            serde_json::json!(["198.51.100.20", "2001:db8::20"])
+        );
+
+        atomic_write_private(&dirs.config_yaml, torture_yaml.as_bytes()).unwrap();
+        let torture_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+        assert!(!torture_log.contains("unknown keys in dns"));
+        assert!(!torture_log.contains("WARN"));
     }
 
     #[tokio::test]

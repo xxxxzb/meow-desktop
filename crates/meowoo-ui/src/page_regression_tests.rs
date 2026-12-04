@@ -4543,30 +4543,224 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
         }
     }
 
-    fn strip_line_comments_and_tests(src: &str) -> String {
-        let mut out = String::new();
-        for line in src.lines() {
-            if line.trim() == "#[cfg(test)]" {
-                break;
+    /// Strips line/block comments and string/char literals while preserving newlines so
+    /// subsequent token and brace scanning never gets fooled by `"https://..."` or comments.
+    fn strip_comments_and_strings(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+        while i < len {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
             }
-            let code = line.split("//").next().unwrap_or("");
-            out.push_str(code);
-            out.push('\n');
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < len && depth > 0 {
+                    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if bytes[i] == b'r'
+                && (i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                    || (bytes[i - 1] == b'b'
+                        && (i == 1
+                            || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'))))
+            {
+                let mut j = i + 1;
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    out.push(' ');
+                    while j < len {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut end_hashes = 0usize;
+                            while end_hashes < hashes && k < len && bytes[k] == b'#' {
+                                end_hashes += 1;
+                                k += 1;
+                            }
+                            if end_hashes == hashes {
+                                j = k;
+                                break;
+                            }
+                        }
+                        if bytes[j] == b'\n' {
+                            out.push('\n');
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                out.push(' ');
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                    out.push(' ');
+                    i += 3;
+                    continue;
+                }
+                if i + 2 < len && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'\'' {
+                        out.push(' ');
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+
+            let ch = src[i..].chars().next().expect("valid utf-8 char");
+            out.push(ch);
+            i += ch.len_utf8();
         }
         out
     }
 
-    fn count_bare_text_input_calls(code: &str) -> usize {
+    /// Removes only the single item annotated with `#[cfg(test)]` (either `;`-terminated like
+    /// `mod page_regression_tests;` or brace-delimited like `mod tests { ... }` / `fn foo() { ... }`),
+    /// instead of truncating the rest of the file.
+    fn strip_cfg_test_items(code: &str) -> String {
         let bytes = code.as_bytes();
-        let needle = b"text_input(";
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+
+        while i < len {
+            if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+                let attr_start = i;
+                let mut j = i + 2;
+                let mut bracket_depth = 1usize;
+                while j < len && bracket_depth > 0 {
+                    match bytes[j] {
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let attr_compact: String = code[attr_start..j]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if attr_compact == "#[cfg(test)]" {
+                    let mut k = j;
+                    loop {
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k + 1 < len && bytes[k] == b'#' && bytes[k + 1] == b'[' {
+                            k += 2;
+                            let mut bd = 1usize;
+                            while k < len && bd > 0 {
+                                match bytes[k] {
+                                    b'[' => bd += 1,
+                                    b']' => bd -= 1,
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut brace_depth = 0usize;
+                    let mut saw_brace = false;
+                    while k < len {
+                        match bytes[k] {
+                            b'{' => {
+                                saw_brace = true;
+                                brace_depth += 1;
+                                k += 1;
+                            }
+                            b'}' if saw_brace => {
+                                brace_depth -= 1;
+                                k += 1;
+                                if brace_depth == 0 {
+                                    break;
+                                }
+                            }
+                            b';' if !saw_brace => {
+                                k += 1;
+                                break;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                    out.push('\n');
+                    i = k;
+                    continue;
+                }
+            }
+
+            let ch = code[i..].chars().next().expect("valid utf-8 char");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn count_ident_calls(code: &str, ident: &str) -> usize {
+        let bytes = code.as_bytes();
+        let needle = ident.as_bytes();
         let mut count = 0;
         let mut i = 0;
         while i + needle.len() <= bytes.len() {
             if &bytes[i..i + needle.len()] == needle {
                 let prev_is_ident =
                     i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if !prev_is_ident {
-                    count += 1;
+                let after = i + needle.len();
+                let next_is_ident = after < bytes.len()
+                    && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if !prev_is_ident && !next_is_ident {
+                    let mut k = after;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'(' {
+                        count += 1;
+                    }
                 }
                 i += needle.len();
             } else {
@@ -4576,13 +4770,58 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
         count
     }
 
+    fn contains_bare_ident(code: &str, ident: &str) -> bool {
+        let bytes = code.as_bytes();
+        let needle = ident.as_bytes();
+        let mut i = 0;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let after = i + needle.len();
+                let next_is_ident = after < bytes.len()
+                    && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if !prev_is_ident && !next_is_ident {
+                    return true;
+                }
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    fn extract_fn_body<'a>(code: &'a str, fn_sig: &str) -> Option<&'a str> {
+        let start = code.find(fn_sig)?;
+        let rest = &code[start..];
+        let open = rest.find('{')?;
+        let bytes = rest.as_bytes();
+        let mut depth = 0usize;
+        for (idx, &b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&rest[open..=idx]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
     files.sort();
 
     let mut bare_calls = Vec::new();
+    let mut bare_mentions = Vec::new();
     let mut themed_calls = 0usize;
+    let mut scanned_lib_rs_past_cfg_test = false;
 
     for path in &files {
         if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
@@ -4594,33 +4833,48 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
             .to_string_lossy()
             .into_owned();
         let raw = std::fs::read_to_string(path).expect("read ui source file");
-        let code = strip_line_comments_and_tests(&raw);
+        let code = strip_cfg_test_items(&strip_comments_and_strings(&raw));
 
-        let bare = count_bare_text_input_calls(&code);
+        if rel == "lib.rs" && code.contains("pub fn run_app") {
+            scanned_lib_rs_past_cfg_test = true;
+        }
+
+        let bare = count_ident_calls(&code, "text_input");
         if bare > 0 {
             bare_calls.push((rel.clone(), bare));
         }
-
-        // Count call sites (exclude the `pub fn themed_text_input(` definition itself).
-        for line in code.lines() {
-            if line.contains("themed_text_input(") && !line.contains("fn themed_text_input(") {
-                themed_calls += 1;
-            }
+        if rel != "widgets.rs" && contains_bare_ident(&code, "text_input") {
+            bare_mentions.push(rel.clone());
         }
 
+        let total_themed = count_ident_calls(&code, "themed_text_input");
+        let defs_themed = usize::from(code.contains("pub fn themed_text_input("));
+        themed_calls += total_themed.saturating_sub(defs_themed);
+
         if rel == "widgets.rs" {
+            let fn_body = extract_fn_body(&code, "pub fn themed_text_input(")
+                .expect("widgets::themed_text_input body must exist");
             assert!(
-                code.contains("pub fn themed_text_input(")
-                    && code.contains(".caret(p.input_caret(), p.input_selection())"),
-                "widgets::themed_text_input must apply .caret(p.input_caret(), p.input_selection())"
+                fn_body.contains("text_input(")
+                    && fn_body.contains(".color(p.ink)")
+                    && fn_body.contains(".caret(p.input_caret(), p.input_selection())"),
+                "widgets::themed_text_input body must call text_input(...).color(p.ink).caret(p.input_caret(), p.input_selection())"
             );
         }
     }
 
+    assert!(
+        scanned_lib_rs_past_cfg_test,
+        "guard must continue scanning lib.rs production code past `#[cfg(test)] mod page_regression_tests;`"
+    );
     assert_eq!(
         bare_calls,
         vec![("widgets.rs".to_string(), 1)],
         "bare rune::text_input( must only exist once inside widgets::themed_text_input; found: {bare_calls:?}"
+    );
+    assert!(
+        bare_mentions.is_empty(),
+        "no file outside widgets.rs may import or alias rune::text_input; found: {bare_mentions:?}"
     );
     assert!(
         themed_calls >= 7,
@@ -4635,8 +4889,8 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
     let default_white_sel = Color::WHITE.alpha(0.2).premul(1.0);
 
     let assert_input_caret_and_selection_painted =
-        |rt: &mut Runtime<UiState>, key: &str, preset: ColorTheme, t_base: f64| {
-            let p = Palette::resolve(preset, false);
+        |rt: &mut Runtime<UiState>, key: &str, preset: ColorTheme, dark: bool, t_base: f64| {
+            let p = Palette::resolve(preset, dark);
             let expected_caret = p.input_caret().premul(1.0);
             let expected_selection = p.input_selection().premul(1.0);
 
@@ -4654,7 +4908,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 has_themed_caret,
-                "light-mode '{key}' ({preset:?}) must paint an accent-colored caret rect inside {rect:?}"
+                "'{key}' ({preset:?}, dark={dark}) must paint an accent-colored caret rect inside {rect:?}"
             );
             let has_white_caret = rt.instances.iter().any(|inst| {
                 inst.params[1] == 0.0
@@ -4665,7 +4919,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 !has_white_caret,
-                "light-mode '{key}' ({preset:?}) must never paint an invisible white caret"
+                "'{key}' ({preset:?}, dark={dark}) must never paint default white caret"
             );
 
             // Cmd+A selects all text and paints the themed translucent selection highlight.
@@ -4684,7 +4938,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 has_themed_selection,
-                "light-mode '{key}' ({preset:?}) Cmd+A must paint themed selection highlight inside {rect:?}"
+                "'{key}' ({preset:?}, dark={dark}) Cmd+A must paint themed selection highlight inside {rect:?}"
             );
             let has_default_white_sel = rt.instances.iter().any(|inst| {
                 inst.params[1] == 0.0
@@ -4694,30 +4948,35 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 !has_default_white_sel,
-                "light-mode '{key}' ({preset:?}) must never fall back to WHITE@0.2 selection"
+                "'{key}' ({preset:?}, dark={dark}) must never fall back to WHITE@0.2 selection"
             );
         };
 
-    // 1. All 4 ColorTheme::ALL presets in Light mode on Settings `set-port-in` + subscription inputs.
+    // 1. All 4 ColorTheme::ALL presets in both Dark and Light modes on Settings inputs.
     for preset in ColorTheme::ALL {
-        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
-        app.page = Page::Settings;
-        app.settings.color_theme = preset;
-        app.add_sub_open = true;
-        let mut ui = UiState::new(app, None);
-        ui.sub_name_edit.replace_text("星云机场");
-        ui.sub_source_edit
-            .replace_text("https://sub.example.com/profile");
-        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
-        rt.frame(0.0);
+        for (pref, dark) in [
+            (ThemePreference::Light, false),
+            (ThemePreference::Dark, true),
+        ] {
+            let mut app = AppState::demo_fixture(pref, false);
+            app.page = Page::Settings;
+            app.settings.color_theme = preset;
+            app.add_sub_open = true;
+            let mut ui = UiState::new(app, None);
+            ui.sub_name_edit.replace_text("星云机场");
+            ui.sub_source_edit
+                .replace_text("https://sub.example.com/profile");
+            let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(dark, scale));
+            rt.frame(0.0);
 
-        assert_input_caret_and_selection_painted(&mut rt, "sub-name-in", preset, 0.05);
-        assert_input_caret_and_selection_painted(&mut rt, "sub-url-in", preset, 0.15);
+            assert_input_caret_and_selection_painted(&mut rt, "sub-name-in", preset, dark, 0.05);
+            assert_input_caret_and_selection_painted(&mut rt, "sub-url-in", preset, dark, 0.15);
 
-        // Scroll to bring `set-port-in` clearly into view.
-        rt.wheel(640.0, 400.0, -340.0);
-        rt.frame(0.25);
-        assert_input_caret_and_selection_painted(&mut rt, "set-port-in", preset, 0.30);
+            // Scroll to bring `set-port-in` clearly into view.
+            rt.wheel(640.0, 400.0, -340.0);
+            rt.frame(0.25);
+            assert_input_caret_and_selection_painted(&mut rt, "set-port-in", preset, dark, 0.30);
+        }
     }
 
     // 2. Shared search_box (`px-search`), Proxies empty input (`pe-url-in`), DNS (`dns-query-input`),
@@ -4733,6 +4992,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             &mut rt,
             "px-search",
             ColorTheme::Catppuccin,
+            false,
             0.05,
         );
     }
@@ -4749,6 +5009,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             &mut rt,
             "pe-url-in",
             ColorTheme::Catppuccin,
+            false,
             0.05,
         );
     }
@@ -4763,6 +5024,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             &mut rt,
             "dns-query-input",
             ColorTheme::Catppuccin,
+            false,
             0.05,
         );
     }
@@ -4779,6 +5041,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             &mut rt,
             "add-rule-input",
             ColorTheme::Catppuccin,
+            false,
             0.05,
         );
     }

@@ -537,6 +537,9 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "dns:\n  enable: true\n  listen: 0.0.0.0:53\n",
             "dns:\n  enable: true\n  listen: 127.0.0.1:53\n",
             "dns:\n  enable: true\n  nftset: {}\n",
+            "dns:\n  enable: true\n  ipv6: \"false\"\n",
+            "hosts:\n  \"bad host\": 127.0.0.1\n",
+            "hosts:\n  a.test: []\n",
             "proxy-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n",
             "proxy-providers:\n  ../escape:\n    type: http\n    url: https://example.com\n",
             "proxy-providers:\n  ext:\n    type: http\n    allow-external-plugin: true\n",
@@ -917,5 +920,137 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         assert!(exit.success());
         assert!(!sock.exists());
         assert!(!api_sock.exists());
+    }
+
+    #[tokio::test]
+    async fn real_helper_api_proxy_allows_slash_and_dot_proxy_names_and_blocks_traversal() {
+        use meowoo_model::DnsConfigStrategy;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app_dirs = AppDirs::from_root(tmp.path().join("app"));
+        let Ok(raw_meow) = CoreStore::new(app_dirs, None).resolve_binary() else {
+            eprintln!("skipping real meow proxy-name helper test: no meow binary installed");
+            return;
+        };
+        let real_meow = fs::canonicalize(&raw_meow).expect("canonicalize real meow binary");
+
+        let my_uid = current_effective_uid().expect("current uid");
+        let helper_root = tmp.path().join("helper-root");
+        let sock = tmp.path().join("proxy-names-helper.sock");
+        let mut guard =
+            HelperProcessGuard::spawn(sock.clone(), &helper_root, Some(&real_meow), my_uid);
+        guard.wait_socket_ready().await;
+
+        // Deterministic local HTTP 204 endpoint so real `meow` delay tests work fully offline.
+        let delay_srv_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local 204 test server");
+        let delay_srv_port = delay_srv_listener.local_addr().unwrap().port();
+        let delay_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            loop {
+                let Ok((mut s, _)) = delay_srv_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+
+        let dns_port = pick_free_port();
+        let sub_yaml = format!(
+            r#"
+hosts:
+  edge-alias.example.test: edge-origin.example.test
+  static.example.test: 198.51.100.20
+dns:
+  enable: true
+  use-hosts: true
+  listen: 127.0.0.1:{dns_port}
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies: []
+proxy-groups:
+  - name: "流量：10.5G / 100G"
+    type: select
+    proxies:
+      - DIRECT
+  - name: "节点 / 分组 1.0"
+    type: select
+    proxies:
+      - "流量：10.5G / 100G"
+      - DIRECT
+rules:
+  - MATCH,节点 / 分组 1.0
+"#
+        );
+
+        let mixed_port = pick_free_port();
+        let settings = AppSettings {
+            mixed_port,
+            dns_strategy: DnsConfigStrategy::Subscription,
+            ipv6: false,
+            ..AppSettings::default()
+        };
+        let yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(&sub_yaml)).unwrap();
+
+        let helper = HelperClient::new(sock.clone());
+        let st = helper
+            .apply_core(yaml, false)
+            .await
+            .expect("apply subscription config with hosts and slash/dot proxy names");
+        assert!(st.core_running);
+        let api_sock = PathBuf::from(st.control_socket_path.expect("api.sock path"));
+
+        let core_client = CoreClient::new(ControlEndpoint::Unix(api_sock.clone()), None);
+        let test_url = format!("http://127.0.0.1:{delay_srv_port}/generate_204");
+
+        // Selecting a proxy and testing delay on names containing `/` and `.` must succeed via api.sock.
+        core_client
+            .select_proxy("节点 / 分组 1.0", "流量：10.5G / 100G")
+            .await
+            .expect("PUT /proxies/<slash-and-dot-group> must succeed through helper api.sock");
+        let node_delay = core_client
+            .proxy_delay("流量：10.5G / 100G", &test_url, 3000)
+            .await
+            .expect("GET /proxies/<slash-and-dot-name>/delay must succeed through helper api.sock");
+        assert!(node_delay < 3000, "unexpected delay {node_delay}ms");
+        let group_delays = core_client
+            .group_delay("节点 / 分组 1.0", &test_url, 3000)
+            .await
+            .expect("GET /group/<slash-and-dot-group>/delay must succeed through helper api.sock");
+        assert!(
+            group_delays.contains_key("流量：10.5G / 100G"),
+            "group delay response missing slash/dot proxy: {group_delays:?}"
+        );
+
+        // Adversarial traversal and non-proxy-route %2F/%2E attempts MUST remain 403 Forbidden.
+        for raw_req in [
+            "PUT /proxies/..%2Fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"name\":\"DIRECT\"}",
+            "PUT /proxies/%2F..%2Fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"name\":\"DIRECT\"}",
+            "PUT /providers/rules/a%2Fb HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "DELETE /connections/a%2Fb HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /proxies/a%00b/delay HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "PUT /proxies/a%5Cb HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\n\r\n{\"name\":\"DIRECT\"}",
+        ] {
+            let resp = send_raw_unix_http(&api_sock, raw_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 "),
+                "expected 403 for adversarial request {raw_req:?}, got: {resp}"
+            );
+        }
+
+        delay_srv.abort();
+        let _ = helper.stop_core().await;
+        guard.send_sigterm();
+        let exit = guard.wait_exit_within(Duration::from_secs(6));
+        assert!(exit.success());
     }
 }

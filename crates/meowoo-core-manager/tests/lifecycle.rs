@@ -93,6 +93,121 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn subscription_dns_and_hosts_preserve_and_override_pass_real_meow() {
+        use meowoo_model::DnsConfigStrategy;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping subscription DNS/hosts lifecycle test: no meow binary installed");
+            return;
+        };
+
+        let dns_port = free_port();
+        let sub_yaml = format!(
+            r#"
+hosts:
+  edge-alias.example.test: edge-origin.example.test
+  static.example.test: 198.51.100.10
+dns:
+  enable: true
+  ipv6: true
+  use-hosts: true
+  listen: 127.0.0.1:{dns_port}
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "services.example.test"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - udp://127.0.0.1:{dns_port}
+  nameserver:
+    - https://223.5.5.5/dns-query
+  nftset:
+    cn: inet#table#set
+proxies:
+  - name: "流量：10.5G / 100G"
+    type: direct
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - "流量：10.5G / 100G"
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#
+        );
+
+        let mixed_port = free_port();
+        let sub_settings = AppSettings {
+            mixed_port,
+            dns_strategy: DnsConfigStrategy::Subscription,
+            ipv6: false,
+            ..AppSettings::default()
+        };
+        let preserved_yaml =
+            build_runtime_config(&sub_settings, OutboundMode::Rule, false, Some(&sub_yaml))
+                .unwrap();
+        let parsed: serde_json::Value = serde_saphyr::from_str(&preserved_yaml).unwrap();
+        assert_eq!(parsed["ipv6"], false);
+        assert_eq!(parsed["dns"]["ipv6"], false);
+        assert_eq!(parsed["dns"]["use-hosts"], true);
+        assert_eq!(parsed["dns"]["listen"], format!("127.0.0.1:{dns_port}"));
+        assert!(parsed["dns"].get("nftset").is_none());
+        assert_eq!(
+            parsed["hosts"]["edge-alias.example.test"],
+            "edge-origin.example.test"
+        );
+
+        atomic_write_private(&dirs.config_yaml, preserved_yaml.as_bytes()).unwrap();
+        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
+            .await
+            .expect("subscription-preserved DNS/hosts config must pass real `meow -t`");
+
+        let secret = ensure_secret_file(&dirs).unwrap();
+        let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        health_check(&client, mixed_port.get(), Duration::from_secs(5))
+            .await
+            .expect("real meow should run cleanly with preserved subscription DNS & hosts");
+        core.stop_gracefully().await;
+
+        let override_settings = AppSettings {
+            mixed_port: free_port(),
+            dns_strategy: DnsConfigStrategy::Override,
+            ipv6: true,
+            ..AppSettings::default()
+        };
+        let override_yaml = build_runtime_config(
+            &override_settings,
+            OutboundMode::Rule,
+            false,
+            Some(&sub_yaml),
+        )
+        .unwrap();
+        let override_parsed: serde_json::Value = serde_saphyr::from_str(&override_yaml).unwrap();
+        assert_eq!(override_parsed["ipv6"], true);
+        assert_eq!(override_parsed["dns"]["ipv6"], true);
+        assert!(override_parsed.get("hosts").is_none());
+        assert!(override_parsed["dns"].get("listen").is_none());
+        atomic_write_private(&dirs.config_yaml, override_yaml.as_bytes()).unwrap();
+        validate_config(&binary, &dirs.home_dir, &dirs.config_yaml)
+            .await
+            .expect("override DNS config with ipv6=true must pass real `meow -t`");
+    }
+
+    #[tokio::test]
     async fn rule_overlay_config_validates_spawns_and_replays_disabled_on_real_meow() {
         use meowoo_core_manager::{extract_base_rules, resolve_runtime_rules};
         use meowoo_model::{RulePlacement, RuleRef};

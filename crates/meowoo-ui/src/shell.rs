@@ -596,37 +596,54 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
                 },
             ),
         ],
-    );
+    )
+    .motion(Spring::NONE);
 
     let sys_on = s.app.system_proxy.is_ours();
     let sys_other = s.app.system_proxy.other_app_endpoint().is_some();
 
-    let mut sysproxy_cluster = row().key("tb-sysproxy-cluster").items_center().gap(6.0);
+    let mut sysproxy_cluster = row()
+        .key("tb-sysproxy-cluster")
+        .items_center()
+        .gap(6.0)
+        .motion(Spring::NONE);
     if sys_other {
         sysproxy_cluster = sysproxy_cluster.child(
             el().key("tb-sysproxy-conflict-dot")
                 .size(6.0, 6.0)
                 .radius(3.0)
-                .fill(p.warn),
+                .fill(p.warn)
+                .motion(Spring::NONE),
         );
     }
     sysproxy_cluster = sysproxy_cluster
         .child(text("系统代理").font(sans(12.0, 500.0)).color(p.ink2))
-        .child(switch_control("tb-sysproxy", sys_on, false, p, |st| {
-            st.dispatch(UiCommand::ToggleSystemProxy);
-        }));
+        .child(el().motion(Spring::NONE).child(switch_control(
+            "tb-sysproxy",
+            sys_on,
+            false,
+            p,
+            |st| {
+                st.dispatch(UiCommand::ToggleSystemProxy);
+            },
+        )));
 
     let tun_on = s.app.tun_status.is_active();
     let tun_dot = toolbar_tun_dot(&s.app.tun_status, s.app.helper_service);
 
-    let mut tun_cluster = row().key("tb-tun-cluster").items_center().gap(6.0);
+    let mut tun_cluster = row()
+        .key("tb-tun-cluster")
+        .items_center()
+        .gap(6.0)
+        .motion(Spring::NONE);
     match tun_dot {
         ToolbarTunDot::Warn => {
             tun_cluster = tun_cluster.child(
                 el().key("tb-tun-warn-dot")
                     .size(6.0, 6.0)
                     .radius(3.0)
-                    .fill(p.warn),
+                    .fill(p.warn)
+                    .motion(Spring::NONE),
             );
         }
         ToolbarTunDot::Busy => {
@@ -634,23 +651,28 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
                 el().key("tb-tun-busy-dot")
                     .size(6.0, 6.0)
                     .radius(3.0)
-                    .fill(p.accent),
+                    .fill(p.accent)
+                    .motion(Spring::NONE),
             );
         }
         ToolbarTunDot::None => {}
     }
     tun_cluster = tun_cluster
         .child(text("TUN").font(sans(12.0, 500.0)).color(p.ink2))
-        .child(switch_control("tb-tun", tun_on, false, p, |st| {
-            if !st.app.tun_status.is_busy() && !st.app.helper_service.is_busy() {
-                st.dispatch(UiCommand::ToggleTun);
-            }
-        }));
+        .child(
+            el().motion(Spring::NONE)
+                .child(switch_control("tb-tun", tun_on, false, p, |st| {
+                    if !st.app.tun_status.is_busy() && !st.app.helper_service.is_busy() {
+                        st.dispatch(UiCommand::ToggleTun);
+                    }
+                })),
+        );
 
     let proxy_toggles = row()
         .key("tb-proxy-toggles")
         .items_center()
         .gap(12.0)
+        .motion(Spring::NONE)
         .child(sysproxy_cluster)
         .child(tun_cluster);
 
@@ -677,6 +699,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .key("tb-appearance")
         .items_center()
         .gap(4.0)
+        .motion(Spring::NONE)
         .child(preset_btn)
         .child(
             el().key("tb-theme")

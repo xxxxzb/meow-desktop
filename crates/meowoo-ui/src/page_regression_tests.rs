@@ -5252,6 +5252,23 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         UiCommand::ToggleTun
     );
 
+    // 6b. HelperVersionMismatch + Installing (Warn + Busy concurrency): busy dot takes precedence
+    // over warn dot and suppresses duplicate ToggleTun clicks.
+    ev_tx
+        .send(BackendEvent::HelperService(HelperServiceState::Installing))
+        .expect("send Installing while HelperVersionMismatch");
+    sync_and_render(&mut main_rt, &mut popover_rt, 0.62);
+
+    assert!(!switch_checked(&main_rt, "tb-tun"));
+    assert!(main_rt.find("tb-tun-busy-dot").is_some());
+    assert!(main_rt.find("tb-tun-warn-dot").is_none());
+
+    click_key(&mut main_rt, "tb-tun", 0.63);
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "HelperVersionMismatch + Installing must prioritize busy guard and suppress ToggleTun"
+    );
+
     // 7. Off + Uninstalling: busy dot shown, warn dot absent, click suppressed by helper_service.is_busy().
     ev_tx
         .send(BackendEvent::Tun(TunStatus::Off))
@@ -5357,7 +5374,7 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
             (win_w, win_h),
             Env::new(true, 2.0),
         );
-        let mut t = 0.0_f64;
+        let dt_60fps = 1.0_f64 / 60.0;
 
         for color_theme in ColorTheme::ALL {
             for pref in [ThemePreference::Dark, ThemePreference::Light] {
@@ -5375,8 +5392,8 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
                                 full_proxies.clone()
                             };
                         });
-                        rt.frame(t);
-                        t += 0.05;
+                        // Step at real 60fps dt so transient spring layout mismatches are caught.
+                        rt.frame(dt_60fps);
 
                         let ctx = format!(
                             "{win_w:.0}x{win_h:.0} {color_theme:?}/{pref:?} {variant_name} {page:?} (empty_proxies={empty_proxies})"
@@ -5545,6 +5562,52 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
                         }
                     }
                 }
+            }
+        }
+
+        // Verify 60fps dot appear/disappear transitions on Rules (worst-case subtitle) produce
+        // zero transient overlap across toolbar groups and zero horizontal wobble on `tb-tun`.
+        rt.update(|s, _| {
+            s.app.page = Page::Rules;
+            s.app.system_proxy = SystemProxyState::OtherApp {
+                endpoint: "127.0.0.1:7890".into(),
+            };
+            s.app.tun_status = TunStatus::InstallingHelper;
+            s.app.helper_service = HelperServiceState::Installing;
+        });
+        for _ in 0..20 {
+            rt.frame(dt_60fps);
+        }
+        let (baseline_tun_sw, _) = rt.presented("tb-tun").expect("baseline tb-tun");
+        rt.update(|s, _| {
+            s.app.system_proxy = SystemProxyState::Off;
+            s.app.tun_status = TunStatus::Running;
+            s.app.helper_service = HelperServiceState::Installed;
+        });
+        for frame_idx in 0..24 {
+            rt.frame(dt_60fps);
+            let (hdr_r, _) = rt.presented("tb-header").expect("tb-header frame");
+            let (mode_r, _) = rt.presented("main:mode-seg").expect("mode-seg frame");
+            let (sys_r, _) = rt
+                .presented("tb-sysproxy-cluster")
+                .expect("sysproxy-cluster frame");
+            let (tun_r, _) = rt.presented("tb-tun-cluster").expect("tun-cluster frame");
+            let (app_r, _) = rt.presented("tb-appearance").expect("appearance frame");
+            let (tun_sw_r, _) = rt.presented("tb-tun").expect("tb-tun frame");
+            assert!(
+                (tun_sw_r[0] - baseline_tun_sw[0]).abs() < 0.5,
+                "{win_w:.0}x{win_h:.0} frame {frame_idx}: tb-tun wobbled horizontally during dot toggle ({} vs {})",
+                tun_sw_r[0],
+                baseline_tun_sw[0]
+            );
+            for pair in [hdr_r, mode_r, sys_r, tun_r, app_r].windows(2) {
+                assert_eq!(
+                    rect_intersection_area(pair[0], pair[1]),
+                    0.0,
+                    "{win_w:.0}x{win_h:.0} frame {frame_idx}: transient toolbar overlap {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
             }
         }
     }

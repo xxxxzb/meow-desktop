@@ -617,16 +617,20 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         );
     }
     sysproxy_cluster = sysproxy_cluster
-        .child(text("系统代理").font(sans(12.0, 500.0)).color(p.ink2))
-        .child(el().motion(Spring::NONE).child(switch_control(
-            "tb-sysproxy",
-            sys_on,
-            false,
-            p,
-            |st| {
-                st.dispatch(UiCommand::ToggleSystemProxy);
-            },
-        )));
+        .child(
+            text("系统代理")
+                .key("tb-sysproxy-label")
+                .font(sans(12.0, 500.0))
+                .color(p.ink2)
+                .motion(Spring::NONE),
+        )
+        .child(
+            el().key("tb-sysproxy-slot")
+                .motion(Spring::NONE)
+                .child(switch_control("tb-sysproxy", sys_on, false, p, |st| {
+                    st.dispatch(UiCommand::ToggleSystemProxy);
+                })),
+        );
 
     let tun_on = s.app.tun_status.is_active();
     let tun_dot = toolbar_tun_dot(&s.app.tun_status, s.app.helper_service);
@@ -658,9 +662,16 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         ToolbarTunDot::None => {}
     }
     tun_cluster = tun_cluster
-        .child(text("TUN").font(sans(12.0, 500.0)).color(p.ink2))
         .child(
-            el().motion(Spring::NONE)
+            text("TUN")
+                .key("tb-tun-label")
+                .font(sans(12.0, 500.0))
+                .color(p.ink2)
+                .motion(Spring::NONE),
+        )
+        .child(
+            el().key("tb-tun-slot")
+                .motion(Spring::NONE)
                 .child(switch_control("tb-tun", tun_on, false, p, |st| {
                     if !st.app.tun_status.is_busy() && !st.app.helper_service.is_busy() {
                         st.dispatch(UiCommand::ToggleTun);

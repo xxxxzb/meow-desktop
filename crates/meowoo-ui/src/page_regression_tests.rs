@@ -5566,7 +5566,8 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
         }
 
         // Verify 60fps dot appear/disappear transitions on Rules (worst-case subtitle) produce
-        // zero transient overlap across toolbar groups and zero horizontal wobble on `tb-tun`.
+        // zero transient overlap, zero horizontal wobble, zero unmount/remount (`path` stability,
+        // no `exiting` ghosts, full opacity), and preserve smooth `tb-tun/knob` sliding motion.
         rt.update(|s, _| {
             s.app.page = Page::Rules;
             s.app.system_proxy = SystemProxyState::OtherApp {
@@ -5578,13 +5579,26 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
         for _ in 0..20 {
             rt.frame(dt_60fps);
         }
+        let find_path = |rt: &Runtime<UiState>, suffix: &str| -> String {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("expected active element ending with '{suffix}'"))
+                .path
+        };
+        let baseline_tun_path = find_path(&rt, "/tb-tun");
+        let baseline_sys_path = find_path(&rt, "/tb-sysproxy");
+        let baseline_tun_label_path = find_path(&rt, "/tb-tun-label");
+        let baseline_sys_label_path = find_path(&rt, "/tb-sysproxy-label");
         let (baseline_tun_sw, _) = rt.presented("tb-tun").expect("baseline tb-tun");
+        let mut saw_midflight_knob = false;
+
         rt.update(|s, _| {
             s.app.system_proxy = SystemProxyState::Off;
             s.app.tun_status = TunStatus::Running;
             s.app.helper_service = HelperServiceState::Installed;
         });
-        for frame_idx in 0..24 {
+        for frame_idx in 0..30 {
             rt.frame(dt_60fps);
             let (hdr_r, _) = rt.presented("tb-header").expect("tb-header frame");
             let (mode_r, _) = rt.presented("main:mode-seg").expect("mode-seg frame");
@@ -5593,13 +5607,55 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
                 .expect("sysproxy-cluster frame");
             let (tun_r, _) = rt.presented("tb-tun-cluster").expect("tun-cluster frame");
             let (app_r, _) = rt.presented("tb-appearance").expect("appearance frame");
-            let (tun_sw_r, _) = rt.presented("tb-tun").expect("tb-tun frame");
+            let (tun_sw_r, tun_opacity) = rt.presented("tb-tun").expect("tb-tun frame");
+            let (_, sys_opacity) = rt.presented("tb-sysproxy").expect("tb-sysproxy frame");
+
+            assert!(
+                tun_opacity > 0.99 && sys_opacity > 0.99,
+                "{win_w:.0}x{win_h:.0} frame {frame_idx}: switch faded/remounted on dot toggle (tb-tun={tun_opacity}, tb-sysproxy={sys_opacity})"
+            );
             assert!(
                 (tun_sw_r[0] - baseline_tun_sw[0]).abs() < 0.5,
                 "{win_w:.0}x{win_h:.0} frame {frame_idx}: tb-tun wobbled horizontally during dot toggle ({} vs {})",
                 tun_sw_r[0],
                 baseline_tun_sw[0]
             );
+
+            let elements = rt.elements();
+            for (expected_path, suffix) in [
+                (&baseline_tun_path, "/tb-tun"),
+                (&baseline_sys_path, "/tb-sysproxy"),
+                (&baseline_tun_label_path, "/tb-tun-label"),
+                (&baseline_sys_label_path, "/tb-sysproxy-label"),
+            ] {
+                assert!(
+                    !elements
+                        .iter()
+                        .any(|e| e.exiting && e.path.ends_with(suffix)),
+                    "{win_w:.0}x{win_h:.0} frame {frame_idx}: exiting ghost detected for '{suffix}'"
+                );
+                let active_path = elements
+                    .iter()
+                    .find(|e| !e.exiting && e.path.ends_with(suffix))
+                    .map(|e| e.path.as_str());
+                assert_eq!(
+                    active_path,
+                    Some(expected_path.as_str()),
+                    "{win_w:.0}x{win_h:.0} frame {frame_idx}: path drifted for '{suffix}'"
+                );
+            }
+
+            if let Some(tun_idx) = elements
+                .iter()
+                .position(|e| !e.exiting && e.path == baseline_tun_path)
+                && let Some(knob) = elements.iter().find(|e| e.parent == Some(tun_idx))
+            {
+                let rel_x = knob.rect[0] - elements[tun_idx].rect[0];
+                if rel_x > 2.5 && rel_x < 15.5 {
+                    saw_midflight_knob = true;
+                }
+            }
+
             for pair in [hdr_r, mode_r, sys_r, tun_r, app_r].windows(2) {
                 assert_eq!(
                     rect_intersection_area(pair[0], pair[1]),
@@ -5610,5 +5666,13 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
                 );
             }
         }
+        assert!(
+            saw_midflight_knob,
+            "{win_w:.0}x{win_h:.0}: tb-tun knob must glide smoothly from OFF to ON during dot toggle"
+        );
+        assert!(
+            switch_checked(&rt, "tb-tun"),
+            "{win_w:.0}x{win_h:.0}: tb-tun must settle checked after Running transition"
+        );
     }
 }

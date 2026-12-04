@@ -53,12 +53,12 @@ pub(crate) fn traffic_chart_build_count() -> usize {
     TRAFFIC_CHART_BUILDS.with(Cell::get)
 }
 
-/// Full 176pt Overview real-time traffic chart (download curve + translucent area + upload curve + grid + axis labels).
-pub fn traffic_chart(down: &[u64], up: &[u64], p: Palette) -> El {
+/// Full 176pt Overview real-time traffic chart (Proxy base + Direct stacked area + grid + axis labels).
+pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: Palette) -> El {
     #[cfg(test)]
     TRAFFIC_CHART_BUILDS.with(|c| c.set(c.get() + 1));
 
-    let (shape, nice_step) = build_traffic_chart_shape(down, up, p);
+    let (shape, nice_step) = build_proxy_direct_stacked_shape(proxy, direct, p);
 
     let axis_labels: Vec<El> = (0..=3)
         .rev()
@@ -96,17 +96,20 @@ pub fn traffic_chart(down: &[u64], up: &[u64], p: Palette) -> El {
         )
 }
 
-fn build_traffic_chart_shape(down: &[u64], up: &[u64], p: Palette) -> (Shape, f64) {
-    let n = down.len().max(2);
-    let max_val = down
-        .iter()
-        .chain(up.iter())
-        .copied()
+fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: Palette) -> (Shape, f64) {
+    let n = proxy.len().max(direct.len()).max(2);
+    let max_val = (0..n)
+        .map(|i| {
+            proxy
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(direct.get(i).copied().unwrap_or(0))
+        })
         .max()
         .unwrap_or(0)
         .max(1024);
 
-    // Nice 3-step axis ceiling matching `index.html`
     let raw_step = (max_val as f64 * 1.15) / 3.0;
     let mag = 10f64.powf(raw_step.log10().floor());
     let nice_step = (raw_step / mag).ceil() * mag;
@@ -117,18 +120,26 @@ fn build_traffic_chart_shape(down: &[u64], up: &[u64], p: Palette) -> (Shape, f6
     let pad_top = 12.0_f32;
     let pad_bot = 8.0_f32;
     let plot_h = vb_h - pad_top - pad_bot;
+    let baseline = vb_h - pad_bot;
 
     let px = |i: usize| -> f32 { (i as f32 / (n - 1) as f32) * vb_w };
     let py = |v: u64| -> f32 {
         let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
-        vb_h - pad_bot - ratio * plot_h
+        baseline - ratio * plot_h
     };
 
-    let down_pts: Vec<[f32; 2]> = (0..n)
-        .map(|i| [px(i), py(*down.get(i).unwrap_or(&0))])
+    let proxy_pts: Vec<[f32; 2]> = (0..n)
+        .map(|i| [px(i), py(proxy.get(i).copied().unwrap_or(0))])
         .collect();
-    let up_pts: Vec<[f32; 2]> = (0..n)
-        .map(|i| [px(i), py(*up.get(i).unwrap_or(&0))])
+    let total_pts: Vec<[f32; 2]> = (0..n)
+        .map(|i| {
+            let sum = proxy
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(direct.get(i).copied().unwrap_or(0));
+            [px(i), py(sum)]
+        })
         .collect();
 
     let mut shape = Shape::new().view_box(vb_w, vb_h);
@@ -141,90 +152,261 @@ fn build_traffic_chart_shape(down: &[u64], up: &[u64], p: Palette) -> (Shape, f6
     }
 
     let steps = adaptive_steps_per_seg(n, OVERVIEW_STROKE_TARGET_PTS);
-    let curve_down = sample_smooth_pts(&down_pts, steps);
-    let curve_up = sample_smooth_pts(&up_pts, steps);
-    let fill_down = simplify_fill_curve(
-        &curve_down,
+    let mut curve_proxy = sample_smooth_pts(&proxy_pts, steps);
+    let mut curve_total = sample_smooth_pts(&total_pts, steps);
+    for (p_pt, t_pt) in curve_proxy.iter_mut().zip(curve_total.iter_mut()) {
+        p_pt[1] = p_pt[1].clamp(pad_top, baseline);
+        // Prevent spline overshoot from dipping the stacked total curve below the proxy curve.
+        t_pt[1] = t_pt[1].clamp(pad_top, p_pt[1]);
+    }
+
+    // Simplify proxy base curve for bounded multi-slice fade fills, and build an x-aligned
+    // paired polyline (<= OVERVIEW_FILL_MAX_PTS) for the upper stacked Direct band.
+    let fill_proxy = simplify_fill_curve(
+        &curve_proxy,
         OVERVIEW_FILL_RDP_EPSILON,
         OVERVIEW_FILL_MAX_PTS,
     );
+    let (band_total, band_proxy) =
+        simplify_paired_curves(&curve_total, &curve_proxy, OVERVIEW_FILL_MAX_PTS);
 
-    let baseline = vb_h - pad_bot;
-    let y_min = fill_down.iter().map(|pt| pt[1]).fold(baseline, f32::min);
+    // 1. Upper stacked layer (Direct): translucent band strictly between `total` and `proxy`.
+    let direct_fill = p.up.alpha(if p.dark { 0.24 } else { 0.26 });
+    shape = push_stacked_band_fills(shape, &band_total, &band_proxy, direct_fill);
 
+    // 2. Base layer (Proxy): smooth vertical fade (or 3-stop pastel sweep) down to baseline.
+    let y_min = fill_proxy.iter().map(|pt| pt[1]).fold(baseline, f32::min);
     if p.multi_pastel {
-        // Multi-pastel themes: 3-stop horizontal gradient + smooth vertical fade under download curve.
-        // Scale per-slice alpha by 14/10 so peak cumulative opacity matches the original 14-slice look.
         shape = fill_tri_gradient_area(
             shape,
-            &fill_down,
+            &fill_proxy,
             vb_w,
             y_min,
             baseline,
             p.chart_stops,
             OVERVIEW_MULTI_COLS,
             OVERVIEW_MULTI_V_SLICES,
-            if p.dark { 0.028 } else { 0.0308 },
+            if p.dark { 0.026 } else { 0.029 },
         );
-
-        // Subtle translucent mint/sage wash under upload curve.
-        let fill_up =
-            simplify_fill_curve(&curve_up, OVERVIEW_FILL_RDP_EPSILON, OVERVIEW_FILL_MAX_PTS);
-        shape = push_fade_band_fills(
-            shape,
-            &fill_up,
-            baseline,
-            p.up.alpha(if p.dark { 0.07 } else { 0.08 }),
-        );
-
-        // Upload curve (mint teal / sea-salt mint / sage green).
-        shape = shape.stroke_with(curve_up, false, 1.35, LineCap::Round, p.up.alpha(0.92));
-
-        // Bucketed 3-stop horizontal gradient download curve.
+        shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
         shape = stroke_tri_gradient_curve(
             shape,
-            &curve_down,
+            &curve_proxy,
             vb_w,
             1.9,
             p.chart_stops,
             TRI_STROKE_BUCKETS,
         );
     } else {
-        // Default Catppuccin: single-color Mauve vertical fade + curve.
-        // Scale per-slice alpha by 16/12 so peak cumulative opacity stays identical.
         let slice_alpha = if p.dark { 0.012 } else { 0.020 };
         let fill_color = p.accent_fill.alpha(slice_alpha);
         for s in 1..=OVERVIEW_SINGLE_V_SLICES {
             let t = s as f32 / OVERVIEW_SINGLE_V_SLICES as f32;
             let y_cut = y_min + t * (baseline - y_min);
-            shape = push_fade_band_fills(shape, &fill_down, y_cut, fill_color);
+            shape = push_fade_band_fills(shape, &fill_proxy, y_cut, fill_color);
         }
-
-        shape = shape.stroke_with(curve_up, false, 1.3, LineCap::Round, p.up.alpha(0.9));
-        shape = shape.stroke_with(curve_down, false, 1.8, LineCap::Round, p.accent_fill);
+        shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
+        shape = shape.stroke_with(curve_proxy, false, 1.85, LineCap::Round, p.accent_fill);
     }
 
-    // Active endpoint marker + vertical hairline
-    if let Some(&last) = down_pts.last() {
+    // 3. Active endpoint markers + vertical hairline.
+    if let (Some(&last_p), Some(&last_t)) = (proxy_pts.last(), total_pts.last()) {
         let (dot_core, dot_halo, hairline) = if p.multi_pastel {
             let end_c = p.chart_stops[2];
             (end_c, end_c.alpha(0.24), end_c.alpha(0.35))
         } else {
             (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35))
         };
+        let top_y = last_t[1].min(last_p[1]);
         shape = shape.line(
-            [last[0], last[1]],
-            [last[0], vb_h - pad_bot],
+            [last_p[0], top_y],
+            [last_p[0], baseline],
             1.0,
             LineCap::Butt,
             hairline,
         );
+        if (last_p[1] - last_t[1]) >= 2.0 {
+            shape = shape.fill(circle_poly(last_t, 2.8, 12), p.up);
+        }
         shape = shape
-            .fill(circle_poly(last, 6.5, 16), dot_halo)
-            .fill(circle_poly(last, 3.2, 16), dot_core);
+            .fill(circle_poly(last_p, 6.2, 16), dot_halo)
+            .fill(circle_poly(last_p, 3.2, 16), dot_core);
     }
 
     (shape, nice_step)
+}
+
+/// Samples a matched `(upper, lower)` curve pair down to at most `max_pts` aligned vertices,
+/// preserving endpoints so stacked area polygons stay strictly simple and bounded.
+fn simplify_paired_curves(
+    upper: &[[f32; 2]],
+    lower: &[[f32; 2]],
+    max_pts: usize,
+) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+    let len = upper.len().min(lower.len());
+    if len <= max_pts || max_pts < 2 {
+        return (upper[..len].to_vec(), lower[..len].to_vec());
+    }
+    let last_idx = len - 1;
+    let mut u_out = Vec::with_capacity(max_pts);
+    let mut l_out = Vec::with_capacity(max_pts);
+    for i in 0..max_pts {
+        let idx = (i * last_idx) / (max_pts - 1);
+        u_out.push(upper[idx]);
+        l_out.push(lower[idx]);
+    }
+    (u_out, l_out)
+}
+
+/// Emits strictly simple closed polygons for contiguous regions where `lower[i][1] - upper[i][1]`
+/// exceeds `MIN_BAND_HEIGHT`, avoiding self-touching pinch vertices in ear-clipping triangulation.
+fn push_stacked_band_fills(
+    mut shape: Shape,
+    upper: &[[f32; 2]],
+    lower: &[[f32; 2]],
+    color: Color,
+) -> Shape {
+    let len = upper.len().min(lower.len());
+    if len < 2 {
+        return shape;
+    }
+
+    let mut run_start: Option<usize> = None;
+    for i in 0..len {
+        let gap = lower[i][1] - upper[i][1];
+        let active = gap >= MIN_BAND_HEIGHT;
+        match (run_start, active) {
+            (None, true) => run_start = Some(i),
+            (Some(start), false) => {
+                shape = emit_stacked_run(shape, upper, lower, start, i - 1, color);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        shape = emit_stacked_run(shape, upper, lower, start, len - 1, color);
+    }
+    shape
+}
+
+fn emit_stacked_run(
+    shape: Shape,
+    upper: &[[f32; 2]],
+    lower: &[[f32; 2]],
+    start: usize,
+    end: usize,
+    color: Color,
+) -> Shape {
+    let lo = start.saturating_sub(1);
+    let hi = (end + 1).min(upper.len().min(lower.len()) - 1);
+    if hi <= lo {
+        return shape;
+    }
+    let mut poly = Vec::with_capacity((hi - lo + 1) * 2);
+    for pt in &upper[lo..=hi] {
+        poly.push(*pt);
+    }
+    for idx in (lo..=hi).rev() {
+        let pt = lower[idx];
+        // Skip duplicate pinch vertex if `upper` and `lower` meet at the run boundary.
+        if poly
+            .last()
+            .is_some_and(|&prev| (prev[0] - pt[0]).abs() < 1e-3 && (prev[1] - pt[1]).abs() < 1e-3)
+        {
+            continue;
+        }
+        if idx == lo
+            && poly.first().is_some_and(|&first| {
+                (first[0] - pt[0]).abs() < 1e-3 && (first[1] - pt[1]).abs() < 1e-3
+            })
+        {
+            continue;
+        }
+        poly.push(pt);
+    }
+    if poly.len() >= 3 {
+        shape.fill(poly, color)
+    } else {
+        shape
+    }
+}
+
+/// Compact 84pt Rune vector usage ring used on the Overview Subscription Usage card.
+pub fn usage_ring_chart(
+    usage_pct: Option<f64>,
+    ring_color: Color,
+    center_label: String,
+    sub_label: &str,
+    p: Palette,
+) -> El {
+    let size = 84.0_f32;
+    let center = [size * 0.5, size * 0.5];
+    let outer_r = 38.0_f32;
+    let inner_r = 28.5_f32;
+
+    let mut shape = Shape::new().view_box(size, size);
+    shape = shape
+        .fill(
+            annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 28),
+            p.bar_track,
+        )
+        .fill(
+            annular_arc_poly(
+                center,
+                inner_r,
+                outer_r,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                28,
+            ),
+            p.bar_track,
+        );
+
+    if let Some(pct) = usage_pct {
+        let ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        if ratio >= 0.995 {
+            shape = shape
+                .fill(
+                    annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 32),
+                    ring_color,
+                )
+                .fill(
+                    annular_arc_poly(
+                        center,
+                        inner_r,
+                        outer_r,
+                        std::f32::consts::PI,
+                        std::f32::consts::TAU,
+                        32,
+                    ),
+                    ring_color,
+                );
+        } else if ratio > 0.005 {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = ratio * std::f32::consts::TAU;
+            let steps = ((ratio * 64.0).ceil() as usize).max(6);
+            shape = shape.fill(
+                annular_arc_poly(center, inner_r, outer_r, start, start + sweep, steps),
+                ring_color,
+            );
+        }
+    }
+
+    el().key("ov-usage-ring")
+        .size(size, size)
+        .child(canvas(shape).size(size, size))
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    col()
+                        .items_center()
+                        .gap(1.0)
+                        .child(text(center_label).font(mono(15.0, 600.0)).color(p.ink))
+                        .child(text(sub_label).font(sans(9.5, 400.0)).color(p.ink3)),
+                ),
+        )
 }
 
 /// Compact 34pt sparkline used in the menubar flyout hero card.
@@ -1217,5 +1399,79 @@ mod tests {
         // Cut intersecting the peak emits a non-empty fill.
         let filled = push_fade_band_fills(Shape::new(), &pts, 60.0, Color::WHITE);
         assert!(!filled.is_empty());
+    }
+
+    #[test]
+    fn stacked_chart_and_usage_ring_handle_edge_series_and_pinch_points_safely() {
+        use meowoo_model::ColorTheme;
+
+        let dark = Palette::resolve(ColorTheme::Catppuccin, true);
+        let pastel = Palette::resolve(ColorTheme::AuroraMist, false);
+
+        // Edge inputs: empty, single-point, all-zero, all-proxy, all-direct, alternating pinch points.
+        let cases: &[(&str, Vec<u64>, Vec<u64>)] = &[
+            ("empty", vec![], vec![]),
+            ("single", vec![4096], vec![1024]),
+            ("all-zero", vec![0; 60], vec![0; 60]),
+            ("all-proxy", vec![1_000_000; 60], vec![0; 60]),
+            ("all-direct", vec![0; 60], vec![1_000_000; 60]),
+            (
+                "alternating-pinch",
+                (0..60)
+                    .map(|i| if i % 2 == 0 { 800_000 } else { 200_000 })
+                    .collect(),
+                (0..60)
+                    .map(|i| if i % 3 == 0 { 0 } else { 400_000 })
+                    .collect(),
+            ),
+            (
+                "noisy-300",
+                (0..300)
+                    .map(|i| if i % 2 == 0 { 12_000_000 } else { 2_000_000 })
+                    .collect(),
+                (0..300)
+                    .map(|i| if i % 2 == 0 { 500_000 } else { 5_000_000 })
+                    .collect(),
+            ),
+        ];
+
+        for (label, proxy, direct) in cases {
+            for p in [dark, pastel] {
+                let (shape, step) = build_proxy_direct_stacked_shape(proxy, direct, p);
+                assert!(
+                    step.is_finite() && step > 0.0,
+                    "{label}: invalid axis step {step}"
+                );
+                assert!(
+                    !shape.is_empty(),
+                    "{label}: chart shape must emit grid/curves"
+                );
+            }
+        }
+
+        // Stacked band helper emits nothing when upper == lower and splits disjoint runs cleanly.
+        let flat = vec![[0.0, 50.0], [100.0, 50.0], [200.0, 50.0]];
+        assert!(push_stacked_band_fills(Shape::new(), &flat, &flat, Color::WHITE).is_empty());
+
+        let upper = vec![
+            [0.0, 50.0],
+            [50.0, 20.0],
+            [100.0, 50.0],
+            [150.0, 30.0],
+            [200.0, 50.0],
+        ];
+        let lower = vec![
+            [0.0, 50.0],
+            [50.0, 50.0],
+            [100.0, 50.0],
+            [150.0, 50.0],
+            [200.0, 50.0],
+        ];
+        assert!(!push_stacked_band_fills(Shape::new(), &upper, &lower, Color::WHITE).is_empty());
+
+        // Usage ring across None / 0% / 50% / 99.8% / 130% never panics.
+        for pct in [None, Some(0.0), Some(50.0), Some(99.8), Some(130.0)] {
+            let _el = usage_ring_chart(pct, dark.accent_fill, "50%".into(), "已用", dark);
+        }
     }
 }

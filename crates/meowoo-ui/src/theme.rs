@@ -1144,6 +1144,19 @@ impl Palette {
             Color::WHITE
         }
     }
+
+    /// Theme accent caret color used by all text inputs.
+    #[must_use]
+    pub fn input_caret(&self) -> Color {
+        self.accent
+    }
+
+    /// Translucent accent-family text selection highlight that stays clearly distinct from
+    /// `field_bg` while keeping selected `ink` text WCAG AA readable across dark and light modes.
+    #[must_use]
+    pub fn input_selection(&self) -> Color {
+        self.accent.alpha(if self.dark { 0.32 } else { 0.28 })
+    }
 }
 
 #[must_use]
@@ -1186,6 +1199,12 @@ mod tests {
     fn to_srgb_u8(c: Color) -> (u8, u8, u8) {
         let ch = |v: f32| (linear_to_srgb(v) * 255.0).round().clamp(0.0, 255.0) as u8;
         (ch(c.r), ch(c.g), ch(c.b))
+    }
+
+    fn max_srgb_channel_delta(a: Color, b: Color) -> u8 {
+        let (ar, ag, ab) = to_srgb_u8(a);
+        let (br, bg, bb) = to_srgb_u8(b);
+        ar.abs_diff(br).max(ag.abs_diff(bg)).max(ab.abs_diff(bb))
     }
 
     fn assert_contrast(label: &str, fg: Color, bg: Color, min_ratio: f32) {
@@ -1652,6 +1671,73 @@ mod tests {
                 p.app_badge_color(app),
                 4.5,
             );
+        }
+
+        assert_input_caret_and_selection(theme_name, p);
+    }
+
+    fn assert_input_caret_and_selection(theme_name: &str, p: Palette) {
+        let caret = p.input_caret();
+        let selection = p.input_selection();
+
+        assert_eq!(
+            caret, p.accent,
+            "{theme_name} input_caret must match theme accent"
+        );
+        assert!(
+            (caret.a - 1.0).abs() < 1e-5,
+            "{theme_name} input_caret must stay opaque (got alpha={})",
+            caret.a
+        );
+        assert_contrast(
+            &format!("{theme_name} input_caret on field_bg"),
+            caret,
+            p.field_bg,
+            4.5,
+        );
+
+        assert!(
+            (selection.r - p.accent.r).abs() < 1e-5
+                && (selection.g - p.accent.g).abs() < 1e-5
+                && (selection.b - p.accent.b).abs() < 1e-5,
+            "{theme_name} input_selection RGB must stay in the accent color family"
+        );
+        assert!(
+            (0.20..=0.45).contains(&selection.a),
+            "{theme_name} input_selection alpha {} must stay translucent yet distinct",
+            selection.a
+        );
+
+        let sel_on_field = composite_over(selection, p.field_bg);
+        assert_contrast(
+            &format!("{theme_name} ink on input_selection@field_bg"),
+            p.ink,
+            sel_on_field,
+            4.5,
+        );
+        assert_contrast(
+            &format!("{theme_name} input_selection@field_bg vs field_bg"),
+            sel_on_field,
+            p.field_bg,
+            1.45,
+        );
+        let delta = max_srgb_channel_delta(sel_on_field, p.field_bg);
+        assert!(
+            delta >= 40,
+            "{theme_name} input_selection@field_bg max sRGB channel delta {delta} is below 40 (sel={:?}, field_bg={:?})",
+            to_srgb_u8(sel_on_field),
+            to_srgb_u8(p.field_bg)
+        );
+    }
+
+    #[test]
+    fn all_eight_theme_palettes_have_visible_input_caret_and_selection() {
+        for preset in ColorTheme::ALL {
+            for dark in [true, false] {
+                let mode = if dark { "dark" } else { "light" };
+                let label = format!("{}-{mode}", preset.slug());
+                assert_input_caret_and_selection(&label, Palette::resolve(preset, dark));
+            }
         }
     }
 

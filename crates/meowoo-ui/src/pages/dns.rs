@@ -2,12 +2,14 @@
 
 use meowoo_model::UiCommand;
 use meowoo_model::format::{format_count, is_fake_ip};
-use rune::{Cursor, El, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, sans};
-use crate::widgets::{button_tonal, card, pill, progress_bar, progress_bar_fluid, search_box};
+use crate::widgets::{
+    button_tonal, card, pill, progress_bar, progress_bar_fluid, search_box, themed_text_input,
+};
 
 pub fn view(s: &UiState, p: Palette) -> El {
     let query_card = build_query_card(s, p);
@@ -197,12 +199,11 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
                 .gap(10.0)
                 .child(icon(&icons::SEARCH, 15.0).color(p.ink3))
                 .child(
-                    text_input(&s.dns_query_edit, mono(15.0, 400.0))
+                    themed_text_input(&s.dns_query_edit, mono(15.0, 400.0), p)
                         .key("dns-query-input")
                         .single_line()
                         .grow(1.0)
                         .shrink()
-                        .color(p.ink)
                         .placeholder("输入域名，例如 chatgpt.com", p.ink3)
                         .on_edit(|st: &mut UiState| &mut st.dns_query_edit)
                         .on_submit(|st: &mut UiState, _| submit_dns_query(st)),

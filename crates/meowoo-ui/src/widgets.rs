@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use meowoo_model::ToastLevel;
 use rune::{
-    Color, Cursor, El, Icon, ImageCache, Pixels, Shadow, Span, TextEdit, col, el, icon, row, text,
-    text_input,
+    Color, Cursor, El, Icon, ImageCache, Pixels, Shadow, Span, TextEdit, TextStyle, col, el, icon,
+    row, text, text_input,
 };
 
 use crate::icons;
@@ -458,6 +458,14 @@ pub fn chip(
         .child(content)
 }
 
+/// Builds a themed [`text_input`] with palette text ink, accent caret, and selection highlight.
+#[must_use]
+pub fn themed_text_input(edit: &TextEdit, style: TextStyle, p: Palette) -> El {
+    text_input(edit, style)
+        .color(p.ink)
+        .caret(p.input_caret(), p.input_selection())
+}
+
 pub fn search_box(
     key: impl Into<String>,
     edit: &TextEdit,
@@ -479,12 +487,11 @@ pub fn search_box(
         .gap(8.0)
         .child(icon(&icons::SEARCH, 13.0).color(p.ink3))
         .child(
-            text_input(edit, sans(12.0, 400.0))
+            themed_text_input(edit, sans(12.0, 400.0), p)
                 .key(key)
                 .single_line()
                 .grow(1.0)
                 .shrink()
-                .color(p.ink)
                 .placeholder(placeholder, p.ink3)
                 .on_edit(edit_access)
                 .on_input_change(on_change),

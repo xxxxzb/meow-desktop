@@ -6,7 +6,6 @@ use meowoo_model::format::{classify_region, country_badge, redact_subscription_u
 use meowoo_model::{ProxySort, RegionFilter, ToastLevel, UiCommand};
 use rune::{
     Color, Cursor, El, FileDialogOptions, Icon, Shadow, Span, Tx, col, el, icon, row, text,
-    text_input,
 };
 
 use crate::icons;
@@ -14,7 +13,7 @@ use crate::state::UiState;
 use crate::theme::{Palette, R_LG, R_MD, mono, sans};
 use crate::widgets::{
     button_ghost, button_primary, button_tonal, card, chip, country_badge_box, latency_meter,
-    search_box, tag,
+    search_box, tag, themed_text_input,
 };
 
 const PROXY_URI_SCHEMES: &[&str] = &[
@@ -428,12 +427,11 @@ fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> 
         .gap(10.0)
         .child(icon(&icons::LINK, 15.0).color(p.ink3))
         .child(
-            text_input(&s.empty_sub_url_edit, mono(13.0, 400.0))
+            themed_text_input(&s.empty_sub_url_edit, mono(13.0, 400.0), p)
                 .key("pe-url-in")
                 .single_line()
                 .grow(1.0)
                 .shrink()
-                .color(p.ink)
                 .placeholder("粘贴订阅链接 https://…", p.ink3)
                 .on_edit(|st: &mut UiState| &mut st.empty_sub_url_edit)
                 .on_input_change(|st: &mut UiState, _| {

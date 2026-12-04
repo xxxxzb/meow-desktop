@@ -16,6 +16,7 @@ pub struct AppDirs {
     pub secret_file: PathBuf,
     pub pid_file: PathBuf,
     pub settings_json: PathBuf,
+    pub traffic_ledger_json: PathBuf,
     pub profiles_dir: PathBuf,
     pub logs_dir: PathBuf,
 }
@@ -32,6 +33,7 @@ impl AppDirs {
             secret_file: root.join("secret"),
             pid_file: root.join("meow.pid"),
             settings_json: root.join("settings.json"),
+            traffic_ledger_json: root.join("traffic_ledger.json"),
             profiles_dir: root.join("profiles"),
             logs_dir: root.join("logs"),
             root,

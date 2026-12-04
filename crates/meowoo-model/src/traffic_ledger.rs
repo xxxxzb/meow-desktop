@@ -1,0 +1,1134 @@
+//! Pure 90-day hourly traffic-split ledger, `/connections` delta sampler,
+//! and per-subscription usage estimation/calibration state.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ConnectionEntry, ConnectionsSnapshot, StatisticsSnapshot};
+use crate::format::format_day_epoch_utc;
+use crate::settings::{AppSettings, SubscriptionMeta};
+use crate::types::OutboundMode;
+
+/// Current serialized schema version of `traffic_ledger.json`.
+pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 1;
+
+/// Number of calendar days retained in the local hourly traffic ledger.
+pub const TRAFFIC_RETENTION_DAYS: u64 = 90;
+
+/// Retention window expressed in UTC hours (`90 * 24 = 2160`).
+pub const TRAFFIC_RETENTION_HOURS: u64 = TRAFFIC_RETENTION_DAYS * 24;
+
+/// Seconds per UTC hour.
+pub const SECS_PER_HOUR: u64 = 3_600;
+
+/// Seconds per UTC day.
+pub const SECS_PER_DAY: u64 = 86_400;
+
+/// Routing disposition of a connection or proxy statistics bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrafficRoute {
+    Proxy,
+    Direct,
+    Reject,
+}
+
+/// Classifies an active `/connections` entry as `Direct`, `Reject`, or `Proxy`.
+#[must_use]
+pub fn classify_connection_route(conn: &ConnectionEntry) -> TrafficRoute {
+    if conn.is_direct() {
+        return TrafficRoute::Direct;
+    }
+    if conn.chains.first().is_some_and(|c| is_reject_name(c))
+        || conn.chains.last().is_some_and(|c| is_reject_name(c))
+    {
+        return TrafficRoute::Reject;
+    }
+    TrafficRoute::Proxy
+}
+
+/// Classifies a proxy name from `/statistics` (`DIRECT`, `REJECT*`/`BLOCK`, or proxy node).
+#[must_use]
+pub fn classify_proxy_name(name: &str) -> TrafficRoute {
+    if name.eq_ignore_ascii_case("DIRECT") {
+        TrafficRoute::Direct
+    } else if is_reject_name(name) {
+        TrafficRoute::Reject
+    } else {
+        TrafficRoute::Proxy
+    }
+}
+
+fn is_reject_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("REJECT")
+        || name.eq_ignore_ascii_case("REJECT-DROP")
+        || name.eq_ignore_ascii_case("BLOCK")
+}
+
+/// Cumulative upload/download byte counts split between proxy and direct traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficSplitBytes {
+    pub proxy_up: u64,
+    pub proxy_down: u64,
+    pub direct_up: u64,
+    pub direct_down: u64,
+}
+
+impl TrafficSplitBytes {
+    #[must_use]
+    pub const fn proxy_total(self) -> u64 {
+        self.proxy_up.saturating_add(self.proxy_down)
+    }
+
+    #[must_use]
+    pub const fn direct_total(self) -> u64 {
+        self.direct_up.saturating_add(self.direct_down)
+    }
+
+    #[must_use]
+    pub const fn total_up(self) -> u64 {
+        self.proxy_up.saturating_add(self.direct_up)
+    }
+
+    #[must_use]
+    pub const fn total_down(self) -> u64 {
+        self.proxy_down.saturating_add(self.direct_down)
+    }
+
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        self.proxy_total().saturating_add(self.direct_total())
+    }
+
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.proxy_up == 0 && self.proxy_down == 0 && self.direct_up == 0 && self.direct_down == 0
+    }
+
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            proxy_up: self.proxy_up.saturating_add(other.proxy_up),
+            proxy_down: self.proxy_down.saturating_add(other.proxy_down),
+            direct_up: self.direct_up.saturating_add(other.direct_up),
+            direct_down: self.direct_down.saturating_add(other.direct_down),
+        }
+    }
+
+    pub fn add_assign(&mut self, other: Self) {
+        *self = self.saturating_add(other);
+    }
+
+    pub fn add_route(&mut self, route: TrafficRoute, up: u64, down: u64) {
+        match route {
+            TrafficRoute::Proxy => {
+                self.proxy_up = self.proxy_up.saturating_add(up);
+                self.proxy_down = self.proxy_down.saturating_add(down);
+            }
+            TrafficRoute::Direct => {
+                self.direct_up = self.direct_up.saturating_add(up);
+                self.direct_down = self.direct_down.saturating_add(down);
+            }
+            TrafficRoute::Reject => {}
+        }
+    }
+
+    /// Fraction of total traffic routed via proxy (`0.0..=1.0`), or `None` when total is zero.
+    #[must_use]
+    pub fn proxy_ratio(self) -> Option<f64> {
+        let total = self.total_bytes();
+        if total == 0 {
+            None
+        } else {
+            Some(self.proxy_total() as f64 / total as f64)
+        }
+    }
+}
+
+/// User-editable usage estimation settings for a subscription.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionUsageConfig {
+    /// Whether local usage estimation is enabled for this subscription.
+    pub enabled: bool,
+    /// Optional manual quota override in bytes (`None` or `Some(0)` falls back to provider metadata).
+    pub quota_bytes: Option<u64>,
+    /// Optional monthly billing reset day (`1..=31`).
+    pub reset_day: Option<u8>,
+}
+
+impl SubscriptionUsageConfig {
+    /// Normalizes out-of-range fields (`quota_bytes == Some(0)` and `reset_day` outside `1..=31`).
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            quota_bytes: self.quota_bytes.filter(|&b| b > 0),
+            reset_day: self.reset_day.filter(|&d| (1..=31).contains(&d)),
+        }
+    }
+}
+
+/// Persisted calibration baseline and local post-calibration proxy delta for a subscription.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionUsageCalibration {
+    /// Known provider-reported or user-entered used bytes at `calibrated_at_unix`.
+    pub baseline_used_bytes: u64,
+    /// Unix timestamp (seconds) when `baseline_used_bytes` was anchored (`0` if never calibrated).
+    pub calibrated_at_unix: u64,
+    /// Local proxy bytes (`proxy_up + proxy_down`) accumulated for this subscription since calibration.
+    pub delta_since_calibration_bytes: u64,
+}
+
+/// Combined per-subscription estimation config and calibration state stored in [`TrafficLedger`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionUsageRecord {
+    pub config: SubscriptionUsageConfig,
+    pub calibration: SubscriptionUsageCalibration,
+}
+
+/// Daily aggregated split-traffic bucket used for charts and multi-day summaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyTrafficBucket {
+    /// UTC day epoch (`unix_secs / 86_400`).
+    pub day_epoch: u64,
+    /// Calendar date formatted as `"YYYY-MM-DD"`.
+    pub date: String,
+    pub split: TrafficSplitBytes,
+}
+
+/// Computed usage estimation snapshot for one subscription.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionUsageSummary {
+    pub subscription_id: String,
+    pub config: SubscriptionUsageConfig,
+    pub calibration: SubscriptionUsageCalibration,
+    pub effective_quota_bytes: Option<u64>,
+    pub estimated_used_bytes: u64,
+    pub remaining_bytes: Option<u64>,
+    pub usage_ratio: Option<f64>,
+    pub avg_daily_proxy_bytes: u64,
+    pub estimated_days_remaining: Option<u64>,
+}
+
+/// Aggregated traffic-accounting snapshot pushed from the backend to the UI.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficAccountingSummary {
+    /// Snapshot generation timestamp (Unix seconds).
+    pub as_of_unix: u64,
+    /// Today's accumulated proxy vs direct traffic (UTC day containing `as_of_unix`).
+    pub today: TrafficSplitBytes,
+    /// Trailing 7-day accumulated proxy vs direct traffic (inclusive of today).
+    pub last_7d: TrafficSplitBytes,
+    /// Trailing 30-day accumulated proxy vs direct traffic (inclusive of today).
+    pub last_30d: TrafficSplitBytes,
+    /// Full retained 90-day accumulated proxy vs direct traffic (inclusive of today).
+    pub last_90d: TrafficSplitBytes,
+    /// Number of retained hourly buckets currently stored in the ledger.
+    pub hourly_bucket_count: usize,
+    /// Non-zero daily rollup points ordered oldest to newest (at most 90 days).
+    pub daily_history: Vec<DailyTrafficBucket>,
+    /// Computed usage estimate for the active subscription, if any.
+    pub active_subscription_usage: Option<SubscriptionUsageSummary>,
+    /// Computed usage estimates for every configured/calibrated or active subscription.
+    pub subscription_usages: BTreeMap<String, SubscriptionUsageSummary>,
+}
+
+/// Persistent 90-day hourly traffic ledger and subscription calibration store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficLedger {
+    pub schema_version: u32,
+    /// Hourly split-traffic buckets keyed by UTC hour epoch (`unix_secs / 3600`).
+    pub hourly_buckets: BTreeMap<u64, TrafficSplitBytes>,
+    /// Per-subscription estimation config and calibration baseline/delta.
+    pub subscription_usage: BTreeMap<String, SubscriptionUsageRecord>,
+    /// Unix timestamp (seconds) of the last recorded sample or configuration mutation.
+    pub updated_at_unix: u64,
+}
+
+impl Default for TrafficLedger {
+    fn default() -> Self {
+        Self {
+            schema_version: TRAFFIC_LEDGER_SCHEMA_VERSION,
+            hourly_buckets: BTreeMap::new(),
+            subscription_usage: BTreeMap::new(),
+            updated_at_unix: 0,
+        }
+    }
+}
+
+impl TrafficLedger {
+    /// Records a non-zero traffic delta into the UTC hour bucket containing `now_unix`,
+    /// updates the active subscription's post-calibration proxy delta when tracked, and
+    /// prunes buckets exceeding 90 days. Returns `true` if the ledger changed.
+    pub fn record_delta(
+        &mut self,
+        now_unix: u64,
+        delta: TrafficSplitBytes,
+        active_subscription_id: Option<&str>,
+    ) -> bool {
+        let pruned = self.prune_older_than_retention(now_unix);
+        if delta.is_zero() {
+            return pruned > 0;
+        }
+        let hour_epoch = now_unix / SECS_PER_HOUR;
+        self.hourly_buckets
+            .entry(hour_epoch)
+            .or_default()
+            .add_assign(delta);
+
+        let proxy_bytes = delta.proxy_total();
+        if proxy_bytes > 0 {
+            let scope = AppSettings::rule_scope_key(active_subscription_id);
+            if let Some(record) = self.subscription_usage.get_mut(scope) {
+                record.calibration.delta_since_calibration_bytes = record
+                    .calibration
+                    .delta_since_calibration_bytes
+                    .saturating_add(proxy_bytes);
+            }
+        }
+        self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
+        self.updated_at_unix = now_unix;
+        true
+    }
+
+    /// Removes all hourly buckets strictly older than `TRAFFIC_RETENTION_DAYS` (90 days / 2160 hours)
+    /// relative to `now_unix`. Returns the number of pruned buckets.
+    pub fn prune_older_than_retention(&mut self, now_unix: u64) -> usize {
+        let current_hour = now_unix / SECS_PER_HOUR;
+        let cutoff_hour = current_hour.saturating_sub(TRAFFIC_RETENTION_HOURS);
+        let before = self.hourly_buckets.len();
+        self.hourly_buckets.retain(|&hour, _| hour >= cutoff_hour);
+        before.saturating_sub(self.hourly_buckets.len())
+    }
+
+    /// Updates usage estimation config for `subscription_id` while preserving any existing calibration anchor.
+    pub fn configure_subscription(
+        &mut self,
+        subscription_id: &str,
+        config: SubscriptionUsageConfig,
+        now_unix: u64,
+    ) {
+        let record = self
+            .subscription_usage
+            .entry(subscription_id.to_string())
+            .or_default();
+        record.config = config.normalized();
+        self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
+        self.updated_at_unix = now_unix;
+        let _ = self.prune_older_than_retention(now_unix);
+    }
+
+    /// Anchors a new calibration baseline for `subscription_id` at `now_unix`, resetting
+    /// `delta_since_calibration_bytes` to `0` and enabling estimation while preserving quota/reset config.
+    pub fn calibrate_subscription(
+        &mut self,
+        subscription_id: &str,
+        used_bytes: u64,
+        now_unix: u64,
+    ) {
+        let record = self
+            .subscription_usage
+            .entry(subscription_id.to_string())
+            .or_default();
+        record.config.enabled = true;
+        record.calibration = SubscriptionUsageCalibration {
+            baseline_used_bytes: used_bytes,
+            calibrated_at_unix: now_unix,
+            delta_since_calibration_bytes: 0,
+        };
+        self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
+        self.updated_at_unix = now_unix;
+        let _ = self.prune_older_than_retention(now_unix);
+    }
+
+    /// Removes persisted usage estimation config/calibration for a deleted subscription.
+    pub fn remove_subscription(&mut self, subscription_id: &str) -> bool {
+        self.subscription_usage.remove(subscription_id).is_some()
+    }
+
+    /// Builds a compact UI-ready aggregation at `now_unix` over retained hourly buckets and subscription configs.
+    #[must_use]
+    pub fn summarize(
+        &self,
+        now_unix: u64,
+        subscriptions: &[SubscriptionMeta],
+        active_subscription_id: Option<&str>,
+    ) -> TrafficAccountingSummary {
+        let current_hour = now_unix / SECS_PER_HOUR;
+        let cutoff_hour = current_hour.saturating_sub(TRAFFIC_RETENTION_HOURS);
+        let today_day = now_unix / SECS_PER_DAY;
+        let day_7d_start = today_day.saturating_sub(6);
+        let day_30d_start = today_day.saturating_sub(29);
+
+        let mut today = TrafficSplitBytes::default();
+        let mut last_7d = TrafficSplitBytes::default();
+        let mut last_30d = TrafficSplitBytes::default();
+        let mut last_90d = TrafficSplitBytes::default();
+        let mut daily_map: BTreeMap<u64, TrafficSplitBytes> = BTreeMap::new();
+        let mut retained_hours = 0usize;
+        let mut earliest_7d_day: Option<u64> = None;
+
+        for (&hour, &split) in &self.hourly_buckets {
+            if hour < cutoff_hour {
+                continue;
+            }
+            retained_hours += 1;
+            if split.is_zero() {
+                continue;
+            }
+            let day = hour / 24;
+            if day > today_day {
+                continue;
+            }
+            if day == today_day {
+                today.add_assign(split);
+            }
+            if day >= day_7d_start {
+                last_7d.add_assign(split);
+                earliest_7d_day = Some(earliest_7d_day.map_or(day, |prev| prev.min(day)));
+            }
+            if day >= day_30d_start {
+                last_30d.add_assign(split);
+            }
+            last_90d.add_assign(split);
+            daily_map.entry(day).or_default().add_assign(split);
+        }
+
+        let daily_history: Vec<DailyTrafficBucket> = daily_map
+            .into_iter()
+            .map(|(day_epoch, split)| DailyTrafficBucket {
+                day_epoch,
+                date: format_day_epoch_utc(day_epoch),
+                split,
+            })
+            .collect();
+
+        let avg_daily_proxy_bytes = if last_7d.proxy_total() == 0 {
+            0
+        } else {
+            let span_days = earliest_7d_day
+                .map_or(1, |first| today_day.saturating_sub(first).saturating_add(1))
+                .clamp(1, 7);
+            last_7d.proxy_total() / span_days
+        };
+
+        let meta_by_id: BTreeMap<&str, &SubscriptionMeta> = subscriptions
+            .iter()
+            .map(|sub| (sub.id.as_str(), sub))
+            .collect();
+
+        let mut subscription_usages = BTreeMap::new();
+        for (sub_id, record) in &self.subscription_usage {
+            let meta = meta_by_id.get(sub_id.as_str()).copied();
+            let summary =
+                build_subscription_usage_summary(sub_id, record, meta, avg_daily_proxy_bytes);
+            subscription_usages.insert(sub_id.clone(), summary);
+        }
+
+        // Also expose active subscription summary if it carries provider usage metadata even before manual calibration.
+        let active_scope = AppSettings::rule_scope_key(active_subscription_id);
+        let active_subscription_usage =
+            if let Some(existing) = subscription_usages.get(active_scope) {
+                Some(existing.clone())
+            } else if let Some(sub_id) = active_subscription_id
+                && let Some(&meta) = meta_by_id.get(sub_id)
+                && (meta.used_bytes.is_some() || meta.total_bytes.is_some())
+            {
+                let summary = build_subscription_usage_summary(
+                    sub_id,
+                    &SubscriptionUsageRecord::default(),
+                    Some(meta),
+                    avg_daily_proxy_bytes,
+                );
+                subscription_usages.insert(sub_id.to_string(), summary.clone());
+                Some(summary)
+            } else {
+                None
+            };
+
+        TrafficAccountingSummary {
+            as_of_unix: now_unix,
+            today,
+            last_7d,
+            last_30d,
+            last_90d,
+            hourly_bucket_count: retained_hours,
+            daily_history,
+            active_subscription_usage,
+            subscription_usages,
+        }
+    }
+}
+
+fn build_subscription_usage_summary(
+    subscription_id: &str,
+    record: &SubscriptionUsageRecord,
+    meta: Option<&SubscriptionMeta>,
+    avg_daily_proxy_bytes: u64,
+) -> SubscriptionUsageSummary {
+    let config = record.config.clone().normalized();
+    let effective_quota_bytes = config
+        .quota_bytes
+        .or_else(|| meta.and_then(|m| m.total_bytes).filter(|&b| b > 0));
+    let estimated_used_bytes = if record.calibration.calibrated_at_unix > 0 {
+        record
+            .calibration
+            .baseline_used_bytes
+            .saturating_add(record.calibration.delta_since_calibration_bytes)
+    } else {
+        meta.and_then(|m| m.used_bytes)
+            .unwrap_or(0)
+            .saturating_add(record.calibration.delta_since_calibration_bytes)
+    };
+    let remaining_bytes =
+        effective_quota_bytes.map(|quota| quota.saturating_sub(estimated_used_bytes));
+    let usage_ratio = effective_quota_bytes.map(|quota| estimated_used_bytes as f64 / quota as f64);
+    let estimated_days_remaining = remaining_bytes.and_then(|rem| {
+        if rem == 0 {
+            Some(0)
+        } else {
+            rem.checked_div(avg_daily_proxy_bytes)
+        }
+    });
+
+    SubscriptionUsageSummary {
+        subscription_id: subscription_id.to_string(),
+        config,
+        calibration: record.calibration.clone(),
+        effective_quota_bytes,
+        estimated_used_bytes,
+        remaining_bytes,
+        usage_ratio,
+        avg_daily_proxy_bytes,
+        estimated_days_remaining,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConnCursor {
+    upload: u64,
+    download: u64,
+    route: TrafficRoute,
+}
+
+/// Pending fallback when short-lived connections closed between two `/connections` polls
+/// in `Rule` mode without an unambiguous disappeared-connection route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingStatisticsFallback {
+    base_delta: TrafficSplitBytes,
+    unattributed_up: u64,
+    unattributed_down: u64,
+    fallback_route: TrafficRoute,
+}
+
+/// Output of sampling one `/connections` snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionSampleOutcome {
+    /// Attribution completed directly from `/connections` (zero extra RPCs needed).
+    Complete(TrafficSplitBytes),
+    /// Short-lived traffic closed between polls in `Rule` mode; caller may optionally query
+    /// `GET /statistics` and pass the result to [`TrafficSampler::resolve_with_statistics`].
+    NeedsStatisticsFallback(PendingStatisticsFallback),
+}
+
+/// Stateful per-core-process sampler converting `/connections` snapshots into exact
+/// proxy/direct byte deltas without double-counting across polls or core restarts.
+#[derive(Clone, Debug, Default)]
+pub struct TrafficSampler {
+    prev_totals: Option<(u64, u64)>,
+    prev_conns: BTreeMap<String, ConnCursor>,
+    /// Cumulative bytes attributed for the current core lifetime, used to diff `/statistics`.
+    core_attributed_direct: (u64, u64),
+    core_attributed_reject: (u64, u64),
+}
+
+impl TrafficSampler {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets live per-process cursors when the supervised `meow` core stops or restarts.
+    pub fn reset_for_core_restart(&mut self) {
+        self.prev_totals = None;
+        self.prev_conns.clear();
+        self.core_attributed_direct = (0, 0);
+        self.core_attributed_reject = (0, 0);
+    }
+
+    /// Ingests one `/connections` snapshot under `mode`.
+    ///
+    /// Automatically detects core counter resets (`upload_total` or `download_total` decreasing)
+    /// so traffic after an unexpected restart is never lost or underflowed.
+    pub fn sample_connections(
+        &mut self,
+        snap: &ConnectionsSnapshot,
+        mode: OutboundMode,
+    ) -> ConnectionSampleOutcome {
+        if let Some((prev_u, prev_d)) = self.prev_totals
+            && (snap.upload_total < prev_u || snap.download_total < prev_d)
+        {
+            self.reset_for_core_restart();
+        }
+
+        let (prev_total_u, prev_total_d) = self.prev_totals.unwrap_or((0, 0));
+        let total_du = snap.upload_total.saturating_sub(prev_total_u);
+        let total_dd = snap.download_total.saturating_sub(prev_total_d);
+
+        let mut next_conns = BTreeMap::new();
+        let mut base_delta = TrafficSplitBytes::default();
+        let mut active_reject_up = 0u64;
+        let mut active_reject_down = 0u64;
+        let mut active_routes = RouteAccumulator::default();
+
+        for conn in &snap.connections {
+            let route = classify_connection_route(conn);
+            let (du, dd) = match self.prev_conns.get(&conn.id) {
+                Some(prev) => (
+                    conn.upload.saturating_sub(prev.upload),
+                    conn.download.saturating_sub(prev.download),
+                ),
+                None => (conn.upload, conn.download),
+            };
+            if du > 0 || dd > 0 {
+                match route {
+                    TrafficRoute::Proxy | TrafficRoute::Direct => {
+                        base_delta.add_route(route, du, dd);
+                        active_routes.observe(route);
+                    }
+                    TrafficRoute::Reject => {
+                        active_reject_up = active_reject_up.saturating_add(du);
+                        active_reject_down = active_reject_down.saturating_add(dd);
+                        active_routes.observe(route);
+                    }
+                }
+            }
+            next_conns.insert(
+                conn.id.clone(),
+                ConnCursor {
+                    upload: conn.upload,
+                    download: conn.download,
+                    route,
+                },
+            );
+        }
+
+        let mut disappeared_routes = RouteAccumulator::default();
+        for (id, prev) in &self.prev_conns {
+            if !next_conns.contains_key(id) {
+                disappeared_routes.observe(prev.route);
+            }
+        }
+
+        self.prev_totals = Some((snap.upload_total, snap.download_total));
+        self.prev_conns = next_conns;
+
+        let accounted_du = base_delta.total_up().saturating_add(active_reject_up);
+        let accounted_dd = base_delta.total_down().saturating_add(active_reject_down);
+        let unattributed_up = total_du.saturating_sub(accounted_du);
+        let unattributed_down = total_dd.saturating_sub(accounted_dd);
+
+        self.core_attributed_direct.0 = self
+            .core_attributed_direct
+            .0
+            .saturating_add(base_delta.direct_up);
+        self.core_attributed_direct.1 = self
+            .core_attributed_direct
+            .1
+            .saturating_add(base_delta.direct_down);
+        self.core_attributed_reject.0 = self
+            .core_attributed_reject
+            .0
+            .saturating_add(active_reject_up);
+        self.core_attributed_reject.1 = self
+            .core_attributed_reject
+            .1
+            .saturating_add(active_reject_down);
+
+        if unattributed_up == 0 && unattributed_down == 0 {
+            return ConnectionSampleOutcome::Complete(base_delta);
+        }
+
+        match mode {
+            OutboundMode::Direct => {
+                base_delta.add_route(TrafficRoute::Direct, unattributed_up, unattributed_down);
+                self.core_attributed_direct.0 = self
+                    .core_attributed_direct
+                    .0
+                    .saturating_add(unattributed_up);
+                self.core_attributed_direct.1 = self
+                    .core_attributed_direct
+                    .1
+                    .saturating_add(unattributed_down);
+                ConnectionSampleOutcome::Complete(base_delta)
+            }
+            OutboundMode::Global => {
+                base_delta.add_route(TrafficRoute::Proxy, unattributed_up, unattributed_down);
+                ConnectionSampleOutcome::Complete(base_delta)
+            }
+            OutboundMode::Rule => {
+                let fallback_route = disappeared_routes
+                    .single_route()
+                    .or_else(|| active_routes.single_route())
+                    .unwrap_or(TrafficRoute::Proxy);
+                ConnectionSampleOutcome::NeedsStatisticsFallback(PendingStatisticsFallback {
+                    base_delta,
+                    unattributed_up,
+                    unattributed_down,
+                    fallback_route,
+                })
+            }
+        }
+    }
+
+    /// Completes attribution for short-lived connections using an optional `/statistics` snapshot.
+    ///
+    /// Uses the unique `DIRECT` / `REJECT*` keys in `stats.proxies` rather than summing all proxy
+    /// groups so group+leaf chains can never double-count.
+    pub fn resolve_with_statistics(
+        &mut self,
+        pending: PendingStatisticsFallback,
+        stats: Option<&StatisticsSnapshot>,
+    ) -> TrafficSplitBytes {
+        let mut delta = pending.base_delta;
+        if let Some(stats) = stats
+            && !stats.proxies.is_empty()
+        {
+            let mut stats_direct_up = 0u64;
+            let mut stats_direct_down = 0u64;
+            let mut stats_reject_up = 0u64;
+            let mut stats_reject_down = 0u64;
+            for (name, totals) in &stats.proxies {
+                match classify_proxy_name(name) {
+                    TrafficRoute::Direct => {
+                        stats_direct_up = stats_direct_up.saturating_add(totals.upload);
+                        stats_direct_down = stats_direct_down.saturating_add(totals.download);
+                    }
+                    TrafficRoute::Reject => {
+                        stats_reject_up = stats_reject_up.saturating_add(totals.upload);
+                        stats_reject_down = stats_reject_down.saturating_add(totals.download);
+                    }
+                    TrafficRoute::Proxy => {}
+                }
+            }
+
+            let direct_up = stats_direct_up
+                .saturating_sub(self.core_attributed_direct.0)
+                .min(pending.unattributed_up);
+            let direct_down = stats_direct_down
+                .saturating_sub(self.core_attributed_direct.1)
+                .min(pending.unattributed_down);
+
+            let rem_after_direct_up = pending.unattributed_up.saturating_sub(direct_up);
+            let rem_after_direct_down = pending.unattributed_down.saturating_sub(direct_down);
+
+            let reject_up = stats_reject_up
+                .saturating_sub(self.core_attributed_reject.0)
+                .min(rem_after_direct_up);
+            let reject_down = stats_reject_down
+                .saturating_sub(self.core_attributed_reject.1)
+                .min(rem_after_direct_down);
+
+            let proxy_up = rem_after_direct_up.saturating_sub(reject_up);
+            let proxy_down = rem_after_direct_down.saturating_sub(reject_down);
+
+            delta.add_route(TrafficRoute::Direct, direct_up, direct_down);
+            delta.add_route(TrafficRoute::Proxy, proxy_up, proxy_down);
+            self.core_attributed_direct.0 = self.core_attributed_direct.0.saturating_add(direct_up);
+            self.core_attributed_direct.1 =
+                self.core_attributed_direct.1.saturating_add(direct_down);
+            self.core_attributed_reject.0 = self.core_attributed_reject.0.saturating_add(reject_up);
+            self.core_attributed_reject.1 =
+                self.core_attributed_reject.1.saturating_add(reject_down);
+            return delta;
+        }
+
+        self.apply_unattributed(
+            &mut delta,
+            pending.fallback_route,
+            pending.unattributed_up,
+            pending.unattributed_down,
+        );
+        delta
+    }
+
+    fn apply_unattributed(
+        &mut self,
+        delta: &mut TrafficSplitBytes,
+        route: TrafficRoute,
+        up: u64,
+        down: u64,
+    ) {
+        match route {
+            TrafficRoute::Proxy => delta.add_route(TrafficRoute::Proxy, up, down),
+            TrafficRoute::Direct => {
+                delta.add_route(TrafficRoute::Direct, up, down);
+                self.core_attributed_direct.0 = self.core_attributed_direct.0.saturating_add(up);
+                self.core_attributed_direct.1 = self.core_attributed_direct.1.saturating_add(down);
+            }
+            TrafficRoute::Reject => {
+                self.core_attributed_reject.0 = self.core_attributed_reject.0.saturating_add(up);
+                self.core_attributed_reject.1 = self.core_attributed_reject.1.saturating_add(down);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RouteAccumulator {
+    seen_proxy: bool,
+    seen_direct: bool,
+    seen_reject: bool,
+}
+
+impl RouteAccumulator {
+    fn observe(&mut self, route: TrafficRoute) {
+        match route {
+            TrafficRoute::Proxy => self.seen_proxy = true,
+            TrafficRoute::Direct => self.seen_direct = true,
+            TrafficRoute::Reject => self.seen_reject = true,
+        }
+    }
+
+    const fn single_route(self) -> Option<TrafficRoute> {
+        match (self.seen_proxy, self.seen_direct, self.seen_reject) {
+            (true, false, false) => Some(TrafficRoute::Proxy),
+            (false, true, false) => Some(TrafficRoute::Direct),
+            (false, false, true) => Some(TrafficRoute::Reject),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ConnectionMetadata, ProxyTrafficTotals};
+
+    fn make_conn(id: &str, chains: &[&str], upload: u64, download: u64) -> ConnectionEntry {
+        ConnectionEntry {
+            id: id.into(),
+            metadata: ConnectionMetadata::default(),
+            upload,
+            download,
+            start: String::new(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            rule: String::new(),
+            rule_payload: String::new(),
+            down_speed: 0,
+            up_speed: 0,
+        }
+    }
+
+    #[test]
+    fn sampler_splits_active_proxy_and_direct_deltas_and_handles_core_restart() {
+        let mut sampler = TrafficSampler::new();
+
+        // Poll 1: one proxy connection + one direct connection.
+        let snap1 = ConnectionsSnapshot {
+            upload_total: 400,
+            download_total: 1_500,
+            memory: 0,
+            connections: vec![
+                make_conn("c-proxy", &["HK-01", "PROXY"], 300, 1_000),
+                make_conn("c-direct", &["DIRECT"], 100, 500),
+            ],
+        };
+        let out1 = sampler.sample_connections(&snap1, OutboundMode::Rule);
+        assert_eq!(
+            out1,
+            ConnectionSampleOutcome::Complete(TrafficSplitBytes {
+                proxy_up: 300,
+                proxy_down: 1_000,
+                direct_up: 100,
+                direct_down: 500,
+            })
+        );
+
+        // Poll 2: both connections advance; only incremental deltas are emitted.
+        let snap2 = ConnectionsSnapshot {
+            upload_total: 900,
+            download_total: 2_600,
+            memory: 0,
+            connections: vec![
+                make_conn("c-proxy", &["HK-01", "PROXY"], 700, 1_900),
+                make_conn("c-direct", &["DIRECT"], 200, 700),
+            ],
+        };
+        let out2 = sampler.sample_connections(&snap2, OutboundMode::Rule);
+        assert_eq!(
+            out2,
+            ConnectionSampleOutcome::Complete(TrafficSplitBytes {
+                proxy_up: 400,
+                proxy_down: 900,
+                direct_up: 100,
+                direct_down: 200,
+            })
+        );
+
+        // Poll 3: core restarted unexpectedly (totals dropped below previous snapshot).
+        let snap3 = ConnectionsSnapshot {
+            upload_total: 50,
+            download_total: 250,
+            memory: 0,
+            connections: vec![make_conn("c-new", &["JP-01", "PROXY"], 50, 250)],
+        };
+        let out3 = sampler.sample_connections(&snap3, OutboundMode::Rule);
+        assert_eq!(
+            out3,
+            ConnectionSampleOutcome::Complete(TrafficSplitBytes {
+                proxy_up: 50,
+                proxy_down: 250,
+                direct_up: 0,
+                direct_down: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn sampler_attributes_short_lived_connections_via_statistics_fallback() {
+        let mut sampler = TrafficSampler::new();
+
+        // Short-lived DIRECT + Proxy traffic both opened & closed between polls.
+        let snap = ConnectionsSnapshot {
+            upload_total: 1_500,
+            download_total: 5_000,
+            memory: 0,
+            connections: vec![],
+        };
+        let pending = match sampler.sample_connections(&snap, OutboundMode::Rule) {
+            ConnectionSampleOutcome::NeedsStatisticsFallback(p) => p,
+            other => panic!("expected NeedsStatisticsFallback, got {other:?}"),
+        };
+
+        let mut proxies = BTreeMap::new();
+        proxies.insert(
+            "DIRECT".into(),
+            ProxyTrafficTotals {
+                upload: 500,
+                download: 1_000,
+            },
+        );
+        // Even if stats lists both group + leaf for proxy, DIRECT subtraction avoids double counting.
+        proxies.insert(
+            "HK-01".into(),
+            ProxyTrafficTotals {
+                upload: 1_000,
+                download: 4_000,
+            },
+        );
+        proxies.insert(
+            "PROXY".into(),
+            ProxyTrafficTotals {
+                upload: 1_000,
+                download: 4_000,
+            },
+        );
+        let stats = StatisticsSnapshot {
+            upload_total: 1_500,
+            download_total: 5_000,
+            proxies,
+        };
+
+        let delta = sampler.resolve_with_statistics(pending, Some(&stats));
+        assert_eq!(
+            delta,
+            TrafficSplitBytes {
+                proxy_up: 1_000,
+                proxy_down: 4_000,
+                direct_up: 500,
+                direct_down: 1_000,
+            }
+        );
+    }
+
+    #[test]
+    fn sampler_does_not_misattribute_short_lived_direct_traffic_when_proxy_conn_just_closed() {
+        let mut sampler = TrafficSampler::new();
+
+        // Poll 1: active proxy connection visible.
+        let snap1 = ConnectionsSnapshot {
+            upload_total: 2_048,
+            download_total: 4_096,
+            memory: 0,
+            connections: vec![make_conn(
+                "c-proxy",
+                &["Local-Proxy-Node", "PROXY"],
+                2_048,
+                4_096,
+            )],
+        };
+        assert_eq!(
+            sampler.sample_connections(&snap1, OutboundMode::Rule),
+            ConnectionSampleOutcome::Complete(TrafficSplitBytes {
+                proxy_up: 2_048,
+                proxy_down: 4_096,
+                direct_up: 0,
+                direct_down: 0,
+            })
+        );
+
+        // Poll 2: proxy connection closed (0 extra bytes), while a short-lived DIRECT connection
+        // opened and closed between polls with 1024 up / 4096 down.
+        let snap2 = ConnectionsSnapshot {
+            upload_total: 3_072,
+            download_total: 8_192,
+            memory: 0,
+            connections: vec![],
+        };
+        let pending = match sampler.sample_connections(&snap2, OutboundMode::Rule) {
+            ConnectionSampleOutcome::NeedsStatisticsFallback(p) => p,
+            other => panic!(
+                "must request statistics fallback instead of guessing disappeared proxy route: {other:?}"
+            ),
+        };
+
+        let mut proxies = BTreeMap::new();
+        proxies.insert(
+            "Local-Proxy-Node".into(),
+            ProxyTrafficTotals {
+                upload: 2_048,
+                download: 4_096,
+            },
+        );
+        proxies.insert(
+            "DIRECT".into(),
+            ProxyTrafficTotals {
+                upload: 1_024,
+                download: 4_096,
+            },
+        );
+        let stats = StatisticsSnapshot {
+            upload_total: 3_072,
+            download_total: 8_192,
+            proxies,
+        };
+        let delta = sampler.resolve_with_statistics(pending, Some(&stats));
+        assert_eq!(
+            delta,
+            TrafficSplitBytes {
+                proxy_up: 0,
+                proxy_down: 0,
+                direct_up: 1_024,
+                direct_down: 4_096,
+            }
+        );
+    }
+
+    #[test]
+    fn ledger_prunes_buckets_older_than_90_days_and_preserves_calibration_and_deltas() {
+        let now_unix = 1_796_390_400; // 2026-12-04T12:00:00Z
+        let now_hour = now_unix / SECS_PER_HOUR;
+
+        let mut ledger = TrafficLedger::default();
+        // Insert an expired bucket (90 days + 1 hour ago) and a retained bucket (10 days ago).
+        ledger.hourly_buckets.insert(
+            now_hour - TRAFFIC_RETENTION_HOURS - 1,
+            TrafficSplitBytes {
+                proxy_up: 9_999,
+                proxy_down: 9_999,
+                direct_up: 1_111,
+                direct_down: 1_111,
+            },
+        );
+        ledger.hourly_buckets.insert(
+            now_hour - 10 * 24,
+            TrafficSplitBytes {
+                proxy_up: 1_000,
+                proxy_down: 2_000,
+                direct_up: 500,
+                direct_down: 500,
+            },
+        );
+
+        ledger.configure_subscription(
+            "sub-1",
+            SubscriptionUsageConfig {
+                enabled: true,
+                quota_bytes: Some(100_000),
+                reset_day: Some(15),
+            },
+            now_unix,
+        );
+        ledger.calibrate_subscription("sub-1", 40_000, now_unix);
+
+        // Record today's split traffic: only proxy bytes increment calibration delta.
+        let changed = ledger.record_delta(
+            now_unix + 60,
+            TrafficSplitBytes {
+                proxy_up: 2_000,
+                proxy_down: 8_000,
+                direct_up: 3_000,
+                direct_down: 7_000,
+            },
+            Some("sub-1"),
+        );
+        assert!(changed);
+        assert!(
+            !ledger
+                .hourly_buckets
+                .contains_key(&(now_hour - TRAFFIC_RETENTION_HOURS - 1)),
+            "bucket older than 90 days must be pruned"
+        );
+        assert!(
+            ledger.hourly_buckets.contains_key(&(now_hour - 10 * 24)),
+            "bucket within 90 days must be retained"
+        );
+
+        let subs = vec![SubscriptionMeta {
+            id: "sub-1".into(),
+            name: "Main".into(),
+            total_bytes: Some(200_000),
+            ..SubscriptionMeta::default()
+        }];
+        let summary = ledger.summarize(now_unix + 60, &subs, Some("sub-1"));
+
+        assert_eq!(summary.hourly_bucket_count, 2);
+        assert_eq!(summary.today.proxy_total(), 10_000);
+        assert_eq!(summary.today.direct_total(), 10_000);
+        assert_eq!(summary.last_7d.proxy_total(), 10_000);
+        assert_eq!(summary.last_30d.proxy_total(), 13_000);
+        assert_eq!(summary.last_90d.proxy_total(), 13_000);
+        assert_eq!(summary.daily_history.len(), 2);
+
+        let active = summary
+            .active_subscription_usage
+            .expect("active subscription summary");
+        assert_eq!(active.effective_quota_bytes, Some(100_000));
+        assert_eq!(active.calibration.baseline_used_bytes, 40_000);
+        assert_eq!(active.calibration.delta_since_calibration_bytes, 10_000);
+        assert_eq!(active.estimated_used_bytes, 50_000);
+        assert_eq!(active.remaining_bytes, Some(50_000));
+        assert_eq!(active.usage_ratio, Some(0.5));
+        assert_eq!(active.avg_daily_proxy_bytes, 10_000);
+        assert_eq!(active.estimated_days_remaining, Some(5));
+    }
+
+    #[test]
+    fn configure_preserves_calibration_and_normalizes_invalid_fields() {
+        let mut ledger = TrafficLedger::default();
+        ledger.calibrate_subscription("sub-1", 12_345, 1_800_000_000);
+        ledger.configure_subscription(
+            "sub-1",
+            SubscriptionUsageConfig {
+                enabled: true,
+                quota_bytes: Some(0),
+                reset_day: Some(32),
+            },
+            1_800_000_060,
+        );
+        let rec = ledger.subscription_usage.get("sub-1").expect("record");
+        assert_eq!(rec.config.quota_bytes, None);
+        assert_eq!(rec.config.reset_day, None);
+        assert_eq!(rec.calibration.baseline_used_bytes, 12_345);
+        assert_eq!(rec.calibration.calibrated_at_unix, 1_800_000_000);
+    }
+}

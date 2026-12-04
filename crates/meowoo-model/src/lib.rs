@@ -9,6 +9,7 @@ pub mod core_machine;
 pub mod format;
 pub mod rule_overlay;
 pub mod settings;
+pub mod traffic_ledger;
 pub mod types;
 
 pub use api::{
@@ -34,6 +35,13 @@ pub use rule_overlay::{
 pub use settings::{
     AppSettings, HelperServiceState, PAC_AUTO_CONFIG_ENDPOINT, SubscriptionKind, SubscriptionMeta,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
+};
+pub use traffic_ledger::{
+    ConnectionSampleOutcome, DailyTrafficBucket, PendingStatisticsFallback, SECS_PER_DAY,
+    SECS_PER_HOUR, SubscriptionUsageCalibration, SubscriptionUsageConfig, SubscriptionUsageRecord,
+    SubscriptionUsageSummary, TRAFFIC_LEDGER_SCHEMA_VERSION, TRAFFIC_RETENTION_DAYS,
+    TRAFFIC_RETENTION_HOURS, TrafficAccountingSummary, TrafficLedger, TrafficRoute, TrafficSampler,
+    TrafficSplitBytes, classify_connection_route, classify_proxy_name,
 };
 pub use types::{
     ColorTheme, CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel,

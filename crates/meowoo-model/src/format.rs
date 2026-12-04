@@ -462,6 +462,45 @@ fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_secs)
 }
 
+/// Formats a positive Unix timestamp (seconds since 1970-01-01 UTC) as `"YYYY-MM-DD"`.
+///
+/// Returns `None` for `0` (used by Clash providers to mean "never expires") or out-of-range values
+/// past year `9999`.
+#[must_use]
+pub fn format_unix_date_utc(unix_secs: u64) -> Option<String> {
+    // 9999-12-31T23:59:59Z
+    const MAX_VALID_UNIX_SECS: u64 = 253_402_300_799;
+    if unix_secs == 0 || unix_secs > MAX_VALID_UNIX_SECS {
+        return None;
+    }
+    let days = (unix_secs / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Formats a UTC day epoch (`unix_secs / 86_400`, including `0` -> `"1970-01-01"`) as `"YYYY-MM-DD"`.
+#[must_use]
+pub fn format_day_epoch_utc(day_epoch: u64) -> String {
+    let clamped = day_epoch.min(2_932_896) as i64; // 9999-12-31
+    let (year, month, day) = civil_from_days(clamped);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Howard Hinnant's civil-from-days algorithm: converts days since 1970-01-01 into `(year, month, day)`.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
 /// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
@@ -567,5 +606,34 @@ mod tests {
             "2 小时前更新"
         );
         assert_eq!(format_updated_at("2 小时前更新", base), "2 小时前更新");
+    }
+
+    #[test]
+    fn formats_unix_dates_and_round_trips_civil_calendar() {
+        assert_eq!(format_unix_date_utc(0), None);
+        assert_eq!(format_unix_date_utc(u64::MAX), None);
+        assert_eq!(format_unix_date_utc(1), Some("1970-01-01".into()));
+        assert_eq!(
+            format_unix_date_utc(1_800_000_000),
+            Some("2027-01-15".into())
+        );
+        assert_eq!(
+            format_unix_date_utc(1_805_328_000),
+            Some("2027-03-18".into())
+        );
+        assert_eq!(format_day_epoch_utc(0), "1970-01-01");
+
+        for (y, m, d) in [
+            (1970, 1, 1),
+            (2000, 2, 29),
+            (2024, 2, 29),
+            (2026, 12, 4),
+            (2027, 1, 15),
+            (2027, 3, 18),
+            (2100, 3, 1),
+        ] {
+            let days = days_from_civil(y, m, d);
+            assert_eq!(civil_from_days(days), (y, m, d));
+        }
     }
 }

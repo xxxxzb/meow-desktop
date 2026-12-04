@@ -2340,6 +2340,46 @@ async fn handle_command<
                 }
             }
         }
+        UiCommand::SetDnsStrategy(strategy) => {
+            let prev = settings.dns_strategy;
+            settings.dns_strategy = strategy;
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                streams.visibility(),
+                emit,
+            )
+            .await
+            {
+                settings.dns_strategy = prev;
+            }
+        }
+        UiCommand::SetIpv6(enabled) => {
+            let prev = settings.ipv6;
+            settings.ipv6 = enabled;
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                streams.visibility(),
+                emit,
+            )
+            .await
+            {
+                settings.ipv6 = prev;
+            }
+        }
         UiCommand::SetDnsMode(m) => {
             let prev = settings.dns_mode;
             settings.dns_mode = m;
@@ -7722,6 +7762,11 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
         assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
+        assert_eq!(
+            parsed.dns_strategy,
+            meowoo_model::DnsConfigStrategy::Subscription
+        );
+        assert!(!parsed.ipv6);
 
         // Orthogonal round-trip across disk save/load for all 3 ThemePreferences x 4 ColorThemes.
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12750,5 +12795,261 @@ rules:
             .expect("shutdown timeout")
             .expect("actor panic");
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn live_backend_applies_dns_strategy_and_ipv6_and_rolls_back_on_failure() {
+        use meowoo_model::{DnsConfigStrategy, LogLevel};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+
+        let store = CoreStore::new(dirs.clone(), None);
+        if store.resolve_binary().is_err() {
+            eprintln!("skipping live_backend_applies_dns_strategy_and_ipv6: no meow binary");
+            return;
+        }
+
+        let dns_port = pick_free_port();
+        let sub_yaml = format!(
+            r#"
+hosts:
+  edge-alias.example.test: edge-origin.example.test
+dns:
+  enable: true
+  use-hosts: true
+  listen: 127.0.0.1:{dns_port}
+  nameserver:
+    - https://doh.pub/dns-query
+  nftset:
+    cn: inet#table#set
+proxies: []
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#
+        );
+        let sub_file = tmp.path().join("profile.yaml");
+        std::fs::write(&sub_file, &sub_yaml).expect("write subscription profile");
+
+        let port = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port,
+            ..AppSettings::default()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+        let actor_dirs = dirs.clone();
+        let actor = tokio::spawn(async move {
+            run_backend(
+                actor_dirs,
+                settings,
+                false,
+                HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "dns strategy live test",
+                },
+                SystemProxyPolicy::DisabledForIsolation {
+                    reason: "dns strategy live test",
+                },
+                cmd_rx,
+                ev_tx,
+                waker,
+            )
+            .await;
+        });
+
+        // Wait for core Running.
+        let mut running = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    running = true;
+                }
+            }
+            if running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(running, "backend did not reach Running");
+
+        // Import local profile so subscription DNS & hosts are active.
+        cmd_tx
+            .send(UiCommand::AddLocalProfile {
+                name: "DNS Test".into(),
+                path: sub_file.to_string_lossy().into_owned(),
+            })
+            .expect("send AddLocalProfile");
+        let mut imported_id: Option<String> = None;
+        let dl_imp = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl_imp {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Subscriptions(subs, active) = ev
+                    && !subs.is_empty()
+                {
+                    imported_id = active;
+                }
+            }
+            if imported_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let sub_id = imported_id.expect("active subscription id after import");
+
+        // Under default Subscription strategy + ipv6=false, config.yaml preserves hosts & safe DNS.
+        let cfg_initial: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
+        )
+        .expect("parse config.yaml");
+        assert_eq!(cfg_initial["ipv6"], false);
+        assert_eq!(cfg_initial["dns"]["ipv6"], false);
+        assert_eq!(cfg_initial["dns"]["use-hosts"], true);
+        assert_eq!(
+            cfg_initial["dns"]["listen"],
+            format!("127.0.0.1:{dns_port}")
+        );
+        assert!(cfg_initial["dns"].get("nftset").is_none());
+        assert_eq!(
+            cfg_initial["hosts"]["edge-alias.example.test"],
+            "edge-origin.example.test"
+        );
+
+        // 1. SetIpv6(true) persists to settings.json and updates config.yaml while keeping hosts.
+        cmd_tx.send(UiCommand::SetIpv6(true)).expect("SetIpv6 true");
+        let dl_v6 = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(disk) = serde_json::from_str::<AppSettings>(&raw)
+                && disk.ipv6
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_v6,
+                "SetIpv6(true) did not persist to settings.json"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let cfg_v6: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
+        )
+        .expect("parse config.yaml");
+        assert_eq!(cfg_v6["ipv6"], true);
+        assert_eq!(cfg_v6["dns"]["ipv6"], true);
+        assert_eq!(
+            cfg_v6["hosts"]["edge-alias.example.test"],
+            "edge-origin.example.test"
+        );
+
+        // 2. SetDnsStrategy(Override) switches to built-in DNS, drops hosts, and persists.
+        cmd_tx
+            .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+            .expect("SetDnsStrategy Override");
+        let dl_ov = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(disk) = serde_json::from_str::<AppSettings>(&raw)
+                && disk.dns_strategy == DnsConfigStrategy::Override
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_ov,
+                "SetDnsStrategy(Override) did not persist to settings.json"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let cfg_ov: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
+        )
+        .expect("parse config.yaml");
+        assert!(cfg_ov.get("hosts").is_none());
+        assert!(cfg_ov["dns"].get("listen").is_none());
+        assert_eq!(
+            cfg_ov["dns"]["default-nameserver"],
+            serde_json::json!(["223.5.5.5", "119.29.29.29"])
+        );
+        assert_eq!(cfg_ov["ipv6"], true);
+        assert_eq!(cfg_ov["dns"]["ipv6"], true);
+
+        // 3. Rollback on failure: corrupt cached profile YAML so `hot_apply_config` fails; both
+        // `SetDnsStrategy(Subscription)` and `SetIpv6(false)` must roll back in-memory & on disk.
+        let cached_profile = dirs.profile_path(&sub_id);
+        let original_profile =
+            std::fs::read_to_string(&cached_profile).expect("read cached profile");
+        std::fs::write(&cached_profile, "not: [valid: yaml").expect("corrupt cached profile");
+        let _ = drain_events(&ev_rx);
+
+        cmd_tx
+            .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Subscription))
+            .expect("send failing SetDnsStrategy");
+        cmd_tx
+            .send(UiCommand::SetIpv6(false))
+            .expect("send failing SetIpv6");
+        let mut error_toasts = 0usize;
+        let dl_rb = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < dl_rb {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Toast(t) = ev
+                    && t.level == ToastLevel::Error
+                    && t.title.contains("应用配置失败")
+                {
+                    error_toasts += 1;
+                }
+            }
+            if error_toasts >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            error_toasts >= 2,
+            "expected 2 rollback error toasts, got {error_toasts}"
+        );
+
+        // Restore valid cached profile and trigger `SetLogLevel` (which saves in-memory `settings`)
+        // to prove in-memory state rolled back to `Override` + `ipv6=true` too!
+        std::fs::write(&cached_profile, &original_profile).expect("restore cached profile");
+        cmd_tx
+            .send(UiCommand::SetLogLevel(LogLevel::Warning))
+            .expect("send SetLogLevel");
+        let dl_chk = tokio::time::Instant::now() + Duration::from_secs(5);
+        let persisted: AppSettings = loop {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(disk) = serde_json::from_str::<AppSettings>(&raw)
+                && disk.log_level == LogLevel::Warning
+            {
+                break disk;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_chk,
+                "SetLogLevel did not persist"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        };
+        assert_eq!(
+            persisted.dns_strategy,
+            DnsConfigStrategy::Override,
+            "failed SetDnsStrategy must roll back in-memory settings"
+        );
+        assert!(
+            persisted.ipv6,
+            "failed SetIpv6 must roll back in-memory settings"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
     }
 }

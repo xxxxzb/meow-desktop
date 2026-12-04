@@ -9,10 +9,11 @@ compile_error!(
 mod backend;
 mod error_format;
 mod helper_bridge;
+mod log_file;
 mod traffic_accounting;
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -23,23 +24,51 @@ use meowoo_platform::helper::{HelperEndpointPolicy, resolve_helper_endpoint_from
 use meowoo_platform::{SystemProxyPolicy, resolve_system_proxy_policy_from_env};
 use meowoo_ui::{LaunchMode, UiBridge, acquire_single_instance, is_headless_invocation, run_app};
 use tracing::{info, warn};
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 const APP_ID: &str = "app.meowoo";
 const DEV_APP_ID: &str = "app.meowoo.dev";
+
+fn init_tracing(logs_dir: Option<&Path>) {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "meowoo=info,meowoo_core_manager=info,meowoo_core_client=info".into());
+    if let Some(dir) = logs_dir {
+        match log_file::RotatingLogWriter::new(dir) {
+            Ok(file_writer) => {
+                let _ = tracing_subscriber::registry()
+                    .with(env_filter)
+                    .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_ansi(false)
+                            .with_writer(file_writer),
+                    )
+                    .try_init();
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "meowoo: failed to initialize app log file in {}: {err}",
+                    dir.display()
+                );
+            }
+        }
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .try_init();
+}
+
+fn should_enable_file_logging(headless: bool, live_headless: bool) -> bool {
+    !headless || live_headless
+}
 
 fn main() {
     // Detached `--apply-app-update` helper mode must run before single-instance locking or GUI init.
     if let Some(exit_code) = meowoo_platform::app_update::run_apply_helper_if_requested() {
         std::process::exit(exit_code);
     }
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "meowoo=info,meowoo_core_manager=info,meowoo_core_client=info".into()
-            }),
-        )
-        .init();
 
     let headless = is_headless_invocation();
     let background_flag = has_background_flag(std::env::args_os().skip(1));
@@ -52,9 +81,11 @@ fn main() {
         env_data_dir.as_deref(),
     );
 
-    // Headless Rune snapshot/script runs render scenes deterministically without touching live core or OS state,
-    // unless `MEOWOO_LIVE_HEADLESS=1` is paired with an explicit isolated `MEOWOO_DATA_DIR`.
-    if headless && !live_headless {
+    // Headless Rune snapshot/script runs render scenes deterministically without touching live core,
+    // OS state, or `~/Library/Application Support/Meowoo/logs`, unless `MEOWOO_LIVE_HEADLESS=1` is
+    // paired with an explicit isolated `MEOWOO_DATA_DIR`.
+    if !should_enable_file_logging(headless, live_headless) {
+        init_tracing(None);
         if std::env::var_os("MEOWOO_LIVE_HEADLESS").is_some() {
             warn!(
                 "MEOWOO_LIVE_HEADLESS requires MEOWOO_DATA_DIR; falling back to pure headless mode"
@@ -71,12 +102,14 @@ fn main() {
             APP_ID
         };
         if !acquire_single_instance(app_id) {
+            init_tracing(None);
             info!("another Meowoo instance is already running; exiting");
             return;
         }
     }
 
     let dirs = resolve_app_dirs(env_data_dir.as_deref());
+    init_tracing(Some(&dirs.logs_dir));
     let settings = load_settings_with_env(
         &dirs,
         std::env::var_os("MEOWOO_DEV").is_some(),
@@ -330,6 +363,10 @@ mod tests {
             Some(OsStr::new("1")),
             Some(OsStr::new("/tmp/a"))
         ));
+
+        assert!(should_enable_file_logging(false, false));
+        assert!(should_enable_file_logging(true, true));
+        assert!(!should_enable_file_logging(true, false));
     }
 
     #[test]

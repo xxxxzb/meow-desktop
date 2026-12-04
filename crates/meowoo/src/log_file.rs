@@ -1,0 +1,276 @@
+//! Private (`0600`), bounded rotating file writer for Meowoo application logs.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tracing_subscriber::fmt::MakeWriter;
+
+/// Maximum size of `meowoo.log` before rotating to `meowoo.log.1` (2 MiB).
+pub const MAX_APP_LOG_BYTES: u64 = 2 * 1024 * 1024;
+pub const APP_LOG_FILE_NAME: &str = "meowoo.log";
+pub const APP_LOG_BACKUP_NAME: &str = "meowoo.log.1";
+
+/// Synchronous bounded rotating writer used by `tracing_subscriber`.
+///
+/// The internal `std::sync::Mutex` is held only during short synchronous file writes and never
+/// crosses an `.await` point.
+#[derive(Clone, Debug)]
+pub struct RotatingLogWriter {
+    state: Arc<Mutex<RotatingFileState>>,
+}
+
+#[derive(Debug)]
+struct RotatingFileState {
+    path: PathBuf,
+    backup_path: PathBuf,
+    max_bytes: u64,
+    file: Option<File>,
+    current_size: u64,
+}
+
+impl RotatingLogWriter {
+    pub fn new(logs_dir: &Path) -> io::Result<Self> {
+        Self::with_max_bytes(logs_dir, MAX_APP_LOG_BYTES)
+    }
+
+    pub fn with_max_bytes(logs_dir: &Path, max_bytes: u64) -> io::Result<Self> {
+        fs::create_dir_all(logs_dir)?;
+        let path = logs_dir.join(APP_LOG_FILE_NAME);
+        let backup_path = logs_dir.join(APP_LOG_BACKUP_NAME);
+        let (file, current_size) = open_private_append(&path)?;
+        Ok(Self {
+            state: Arc::new(Mutex::new(RotatingFileState {
+                path,
+                backup_path,
+                max_bytes: max_bytes.max(1),
+                file: Some(file),
+                current_size,
+            })),
+        })
+    }
+}
+
+impl RotatingFileState {
+    fn rotate(&mut self) -> io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        refuse_symlink(&self.backup_path)?;
+        if self.path.exists() {
+            fs::rename(&self.path, &self.backup_path)?;
+            enforce_private_mode(&self.backup_path)?;
+        }
+        let file = open_private_fresh(&self.path)?;
+        self.file = Some(file);
+        self.current_size = 0;
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let incoming = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if self.current_size >= self.max_bytes
+            || (self.current_size > 0
+                && self.current_size.saturating_add(incoming) > self.max_bytes)
+        {
+            self.rotate()?;
+        }
+        if self.file.is_none() {
+            let (file, size) = open_private_append(&self.path)?;
+            self.file = Some(file);
+            self.current_size = size;
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Err(io::Error::other("log file handle unavailable"));
+        };
+        let written = file.write(buf)?;
+        self.current_size = self
+            .current_size
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        Ok(written)
+    }
+
+    fn flush_file(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+pub struct RotatingLogGuard<'a>(RotatingLogGuardInner<'a>);
+
+enum RotatingLogGuardInner<'a> {
+    Locked(MutexGuard<'a, RotatingFileState>),
+    Unavailable,
+}
+
+impl Write for RotatingLogGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            RotatingLogGuardInner::Locked(state) => state.write_bytes(buf),
+            RotatingLogGuardInner::Unavailable => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            RotatingLogGuardInner::Locked(state) => state.flush_file(),
+            RotatingLogGuardInner::Unavailable => Ok(()),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for RotatingLogWriter {
+    type Writer = RotatingLogGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self.state.lock() {
+            Ok(guard) => RotatingLogGuard(RotatingLogGuardInner::Locked(guard)),
+            Err(_) => RotatingLogGuard(RotatingLogGuardInner::Unavailable),
+        }
+    }
+}
+
+fn refuse_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to write symlink log path {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_private_append(path: &Path) -> io::Result<(File, u64)> {
+    refuse_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    enforce_private_mode(path)?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok((file, size))
+}
+
+fn open_private_fresh(path: &Path) -> io::Result<File> {
+    refuse_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    enforce_private_mode(path)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn enforce_private_mode(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn enforce_private_mode(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn creates_private_0600_log_file_and_rotates_at_threshold() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let logs_dir = tmp.path().join("logs");
+        let writer = RotatingLogWriter::with_max_bytes(&logs_dir, 64).expect("create log writer");
+
+        let log_path = logs_dir.join(APP_LOG_FILE_NAME);
+        let backup_path = logs_dir.join(APP_LOG_BACKUP_NAME);
+        assert!(log_path.is_file());
+        assert!(!backup_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "meowoo.log must be 0600");
+        }
+
+        {
+            let mut w = writer.make_writer();
+            w.write_all(b"first-entry-012345678901234567890123456789\n")
+                .expect("write first entry");
+            w.flush().expect("flush");
+        }
+        assert!(!backup_path.exists());
+
+        // Second entry pushes total > 64 bytes, triggering rotation into `meowoo.log.1`.
+        {
+            let mut w = writer.make_writer();
+            w.write_all(b"second-entry-012345678901234567890123456789\n")
+                .expect("write second entry");
+            w.flush().expect("flush");
+        }
+        assert!(backup_path.is_file(), "rotation must create meowoo.log.1");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "first-entry-012345678901234567890123456789\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "second-entry-012345678901234567890123456789\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let active_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            let backup_mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(active_mode, 0o600, "rotated meowoo.log must stay 0600");
+            assert_eq!(backup_mode, 0o600, "rotated meowoo.log.1 must stay 0600");
+        }
+
+        // Third entry rotates again, replacing `meowoo.log.1` cleanly so storage stays bounded.
+        {
+            let mut w = writer.make_writer();
+            w.write_all(b"third-entry-012345678901234567890123456789\n")
+                .expect("write third entry");
+            w.flush().expect("flush");
+        }
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "second-entry-012345678901234567890123456789\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "third-entry-012345678901234567890123456789\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_log_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let logs_dir = tmp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        let target = tmp.path().join("outside.txt");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, logs_dir.join(APP_LOG_FILE_NAME)).unwrap();
+
+        assert!(RotatingLogWriter::with_max_bytes(&logs_dir, 64).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+}

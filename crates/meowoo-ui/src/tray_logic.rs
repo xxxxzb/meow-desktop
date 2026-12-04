@@ -460,7 +460,7 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
     match presentation {
         StatusBarPresentation::Inactive => {
             let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
-            draw_brand_m(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
+            draw_brand_cat(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
             canvas.into_template_bitmap()
         }
         StatusBarPresentation::Active { up, down } => {
@@ -470,7 +470,7 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
             let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
 
             let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
-            draw_brand_m(&mut canvas, 0.0, 4.0, 36.0, 1.0);
+            draw_brand_cat(&mut canvas, 0.0, 4.0, 36.0, 1.0);
 
             let right_edge = (width - ACTIVE_RIGHT_PAD_PX) as f32;
             draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0);
@@ -596,24 +596,69 @@ impl AlphaCanvas {
     }
 }
 
-/// Draws the Meowoo `M` monogram (`M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11` in 24×24 viewBox).
-fn draw_brand_m(canvas: &mut AlphaCanvas, origin_x: f32, origin_y: f32, box_px: f32, opacity: f32) {
+/// Draws the Meowoo smiling cat head template icon in a 24×24 viewBox.
+fn draw_brand_cat(
+    canvas: &mut AlphaCanvas,
+    origin_x: f32,
+    origin_y: f32,
+    box_px: f32,
+    opacity: f32,
+) {
     let scale = box_px / 24.0;
-    let stroke_r = 2.3 * scale * 0.5;
-    let raw_pts = [
-        (5.0, 18.0),
-        (5.0, 7.0),
-        (9.5, 11.5),
-        (12.0, 8.0),
-        (14.5, 11.5),
-        (19.0, 7.0),
-        (19.0, 18.0),
+    let pt = |x: f32, y: f32| (origin_x + x * scale, origin_y + y * scale);
+
+    let outline_r = 1.85 * scale * 0.5;
+    let outline = [
+        pt(4.5, 13.5),
+        pt(4.2, 6.2),
+        pt(9.2, 9.2),
+        pt(12.0, 8.7),
+        pt(14.8, 9.2),
+        pt(19.8, 6.2),
+        pt(19.5, 13.5),
     ];
-    let pts: Vec<(f32, f32)> = raw_pts
-        .into_iter()
-        .map(|(x, y)| (origin_x + x * scale, origin_y + y * scale))
-        .collect();
-    canvas.draw_polyline(&pts, stroke_r, opacity);
+    canvas.draw_polyline(&outline, outline_r, opacity);
+    canvas.draw_arc(
+        pt(12.0, 13.5),
+        (7.5 * scale, 5.8 * scale),
+        (0.0, 180.0),
+        outline_r,
+        opacity,
+    );
+
+    // Happy crescent eyes (^ ^).
+    let eye_r = 1.45 * scale * 0.5;
+    canvas.draw_arc(
+        pt(8.6, 13.8),
+        (1.45 * scale, 1.3 * scale),
+        (200.0, 340.0),
+        eye_r,
+        opacity,
+    );
+    canvas.draw_arc(
+        pt(15.4, 13.8),
+        (1.45 * scale, 1.3 * scale),
+        (200.0, 340.0),
+        eye_r,
+        opacity,
+    );
+
+    // Tiny cute w-smile.
+    let mouth_r = 1.25 * scale * 0.5;
+    canvas.draw_arc(
+        pt(10.85, 15.7),
+        (1.15 * scale, 1.0 * scale),
+        (15.0, 165.0),
+        mouth_r,
+        opacity,
+    );
+    canvas.draw_arc(
+        pt(13.15, 15.7),
+        (1.15 * scale, 1.0 * scale),
+        (15.0, 165.0),
+        mouth_r,
+        opacity,
+    );
 }
 
 fn glyph_advance(ch: char) -> u32 {

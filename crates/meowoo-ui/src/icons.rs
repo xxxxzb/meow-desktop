@@ -10,11 +10,6 @@ const fn stroke(name: &'static str, body: &'static str) -> Icon {
     }
 }
 
-pub const BRAND_M: Icon = stroke(
-    "brand-m",
-    r#"<path d="M5 18V7l4.5 4.5L12 8l2.5 3.5L19 7v11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-
 pub const OVERVIEW: Icon = stroke(
     "overview",
     r#"<path d="M4 15a8 8 0 1 1 16 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M12 15l3.5-4.5M4 19h16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,

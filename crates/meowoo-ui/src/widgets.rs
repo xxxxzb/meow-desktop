@@ -1,8 +1,13 @@
 //! Reusable Catppuccin-themed widgets: cards, Mauve switch, segmented controls, pills,
 //! signal meters, search boxes, buttons, and error toasts.
 
+use std::sync::{Arc, OnceLock};
+
 use meowoo_model::ToastLevel;
-use rune::{Color, Cursor, El, Icon, Shadow, Span, TextEdit, col, el, icon, row, text, text_input};
+use rune::{
+    Color, Cursor, El, Icon, ImageCache, Pixels, Shadow, Span, TextEdit, col, el, icon, row, text,
+    text_input,
+};
 
 use crate::icons;
 use crate::state::UiState;
@@ -125,12 +130,20 @@ pub fn card(p: Palette) -> Card {
     Card { outer, inner }
 }
 
-pub fn brand_mark(p: Palette, size: f32) -> El {
-    el().size(size, size)
-        .radius(if size >= 28.0 { 8.0 } else { 7.0 })
-        .gradient(p.brand_top(), p.brand_bot())
-        .center()
-        .child(icon(&icons::BRAND_M, size * 0.62).color(p.brand_stroke()))
+static BRAND_LOGO_PIXELS: OnceLock<Pixels> = OnceLock::new();
+const BRAND_LOGO_BYTES: &[u8] = include_bytes!("../assets/brand-logo.png");
+
+fn brand_logo_pixels() -> &'static Pixels {
+    BRAND_LOGO_PIXELS.get_or_init(|| {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let image = cache.load(BRAND_LOGO_BYTES);
+        let _ = image.wait();
+        image.pixels().clone()
+    })
+}
+
+pub fn brand_mark(_p: Palette, size: f32) -> El {
+    el().size(size, size).pixels(brand_logo_pixels())
 }
 
 pub fn switch_control(

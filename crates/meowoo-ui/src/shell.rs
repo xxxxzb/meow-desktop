@@ -2,7 +2,8 @@
 
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
-    AppUpdateStatus, ColorTheme, CompatibilityStatus, CoreStatus, OutboundMode, Page, UiCommand,
+    AppUpdateStatus, ColorTheme, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode,
+    Page, TunStatus, UiCommand,
 };
 use rune::{Cursor, Cx, El, ScrollSpec, Spring, col, el, icon, row, text};
 
@@ -509,6 +510,26 @@ fn sidebar(s: &UiState, p: Palette) -> El {
     side.child(core_card)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolbarTunDot {
+    None,
+    Busy,
+    Warn,
+}
+
+fn toolbar_tun_dot(tun_status: &TunStatus, helper_service: HelperServiceState) -> ToolbarTunDot {
+    if tun_status.is_busy() || helper_service.is_busy() {
+        ToolbarTunDot::Busy
+    } else if matches!(
+        tun_status,
+        TunStatus::BlockedByOther { .. } | TunStatus::HelperVersionMismatch { .. }
+    ) {
+        ToolbarTunDot::Warn
+    } else {
+        ToolbarTunDot::None
+    }
+}
+
 fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
     let subtitle = match s.app.page {
         Page::Overview => {
@@ -580,7 +601,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
     let sys_on = s.app.system_proxy.is_ours();
     let sys_other = s.app.system_proxy.other_app_endpoint().is_some();
 
-    let mut sysproxy_cluster = row().items_center().gap(8.0);
+    let mut sysproxy_cluster = row().key("tb-sysproxy-cluster").items_center().gap(6.0);
     if sys_other {
         sysproxy_cluster = sysproxy_cluster.child(
             el().key("tb-sysproxy-conflict-dot")
@@ -594,6 +615,44 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .child(switch_control("tb-sysproxy", sys_on, false, p, |st| {
             st.dispatch(UiCommand::ToggleSystemProxy);
         }));
+
+    let tun_on = s.app.tun_status.is_active();
+    let tun_dot = toolbar_tun_dot(&s.app.tun_status, s.app.helper_service);
+
+    let mut tun_cluster = row().key("tb-tun-cluster").items_center().gap(6.0);
+    match tun_dot {
+        ToolbarTunDot::Warn => {
+            tun_cluster = tun_cluster.child(
+                el().key("tb-tun-warn-dot")
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(p.warn),
+            );
+        }
+        ToolbarTunDot::Busy => {
+            tun_cluster = tun_cluster.child(
+                el().key("tb-tun-busy-dot")
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(p.accent),
+            );
+        }
+        ToolbarTunDot::None => {}
+    }
+    tun_cluster = tun_cluster
+        .child(text("TUN").font(sans(12.0, 500.0)).color(p.ink2))
+        .child(switch_control("tb-tun", tun_on, false, p, |st| {
+            if !st.app.tun_status.is_busy() && !st.app.helper_service.is_busy() {
+                st.dispatch(UiCommand::ToggleTun);
+            }
+        }));
+
+    let proxy_toggles = row()
+        .key("tb-proxy-toggles")
+        .items_center()
+        .gap(12.0)
+        .child(sysproxy_cluster)
+        .child(tun_cluster);
 
     let mut preset_btn = el()
         .key("tb-theme-preset")
@@ -614,22 +673,55 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         preset_btn = preset_btn.fill(p.accent_soft).border(1.0, p.accent_line);
     }
 
-    let appearance_cluster = row().items_center().gap(4.0).child(preset_btn).child(
-        el().key("tb-theme")
-            .size(28.0, 28.0)
-            .radius(7.0)
-            .hover(p.nav_active)
-            .cursor(Cursor::Pointer)
-            .center()
-            .on_press(move |st: &mut UiState| st.toggle_theme(dark))
-            .child(icon(if dark { &icons::SUN } else { &icons::MOON }, 15.0).color(p.ink2)),
-    );
+    let appearance_cluster = row()
+        .key("tb-appearance")
+        .items_center()
+        .gap(4.0)
+        .child(preset_btn)
+        .child(
+            el().key("tb-theme")
+                .size(28.0, 28.0)
+                .radius(7.0)
+                .hover(p.nav_active)
+                .cursor(Cursor::Pointer)
+                .center()
+                .on_press(move |st: &mut UiState| st.toggle_theme(dark))
+                .child(icon(if dark { &icons::SUN } else { &icons::MOON }, 15.0).color(p.ink2)),
+        );
+
+    let mut header = row()
+        .key("tb-header")
+        .grow(1.0)
+        .min_w(0.0)
+        .items_center()
+        .gap(10.0)
+        .motion(Spring::NONE)
+        .child(
+            text(s.app.page.title())
+                .key("tb-title")
+                .font(sans(15.0, 600.0))
+                .color(p.ink)
+                .motion(Spring::NONE),
+        );
+    if !subtitle.is_empty() {
+        header = header.child(
+            text(subtitle)
+                .key("tb-subtitle")
+                .font(sans(12.0, 400.0))
+                .color(p.ink3)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .motion(Spring::NONE),
+        );
+    }
 
     let mut bar = row()
+        .key("toolbar")
         .w_full()
         .h(TOOLBAR_HEIGHT)
         .px(24.0)
-        .gap(12.0)
+        .gap(10.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .window_drag();
@@ -644,18 +736,12 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
             ],
         );
     }
-    bar.child(
-        text(s.app.page.title())
-            .font(sans(15.0, 600.0))
-            .color(p.ink),
-    )
-    .child(text(subtitle).font(sans(12.0, 400.0)).color(p.ink3))
-    .child(el().grow(1.0).motion(Spring::NONE))
-    .child(mode_seg)
-    .child(el().size(1.0, 20.0).fill(p.line2))
-    .child(sysproxy_cluster)
-    .child(el().size(1.0, 20.0).fill(p.line2))
-    .child(appearance_cluster)
+    bar.child(header)
+        .child(mode_seg)
+        .child(el().size(1.0, 20.0).fill(p.line2))
+        .child(proxy_toggles)
+        .child(el().size(1.0, 20.0).fill(p.line2))
+        .child(appearance_cluster)
 }
 
 fn theme_preset_popover(s: &UiState, p: Palette, dark: bool) -> El {

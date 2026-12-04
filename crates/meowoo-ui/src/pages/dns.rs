@@ -362,7 +362,12 @@ fn build_cache_card(s: &UiState, p: Palette) -> El {
                 .justify_between()
                 .child(text("缓存").font(sans(12.0, 500.0)).color(p.ink2))
                 .child(pill(
-                    s.app.settings.dns_mode.label(),
+                    match s.app.settings.dns_strategy {
+                        meowoo_model::DnsConfigStrategy::Subscription => "跟随订阅 DNS",
+                        meowoo_model::DnsConfigStrategy::Override => {
+                            s.app.settings.dns_mode.label()
+                        }
+                    },
                     p.good_ink,
                     p.good_soft,
                     false,

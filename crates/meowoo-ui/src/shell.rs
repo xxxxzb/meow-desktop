@@ -581,7 +581,12 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
             StatsTab::Usage => "订阅用量 · 消耗与周期外推".into(),
         },
         Page::Rules => "自上而下匹配，命中第一条即停止".into(),
-        Page::Dns => format!("{} · 加密上游", s.app.settings.dns_mode.label()),
+        Page::Dns => match s.app.settings.dns_strategy {
+            meowoo_model::DnsConfigStrategy::Subscription => "跟随订阅 DNS".into(),
+            meowoo_model::DnsConfigStrategy::Override => {
+                format!("{} · 加密上游", s.app.settings.dns_mode.label())
+            }
+        },
         Page::Logs => "内核实时输出".into(),
         Page::Settings => String::new(),
     };

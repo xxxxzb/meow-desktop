@@ -198,8 +198,20 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
     ));
 
     // Scroll down to reach DNS settings below Appearance and the network/helper rows.
-    rt.wheel(640.0, 400.0, -360.0);
+    rt.wheel(640.0, 400.0, -500.0);
     rt.frame(0.08);
+
+    // Default Subscription strategy collapses override-only DNS rows until DNS override is enabled.
+    assert!(rt.find("dns-mode-redir").is_none());
+    click_key(&mut rt, "set-dns-override", 0.09);
+    assert_eq!(
+        cmd_rx.try_recv().expect("SetDnsStrategy dispatched"),
+        UiCommand::SetDnsStrategy(meowoo_model::DnsConfigStrategy::Override)
+    );
+
+    // Scroll slightly further so expanded DNS override rows sit squarely inside the viewport.
+    rt.wheel(640.0, 400.0, -160.0);
+    rt.frame(0.095);
 
     click_key(&mut rt, "dns-mode-redir", 0.10);
     assert_eq!(
@@ -6805,4 +6817,193 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
         vec!["155.0 / 200 GB"]
     );
     assert!(mb_rt.find("mb-sub-est-badge").is_some());
+}
+
+#[test]
+fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
+    use meowoo_model::DnsConfigStrategy;
+
+    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Subscription
+    );
+    assert!(!rt.state.app.settings.ipv6);
+
+    // Scroll down so DNS card controls are inside the viewport.
+    rt.wheel(640.0, 400.0, -460.0);
+    rt.frame(0.05);
+
+    // Default Subscription state: shows override & IPv6 switches, hides override-only controls.
+    assert!(rt.find("set-dns-override").is_some());
+    assert!(rt.find("set-ipv6").is_some());
+    assert!(rt.find("dns-mode-fakeip").is_none());
+    assert!(rt.find("dns-mode-redir").is_none());
+    assert!(rt.find("set-dns-upstream").is_none());
+
+    // Tapping IPv6 dispatches SetIpv6(true) and updates UI state optimistically.
+    click_key(&mut rt, "set-ipv6", 0.10);
+    assert!(rt.state.app.settings.ipv6);
+    assert_eq!(
+        cmd_rx.try_recv().expect("SetIpv6 dispatched"),
+        UiCommand::SetIpv6(true)
+    );
+
+    // Tapping DNS override dispatches SetDnsStrategy(Override) and reveals mode & upstream rows.
+    click_key(&mut rt, "set-dns-override", 0.15);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Override
+    );
+    assert_eq!(
+        cmd_rx.try_recv().expect("SetDnsStrategy Override"),
+        UiCommand::SetDnsStrategy(DnsConfigStrategy::Override)
+    );
+    assert!(rt.find("dns-mode-fakeip").is_some());
+    assert!(rt.find("dns-mode-redir").is_some());
+    assert!(rt.find("set-dns-upstream").is_some());
+
+    // Scroll slightly more so upstream button is comfortably clickable, then cycle preset.
+    rt.wheel(640.0, 400.0, -140.0);
+    rt.frame(0.18);
+    click_key(&mut rt, "set-dns-upstream", 0.20);
+    assert_eq!(
+        cmd_rx.try_recv().expect("SetDnsUpstream dispatched"),
+        UiCommand::SetDnsUpstream("https://doh.pub/dns-query".into())
+    );
+
+    // Tapping DNS override off collapses override-only rows again.
+    rt.wheel(640.0, 400.0, 140.0);
+    rt.frame(0.22);
+    click_key(&mut rt, "set-dns-override", 0.25);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Subscription
+    );
+    assert_eq!(
+        cmd_rx.try_recv().expect("SetDnsStrategy Subscription"),
+        UiCommand::SetDnsStrategy(DnsConfigStrategy::Subscription)
+    );
+    assert!(rt.find("dns-mode-fakeip").is_none());
+    assert!(rt.find("dns-mode-redir").is_none());
+    assert!(rt.find("set-dns-upstream").is_none());
+
+    // DNS page header & cache pill stay consistent with active DNS strategy.
+    let (mut dns_rt, _) = make_runtime(Page::Dns);
+    let sub_texts: Vec<String> = dns_rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(
+        sub_texts.iter().any(|t| t.contains("跟随订阅 DNS")),
+        "DNS page must reflect subscription DNS strategy: {sub_texts:?}"
+    );
+    assert!(
+        !sub_texts.iter().any(|t| t.contains("加密上游")),
+        "DNS page must not claim override encrypted upstream under Subscription strategy"
+    );
+
+    dns_rt.update(|s, _| {
+        s.app.settings.dns_strategy = DnsConfigStrategy::Override;
+    });
+    dns_rt.frame(0.05);
+    let ov_texts: Vec<String> = dns_rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(
+        ov_texts.iter().any(|t| t.contains("Fake-IP · 加密上游")),
+        "DNS page must show override header copy: {ov_texts:?}"
+    );
+    assert!(
+        !ov_texts.iter().any(|t| t.contains("跟随订阅 DNS")),
+        "DNS page must not show subscription copy under Override strategy"
+    );
+
+    // Zero overlap or clipping inside `set-dns-card` across 960x640 & 1280x820, Dark & Light,
+    // both collapsed (`Subscription`) and expanded (`Override`).
+    let rects_overlap = |a: [f32; 4], b: [f32; 4]| -> bool {
+        let ax2 = a[0] + a[2];
+        let ay2 = a[1] + a[3];
+        let bx2 = b[0] + b[2];
+        let by2 = b[1] + b[3];
+        a[0] < bx2 - 0.5 && ax2 > b[0] + 0.5 && a[1] < by2 - 0.5 && ay2 > b[1] + 0.5
+    };
+
+    for (size_name, size) in [("960x640", (960.0, 640.0)), ("1280x820", (1280.0, 820.0))] {
+        for (theme_name, theme, dark) in [
+            ("dark", ThemePreference::Dark, true),
+            ("light", ThemePreference::Light, false),
+        ] {
+            for (strat_name, strategy) in [
+                ("subscription", DnsConfigStrategy::Subscription),
+                ("override", DnsConfigStrategy::Override),
+            ] {
+                let label = format!("{size_name}-{theme_name}-{strat_name}");
+                let mut app = AppState::demo_fixture(theme, false);
+                app.page = Page::Settings;
+                app.settings.dns_strategy = strategy;
+                let mut layout_rt = Runtime::new(
+                    UiState::new(app, None),
+                    shell::view,
+                    size,
+                    Env::new(dark, 2.0),
+                );
+                layout_rt.frame(0.0);
+
+                let (card_rect, _) =
+                    assert_card_bounds_invariant(&layout_rt, "set-dns-card", &label);
+                assert!(
+                    card_rect[0] + card_rect[2] <= size.0,
+                    "{label}: set-dns-card exceeds window width"
+                );
+
+                let expected_keys: &[&str] = match strategy {
+                    DnsConfigStrategy::Subscription => &["set-dns-override", "set-ipv6"],
+                    DnsConfigStrategy::Override => &[
+                        "set-dns-override",
+                        "set-ipv6",
+                        "dns-mode-fakeip",
+                        "dns-mode-redir",
+                        "set-dns-upstream",
+                    ],
+                };
+                let mut rects: Vec<(&str, [f32; 4])> = Vec::new();
+                for &key in expected_keys {
+                    let el = layout_rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("{label}: missing control '{key}'"));
+                    let r = el.rect;
+                    assert!(
+                        r[2] > 0.0 && r[3] > 0.0,
+                        "{label}: control '{key}' has empty rect {r:?}"
+                    );
+                    assert!(
+                        r[0] >= card_rect[0] - 0.5
+                            && r[0] + r[2] <= card_rect[0] + card_rect[2] + 0.5
+                            && r[1] >= card_rect[1] - 0.5
+                            && r[1] + r[3] <= card_rect[1] + card_rect[3] + 0.5,
+                        "{label}: control '{key}' ({r:?}) clipped outside set-dns-card ({card_rect:?})"
+                    );
+                    rects.push((key, r));
+                }
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        assert!(
+                            !rects_overlap(rects[i].1, rects[j].1),
+                            "{label}: controls '{}' ({:?}) and '{}' ({:?}) overlap",
+                            rects[i].0,
+                            rects[i].1,
+                            rects[j].0,
+                            rects[j].1
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

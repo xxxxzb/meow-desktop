@@ -316,9 +316,9 @@ impl PopoverToggleGate {
 /// Deduplication key for the native menu bar status item image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusBarPresentation {
-    /// Neither system proxy nor TUN is active: dimmed `M` icon with no rate readout.
+    /// Neither system proxy nor TUN is active: dimmed paw icon with no rate readout.
     Inactive,
-    /// Taking over traffic: full-contrast `M` icon + two stacked right-aligned rate lines.
+    /// Taking over traffic: full-contrast paw icon + two stacked right-aligned rate lines.
     Active { up: String, down: String },
 }
 
@@ -460,7 +460,7 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
     match presentation {
         StatusBarPresentation::Inactive => {
             let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
-            draw_brand_cat(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
+            draw_brand_paw(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
             canvas.into_template_bitmap()
         }
         StatusBarPresentation::Active { up, down } => {
@@ -470,7 +470,7 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
             let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
 
             let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
-            draw_brand_cat(&mut canvas, 0.0, 4.0, 36.0, 1.0);
+            draw_brand_paw(&mut canvas, 0.0, 4.0, 36.0, 1.0);
 
             let right_edge = (width - ACTIVE_RIGHT_PAD_PX) as f32;
             draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0);
@@ -552,9 +552,90 @@ impl AlphaCanvas {
         }
     }
 
-    fn draw_polyline(&mut self, pts: &[(f32, f32)], radius: f32, opacity: f32) {
-        for pair in pts.windows(2) {
-            self.draw_segment(pair[0].0, pair[0].1, pair[1].0, pair[1].1, radius, opacity);
+    fn fill_rotated_ellipse(
+        &mut self,
+        center: (f32, f32),
+        radii: (f32, f32),
+        angle_deg: f32,
+        opacity: f32,
+    ) {
+        const SS: usize = 4;
+        const INV_SS_SQ: f32 = 1.0 / ((SS * SS) as f32);
+
+        let (cx, cy) = center;
+        let (rx, ry) = radii;
+        if rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        let max_r = rx.max(ry);
+        let rad = (-angle_deg).to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+
+        let min_x = (cx - max_r - 1.5).floor() as i32;
+        let max_x = (cx + max_r + 1.5).ceil() as i32;
+        let min_y = (cy - max_r - 1.5).floor() as i32;
+        let max_y = (cy + max_r + 1.5).ceil() as i32;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
+                    for sx in 0..SS {
+                        let x = px as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
+                        let lx = (x * cos_a - y * sin_a) / rx;
+                        let ly = (x * sin_a + y * cos_a) / ry;
+                        if lx * lx + ly * ly <= 1.0 {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.blend_pixel(px, py, hits as f32 * INV_SS_SQ * opacity);
+                }
+            }
+        }
+    }
+
+    fn fill_closed_polygon(&mut self, poly: &[(f32, f32)], opacity: f32) {
+        const SS: usize = 4;
+        const INV_SS_SQ: f32 = 1.0 / ((SS * SS) as f32);
+
+        if poly.len() < 3 {
+            return;
+        }
+        let mut min_fx = f32::INFINITY;
+        let mut max_fx = f32::NEG_INFINITY;
+        let mut min_fy = f32::INFINITY;
+        let mut max_fy = f32::NEG_INFINITY;
+        for &(x, y) in poly {
+            min_fx = min_fx.min(x);
+            max_fx = max_fx.max(x);
+            min_fy = min_fy.min(y);
+            max_fy = max_fy.max(y);
+        }
+
+        let min_x = (min_fx - 1.0).floor() as i32;
+        let max_x = (max_fx + 1.0).ceil() as i32;
+        let min_y = (min_fy - 1.0).floor() as i32;
+        let max_y = (max_fy + 1.0).ceil() as i32;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
+                    for sx in 0..SS {
+                        let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
+                        if point_in_polygon(x, y, poly) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    self.blend_pixel(px, py, hits as f32 * INV_SS_SQ * opacity);
+                }
+            }
         }
     }
 
@@ -596,8 +677,40 @@ impl AlphaCanvas {
     }
 }
 
-/// Draws the Meowoo smiling cat head template icon in a 24×24 viewBox.
-fn draw_brand_cat(
+fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let crosses = (yi > y) != (yj > y);
+        if crosses && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn eval_cubic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    let x = uuu * p0.0 + 3.0 * uu * t * p1.0 + 3.0 * u * tt * p2.0 + ttt * p3.0;
+    let y = uuu * p0.1 + 3.0 * uu * t * p1.1 + 3.0 * u * tt * p2.1 + ttt * p3.1;
+    (x, y)
+}
+
+/// Draws the Meowoo rounded cat paw template icon in a 24×24 viewBox.
+fn draw_brand_paw(
     canvas: &mut AlphaCanvas,
     origin_x: f32,
     origin_y: f32,
@@ -607,58 +720,42 @@ fn draw_brand_cat(
     let scale = box_px / 24.0;
     let pt = |x: f32, y: f32| (origin_x + x * scale, origin_y + y * scale);
 
-    let outline_r = 1.85 * scale * 0.5;
-    let outline = [
-        pt(4.5, 13.5),
-        pt(4.2, 6.2),
-        pt(9.2, 9.2),
-        pt(12.0, 8.7),
-        pt(14.8, 9.2),
-        pt(19.8, 6.2),
-        pt(19.5, 13.5),
+    // Four rounded toe pads arranged in a symmetric arc.
+    const TOES: [(f32, f32, f32, f32, f32); 4] = [
+        (5.2, 11.2, 2.05, 2.75, -18.0),
+        (9.6, 7.4, 2.15, 2.95, -7.0),
+        (14.4, 7.4, 2.15, 2.95, 7.0),
+        (18.8, 11.2, 2.05, 2.75, 18.0),
     ];
-    canvas.draw_polyline(&outline, outline_r, opacity);
-    canvas.draw_arc(
-        pt(12.0, 13.5),
-        (7.5 * scale, 5.8 * scale),
-        (0.0, 180.0),
-        outline_r,
-        opacity,
-    );
+    for (cx, cy, rx, ry, angle) in TOES {
+        canvas.fill_rotated_ellipse(pt(cx, cy), (rx * scale, ry * scale), angle, opacity);
+    }
 
-    // Happy crescent eyes (^ ^).
-    let eye_r = 1.45 * scale * 0.5;
-    canvas.draw_arc(
-        pt(8.6, 13.8),
-        (1.45 * scale, 1.3 * scale),
-        (200.0, 340.0),
-        eye_r,
-        opacity,
-    );
-    canvas.draw_arc(
-        pt(15.4, 13.8),
-        (1.45 * scale, 1.3 * scale),
-        (200.0, 340.0),
-        eye_r,
-        opacity,
-    );
+    // Plump bean-shaped main palm pad defined as a closed cubic Bézier chain.
+    type Point = (f32, f32);
+    const PALM_SEGMENTS: [(Point, Point, Point); 6] = [
+        ((14.7, 11.6), (17.5, 14.0), (17.4, 16.8)),
+        ((17.3, 18.9), (15.6, 19.9), (13.8, 19.5)),
+        ((12.9, 19.3), (12.4, 19.0), (12.0, 19.0)),
+        ((11.6, 19.0), (11.1, 19.3), (10.2, 19.5)),
+        ((8.4, 19.9), (6.7, 18.9), (6.6, 16.8)),
+        ((6.5, 14.0), (9.3, 11.6), (12.0, 11.6)),
+    ];
+    const STEPS_PER_CURVE: usize = 16;
 
-    // Tiny cute w-smile.
-    let mouth_r = 1.25 * scale * 0.5;
-    canvas.draw_arc(
-        pt(10.85, 15.7),
-        (1.15 * scale, 1.0 * scale),
-        (15.0, 165.0),
-        mouth_r,
-        opacity,
-    );
-    canvas.draw_arc(
-        pt(13.15, 15.7),
-        (1.15 * scale, 1.0 * scale),
-        (15.0, 165.0),
-        mouth_r,
-        opacity,
-    );
+    let mut poly = Vec::with_capacity(PALM_SEGMENTS.len() * STEPS_PER_CURVE);
+    let mut curr = pt(12.0, 11.6);
+    for &(c1, c2, end) in &PALM_SEGMENTS {
+        let p1 = pt(c1.0, c1.1);
+        let p2 = pt(c2.0, c2.1);
+        let p3 = pt(end.0, end.1);
+        for step in 0..STEPS_PER_CURVE {
+            let t = step as f32 / STEPS_PER_CURVE as f32;
+            poly.push(eval_cubic(curr, p1, p2, p3, t));
+        }
+        curr = p3;
+    }
+    canvas.fill_closed_polygon(&poly, opacity);
 }
 
 fn glyph_advance(ch: char) -> u32 {
@@ -1258,6 +1355,71 @@ mod tests {
             rate_pixels > 100,
             "active icon must draw visible speed glyphs (got {rate_pixels})"
         );
+    }
+
+    #[test]
+    fn paw_status_bar_icon_renders_symmetric_solid_pads_and_stays_within_left_slot() {
+        let inactive = rasterize_status_bar_icon(&StatusBarPresentation::Inactive);
+        let alpha_at = |bmp: &StatusBarBitmap, x: u32, y: u32| -> u8 {
+            bmp.rgba[((y * bmp.width + x) * 4 + 3) as usize]
+        };
+
+        // Inactive paw is drawn in box (4..40, 4..40) inside 44x44 and must be horizontally symmetric.
+        for y in 0..inactive.height {
+            for x in 0..inactive.width / 2 {
+                let left = alpha_at(&inactive, x, y);
+                let right = alpha_at(&inactive, inactive.width - 1 - x, y);
+                assert!(
+                    left.abs_diff(right) <= 2,
+                    "paw icon asymmetry at ({x}, {y}): left={left}, right={right}"
+                );
+            }
+        }
+
+        // Solid main palm center (viewBox 12, 16 -> px 22, 28) and all four toe centers are filled.
+        let expected_centers = [
+            (12, 21), // outer-left toe
+            (18, 15), // inner-left toe
+            (26, 15), // inner-right toe
+            (32, 21), // outer-right toe
+            (22, 28), // main palm pad
+        ];
+        for (px, py) in expected_centers {
+            let a = alpha_at(&inactive, px, py);
+            assert!(
+                a >= 120,
+                "expected solid dimmed paw pad at ({px}, {py}), got alpha={a}"
+            );
+        }
+
+        // Background corner and inter-pad gaps must stay transparent (rules out solid-box regressions).
+        for (px, py) in [(0, 0), (22, 4), (22, 18)] {
+            assert_eq!(
+                alpha_at(&inactive, px, py),
+                0,
+                "expected transparent gap at ({px}, {py})"
+            );
+        }
+
+        // Active paw is rendered at full opacity and stays strictly within the left 36px slot.
+        let active_paw_only = rasterize_status_bar_icon(&StatusBarPresentation::Active {
+            up: String::new(),
+            down: String::new(),
+        });
+        assert_eq!(
+            alpha_at(&active_paw_only, 18, 28),
+            255,
+            "active paw palm pad must render at full opacity"
+        );
+        for y in 0..active_paw_only.height {
+            for x in ACTIVE_LEFT_BLOCK_PX..active_paw_only.width {
+                assert_eq!(
+                    alpha_at(&active_paw_only, x, y),
+                    0,
+                    "active paw leaked into rate region at ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]

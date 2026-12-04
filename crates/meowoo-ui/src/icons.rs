@@ -30,6 +30,11 @@ pub const CONNECTIONS: Icon = stroke(
     r#"<path d="M4 8h14l-3.5-3.5M20 16H6l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
+pub const STATS: Icon = stroke(
+    "stats",
+    r#"<path d="M4 19.5h16M7 16v-5M12 16V6.5M17 16v-8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+);
+
 pub const RULES: Icon = stroke(
     "rules",
     r#"<path d="M4 6h10M4 12h7M4 18h10M17 9l3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,

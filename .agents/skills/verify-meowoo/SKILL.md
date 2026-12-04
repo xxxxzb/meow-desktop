@@ -37,7 +37,7 @@ Run the read-only doctor check before driving any feature:
 
 Doctor verifies:
 - `target/debug/meowoo` exists and is executable
-- `--list-scenes` succeeds and lists the required built-in scenes (`overview`, `proxies`, `proxies-empty`, `connections`, `drawer`, `settings`)
+- `--list-scenes` succeeds and lists the required built-in scenes (`overview`, `proxies`, `proxies-empty`, `connections`, `stats`, `drawer`, `settings`)
 - `cargo`, `ffmpeg` (for `--video`), Rune's `motion-audit/analyze.py`, and `meow` core availability
 
 ## Drive

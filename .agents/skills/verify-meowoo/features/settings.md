@@ -14,7 +14,7 @@ Settings let a user configure appearance (`跟随系统` / `深色` / `浅色`),
 
 ## How to get to it (user POV)
 
-- Click `设置` (`nav-Settings`) in the left sidebar, press `Cmd+,`, or press `Cmd+7`.
+- Click `设置` (`nav-Settings`) in the left sidebar, press `Cmd+,`, or press `Cmd+8`.
 - Click the compact sidebar update pill (`sb-app-update-pill`) when an app update is ready or requires manual download.
 - Scroll the settings pane to reach Network, DNS, Application Updates, Core Updates, and Logging sections.
 

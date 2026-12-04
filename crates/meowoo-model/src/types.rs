@@ -199,6 +199,7 @@ pub enum Page {
     Overview,
     Proxies,
     Connections,
+    Stats,
     Rules,
     Dns,
     Logs,
@@ -206,10 +207,11 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Overview,
         Self::Proxies,
         Self::Connections,
+        Self::Stats,
         Self::Rules,
         Self::Dns,
         Self::Logs,
@@ -222,6 +224,7 @@ impl Page {
             Self::Overview => "概览",
             Self::Proxies => "代理",
             Self::Connections => "连接",
+            Self::Stats => "统计",
             Self::Rules => "规则",
             Self::Dns => "DNS",
             Self::Logs => "日志",

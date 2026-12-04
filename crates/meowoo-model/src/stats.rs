@@ -1,0 +1,2552 @@
+//! Pure domain model for the Stats page: split-routing analytics (90-day local retention)
+//! and subscription quota usage estimation, built directly on `traffic_stats`, `subscription_usage`,
+//! and `traffic_ledger` (PR #35 + PR #36).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::ConnectionsSnapshot;
+use crate::app_state::{ToastLevel, ToastNotice};
+use crate::format::{country_badge, format_bytes};
+use crate::settings::SubscriptionMeta;
+use crate::subscription_usage::{BillingCycle, BillingCycleRule};
+use crate::traffic_ledger::{
+    DailyTrafficBucket, SubscriptionUsageConfig, TrafficAccountingSummary,
+};
+use crate::traffic_stats::{
+    CivilDate, NodeMultiplier, TrafficCategory, classify_chains, local_date_from_hour,
+    local_hour_from_unix, parse_node_multiplier,
+};
+
+/// Local split-routing history retention horizon in days.
+pub const STATS_RETENTION_DAYS: u16 = 90;
+
+/// Default quota warning / critical alert thresholds (percentage of cycle quota).
+pub const USAGE_ALERT_THRESHOLDS: [u8; 3] = [80, 90, 100];
+
+/// Top-level tab inside `Page::Stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StatsTab {
+    #[default]
+    Split,
+    Usage,
+}
+
+impl StatsTab {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Split => "分流",
+            Self::Usage => "订阅用量",
+        }
+    }
+}
+
+/// Time window for split-routing statistics (bounded to the 90-day local retention window).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum StatsRange {
+    Today,
+    #[default]
+    Days7,
+    Days30,
+    Days90,
+}
+
+impl StatsRange {
+    pub const ALL: [Self; 4] = [Self::Today, Self::Days7, Self::Days30, Self::Days90];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Today => "今天",
+            Self::Days7 => "7 天",
+            Self::Days30 => "30 天",
+            Self::Days90 => "90 天",
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+        }
+    }
+
+    #[must_use]
+    pub const fn day_span(self) -> u64 {
+        match self {
+            Self::Today => 1,
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+        }
+    }
+}
+
+/// Ranking dimension inside the split-routing statistics tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StatsRankDimension {
+    #[default]
+    App,
+    Domain,
+    Rule,
+    Node,
+}
+
+impl StatsRankDimension {
+    pub const ALL: [Self; 4] = [Self::App, Self::Domain, Self::Rule, Self::Node];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::App => "应用",
+            Self::Domain => "域名",
+            Self::Rule => "规则",
+            Self::Node => "节点",
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Domain => "domain",
+            Self::Rule => "rule",
+            Self::Node => "node",
+        }
+    }
+}
+
+/// Single time bucket in the proxy vs. direct stacked bar chart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitBucket {
+    pub label: String,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+}
+
+/// Single ranked entity (application, domain, rule, or node) in split-routing statistics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitRankItem {
+    pub name: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub bytes: u64,
+    pub connections: u64,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+    pub blocked_count: u64,
+}
+
+/// Aggregated split-routing dataset for one [`StatsRange`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitPeriodData {
+    pub total_bytes: u64,
+    pub proxy_bytes: u64,
+    pub direct_bytes: u64,
+    pub unclassified_bytes: u64,
+    pub new_connections: u64,
+    pub blocked_connections: u64,
+    pub buckets: Vec<SplitBucket>,
+    pub top_apps: Vec<SplitRankItem>,
+    pub top_domains: Vec<SplitRankItem>,
+    pub top_rules: Vec<SplitRankItem>,
+    pub top_nodes: Vec<SplitRankItem>,
+}
+
+impl SplitPeriodData {
+    /// Returns true when no traffic, connection, or bucket data was recorded in this window.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+            && self.proxy_bytes == 0
+            && self.direct_bytes == 0
+            && self.unclassified_bytes == 0
+            && self.new_connections == 0
+            && self.blocked_connections == 0
+            && self
+                .buckets
+                .iter()
+                .all(|b| b.proxy_bytes == 0 && b.direct_bytes == 0)
+    }
+
+    /// Effective denominator for traffic share ratios so segments never exceed 100%.
+    #[must_use]
+    pub fn share_denominator(&self) -> u64 {
+        let sum = self
+            .proxy_bytes
+            .saturating_add(self.direct_bytes)
+            .saturating_add(self.unclassified_bytes);
+        self.total_bytes.max(sum)
+    }
+
+    #[must_use]
+    pub fn proxy_share_pct(&self) -> f64 {
+        let denom = self.share_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            (self.proxy_bytes as f64 / denom as f64) * 100.0
+        }
+    }
+
+    #[must_use]
+    pub fn direct_share_pct(&self) -> f64 {
+        let denom = self.share_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            (self.direct_bytes as f64 / denom as f64) * 100.0
+        }
+    }
+
+    #[must_use]
+    pub fn unclassified_share_pct(&self) -> f64 {
+        let denom = self.share_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            (self.unclassified_bytes as f64 / denom as f64) * 100.0
+        }
+    }
+
+    /// Percentage of newly created connections that matched a reject/block rule.
+    #[must_use]
+    pub fn blocked_ratio_pct(&self) -> f64 {
+        if self.new_connections == 0 {
+            0.0
+        } else {
+            (self.blocked_connections as f64 / self.new_connections as f64) * 100.0
+        }
+    }
+
+    #[must_use]
+    pub fn ranking(&self, dim: StatsRankDimension) -> &[SplitRankItem] {
+        match dim {
+            StatsRankDimension::App => &self.top_apps,
+            StatsRankDimension::Domain => &self.top_domains,
+            StatsRankDimension::Rule => &self.top_rules,
+            StatsRankDimension::Node => &self.top_nodes,
+        }
+    }
+}
+
+/// Derives a live [`SplitPeriodData`] directly from the persisted 90-day [`TrafficAccountingSummary`]
+/// and current [`ConnectionsSnapshot`], ensuring live runs reflect real backend traffic rather than
+/// falling back to an empty state.
+#[must_use]
+pub fn build_split_period_from_accounting(
+    range: StatsRange,
+    accounting: &TrafficAccountingSummary,
+    connections: &ConnectionsSnapshot,
+) -> SplitPeriodData {
+    let split = match range {
+        StatsRange::Today => accounting.today,
+        StatsRange::Days7 => accounting.last_7d,
+        StatsRange::Days30 => accounting.last_30d,
+        StatsRange::Days90 => accounting.last_90d,
+    };
+
+    let proxy_bytes = split.proxy_total();
+    let direct_bytes = split.direct_total();
+    let total_bytes = split.total_bytes();
+
+    // Build window-scoped stacked bar buckets from persisted daily_history.
+    let buckets = build_buckets_from_daily_history(range, accounting, proxy_bytes, direct_bytes);
+
+    // Aggregate live rankings and connection/block counts from active connections snapshot.
+    let mut apps: BTreeMap<String, SplitRankItem> = BTreeMap::new();
+    let mut domains: BTreeMap<String, SplitRankItem> = BTreeMap::new();
+    let mut rules: BTreeMap<String, SplitRankItem> = BTreeMap::new();
+    let mut nodes: BTreeMap<String, SplitRankItem> = BTreeMap::new();
+
+    let mut new_connections = 0u64;
+    let mut blocked_connections = 0u64;
+    let mut unclassified_from_conns = 0u64;
+
+    for conn in &connections.connections {
+        new_connections = new_connections.saturating_add(1);
+        let bytes = conn.upload.saturating_add(conn.download);
+        let (cat, leaf_node) = classify_chains(&conn.chains);
+        let (p_b, d_b, blk) = match cat {
+            TrafficCategory::Proxy => (bytes, 0, 0),
+            TrafficCategory::Direct => (0, bytes, 0),
+            TrafficCategory::Reject => {
+                blocked_connections = blocked_connections.saturating_add(1);
+                (0, 0, 1)
+            }
+            TrafficCategory::Unattributed => {
+                unclassified_from_conns = unclassified_from_conns.saturating_add(bytes);
+                (0, 0, 0)
+            }
+        };
+
+        let app_name = conn.metadata.display_process().to_string();
+        let app_badge = app_name
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "?".into());
+        let app_sub = match cat {
+            TrafficCategory::Direct => "直连".into(),
+            TrafficCategory::Reject => "规则拦截".into(),
+            TrafficCategory::Proxy => leaf_node
+                .map(|n| format!("经代理 · {n}"))
+                .unwrap_or_else(|| "经代理".into()),
+            TrafficCategory::Unattributed => "未归类".into(),
+        };
+        accumulate_rank(
+            &mut apps, app_name, app_sub, app_badge, bytes, p_b, d_b, blk,
+        );
+
+        let host = conn.metadata.display_host().to_string();
+        let host_badge = match cat {
+            TrafficCategory::Direct => "CN",
+            TrafficCategory::Reject => "RJ",
+            TrafficCategory::Proxy => "PX",
+            TrafficCategory::Unattributed => "UN",
+        };
+        let rule_label = if conn.rule_payload.is_empty() {
+            conn.rule.clone()
+        } else {
+            format!("{},{}", conn.rule, conn.rule_payload)
+        };
+        accumulate_rank(
+            &mut domains,
+            host,
+            if rule_label.is_empty() {
+                "实时连接".into()
+            } else {
+                format!("规则 · {rule_label}")
+            },
+            host_badge.into(),
+            bytes,
+            p_b,
+            d_b,
+            blk,
+        );
+
+        let rule_key = if rule_label.is_empty() {
+            "MATCH".into()
+        } else {
+            rule_label
+        };
+        let rule_target = conn
+            .chains
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "DIRECT".into());
+        accumulate_rank(
+            &mut rules,
+            rule_key,
+            rule_target,
+            match cat {
+                TrafficCategory::Direct => "CN",
+                TrafficCategory::Reject => "RJ",
+                _ => "RL",
+            }
+            .into(),
+            bytes,
+            p_b,
+            d_b,
+            blk,
+        );
+
+        let node_name = match cat {
+            TrafficCategory::Direct => "DIRECT".to_string(),
+            TrafficCategory::Reject => "REJECT".to_string(),
+            TrafficCategory::Proxy => leaf_node
+                .map(str::to_string)
+                .unwrap_or_else(|| "代理出口".into()),
+            TrafficCategory::Unattributed => "未归类".to_string(),
+        };
+        let node_badge = match cat {
+            TrafficCategory::Direct => "CN".into(),
+            TrafficCategory::Reject => "RJ".into(),
+            TrafficCategory::Unattributed => "UN".into(),
+            TrafficCategory::Proxy => country_badge(&node_name).into(),
+        };
+        let node_sub = match cat {
+            TrafficCategory::Direct => "直连出口".into(),
+            TrafficCategory::Reject => "规则拦截".into(),
+            TrafficCategory::Unattributed => "未归类流量".into(),
+            TrafficCategory::Proxy => "代理节点".into(),
+        };
+        accumulate_rank(
+            &mut nodes, node_name, node_sub, node_badge, bytes, p_b, d_b, blk,
+        );
+    }
+
+    let final_total = total_bytes.saturating_add(unclassified_from_conns);
+
+    SplitPeriodData {
+        total_bytes: final_total,
+        proxy_bytes,
+        direct_bytes,
+        unclassified_bytes: unclassified_from_conns,
+        new_connections,
+        blocked_connections,
+        buckets,
+        top_apps: finalize_ranks(apps),
+        top_domains: finalize_ranks(domains),
+        top_rules: finalize_ranks(rules),
+        top_nodes: finalize_ranks(nodes),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_rank(
+    map: &mut BTreeMap<String, SplitRankItem>,
+    name: String,
+    subtitle: String,
+    badge: String,
+    bytes: u64,
+    proxy_bytes: u64,
+    direct_bytes: u64,
+    blocked_count: u64,
+) {
+    let entry = map.entry(name.clone()).or_insert_with(|| SplitRankItem {
+        name,
+        subtitle,
+        badge,
+        ..SplitRankItem::default()
+    });
+    entry.bytes = entry.bytes.saturating_add(bytes);
+    entry.connections = entry.connections.saturating_add(1);
+    entry.proxy_bytes = entry.proxy_bytes.saturating_add(proxy_bytes);
+    entry.direct_bytes = entry.direct_bytes.saturating_add(direct_bytes);
+    entry.blocked_count = entry.blocked_count.saturating_add(blocked_count);
+}
+
+fn finalize_ranks(map: BTreeMap<String, SplitRankItem>) -> Vec<SplitRankItem> {
+    let mut rows: Vec<SplitRankItem> = map.into_values().collect();
+    rows.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| b.connections.cmp(&a.connections))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    rows.truncate(6);
+    rows
+}
+
+fn build_buckets_from_daily_history(
+    range: StatsRange,
+    accounting: &TrafficAccountingSummary,
+    fallback_proxy: u64,
+    fallback_direct: u64,
+) -> Vec<SplitBucket> {
+    if accounting.daily_history.is_empty() {
+        if fallback_proxy > 0 || fallback_direct > 0 {
+            return vec![SplitBucket {
+                label: range.label().into(),
+                proxy_bytes: fallback_proxy,
+                direct_bytes: fallback_direct,
+            }];
+        }
+        return Vec::new();
+    }
+
+    let latest_day = if accounting.as_of_unix > 0 {
+        accounting.as_of_unix / 86_400
+    } else {
+        accounting.daily_history.last().map_or(0, |b| b.day_epoch)
+    };
+    let span = range.day_span();
+    let min_day = latest_day.saturating_sub(span.saturating_sub(1));
+
+    let filtered: Vec<&DailyTrafficBucket> = accounting
+        .daily_history
+        .iter()
+        .filter(|b| b.day_epoch >= min_day && b.day_epoch <= latest_day)
+        .collect();
+
+    if filtered.is_empty() {
+        if fallback_proxy > 0 || fallback_direct > 0 {
+            return vec![SplitBucket {
+                label: range.label().into(),
+                proxy_bytes: fallback_proxy,
+                direct_bytes: fallback_direct,
+            }];
+        }
+        return Vec::new();
+    }
+
+    // Group into at most 8 readable bars when spanning 30d/90d.
+    const MAX_BARS: usize = 8;
+    if filtered.len() <= MAX_BARS {
+        return filtered
+            .into_iter()
+            .map(|b| SplitBucket {
+                label: short_mm_dd(&b.date),
+                proxy_bytes: b.split.proxy_total(),
+                direct_bytes: b.split.direct_total(),
+            })
+            .collect();
+    }
+
+    let chunk_size = filtered.len().div_ceil(MAX_BARS);
+    filtered
+        .chunks(chunk_size)
+        .map(|chunk| {
+            let label = chunk
+                .first()
+                .map(|b| short_mm_dd(&b.date))
+                .unwrap_or_default();
+            let proxy_bytes = chunk
+                .iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b.split.proxy_total()));
+            let direct_bytes = chunk
+                .iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b.split.direct_total()));
+            SplitBucket {
+                label,
+                proxy_bytes,
+                direct_bytes,
+            }
+        })
+        .collect()
+}
+
+fn short_mm_dd(yyyy_mm_dd: &str) -> String {
+    if yyyy_mm_dd.len() >= 10 {
+        yyyy_mm_dd[5..10].replace('-', "/")
+    } else {
+        yyyy_mm_dd.to_string()
+    }
+}
+
+/// Provenance of a node's effective billing multiplier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiplierSource {
+    /// Reserved per-node manual override entry in `StatsUsageConfig::node_multiplier_overrides`.
+    ManualOverride,
+    /// Automatically parsed from the node name via `traffic_stats::parse_node_multiplier`.
+    AutoParsed,
+    /// No explicit marker found in node name; defaulted to `1x`.
+    Default,
+    /// Automatic parsing master switch is off; forced to `1x`.
+    Disabled,
+}
+
+impl MultiplierSource {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ManualOverride => "覆写",
+            Self::AutoParsed => "自动",
+            Self::Default => "默认",
+            Self::Disabled => "已关闭",
+        }
+    }
+}
+
+/// Resolves the effective multiplier for `node_name` under `cfg`.
+///
+/// Precedence:
+/// 1. Reserved per-node manual override (`cfg.node_multiplier_overrides`), when present.
+/// 2. Automatic name parsing via `traffic_stats::parse_node_multiplier` when `cfg.auto_parse_multiplier` is enabled.
+/// 3. `1.0x` fallback.
+#[must_use]
+pub fn resolve_node_multiplier(
+    node_name: &str,
+    cfg: &StatsUsageConfig,
+) -> (NodeMultiplier, MultiplierSource) {
+    if let Some(&override_mult) = cfg.node_multiplier_overrides.get(node_name) {
+        return (override_mult, MultiplierSource::ManualOverride);
+    }
+    if !cfg.auto_parse_multiplier {
+        return (NodeMultiplier::ONE, MultiplierSource::Disabled);
+    }
+    match parse_node_multiplier(node_name) {
+        Some(parsed) => (parsed, MultiplierSource::AutoParsed),
+        None => (NodeMultiplier::ONE, MultiplierSource::Default),
+    }
+}
+
+/// Manual calibration anchor pinning local usage estimation to a known value in a billing cycle.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageCalibration {
+    pub cycle_key: String,
+    pub calibrated_used_bytes: u64,
+    pub baseline_weighted_bytes: u64,
+    pub updated_label: String,
+}
+
+fn default_reset_day() -> u8 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_alert_thresholds() -> Vec<u8> {
+    USAGE_ALERT_THRESHOLDS.to_vec()
+}
+
+/// Persisted per-subscription local quota estimation, billing reset day, node multiplier,
+/// calibration, and per-cycle threshold alert config.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatsUsageConfig {
+    /// Configured monthly/cycle quota in bytes (`None` means unconfigured).
+    pub quota_bytes: Option<u64>,
+    /// Billing reset day of month (`1..=31`).
+    #[serde(default = "default_reset_day")]
+    pub reset_day: u8,
+    /// Master switch enabling automatic node multiplier parsing from node names.
+    #[serde(default = "default_true")]
+    pub auto_parse_multiplier: bool,
+    /// Reserved extension slot for future per-node manual multiplier overrides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_multiplier_overrides: BTreeMap<String, NodeMultiplier>,
+    /// Whether in-app Toast and card highlight alerts are enabled for quota thresholds.
+    #[serde(default = "default_true")]
+    pub alerts_enabled: bool,
+    /// Sorted unique alert thresholds in percent (default `[80, 90, 100]`).
+    #[serde(default = "default_alert_thresholds")]
+    pub alert_thresholds_pct: Vec<u8>,
+    /// Optional one-click calibration anchor for the current billing cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<UsageCalibration>,
+    /// Deduplication table mapping `cycle_key` -> thresholds already notified in that cycle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fired_alerts_by_cycle: BTreeMap<String, Vec<u8>>,
+}
+
+impl Default for StatsUsageConfig {
+    fn default() -> Self {
+        Self {
+            quota_bytes: None,
+            reset_day: default_reset_day(),
+            auto_parse_multiplier: true,
+            node_multiplier_overrides: BTreeMap::new(),
+            alerts_enabled: true,
+            alert_thresholds_pct: default_alert_thresholds(),
+            calibration: None,
+            fired_alerts_by_cycle: BTreeMap::new(),
+        }
+    }
+}
+
+impl StatsUsageConfig {
+    /// Returns true if the config contains only defaults and can be omitted from `settings.json`.
+    #[must_use]
+    pub fn is_default_empty(&self) -> bool {
+        self.quota_bytes.is_none()
+            && self.reset_day == default_reset_day()
+            && self.auto_parse_multiplier
+            && self.node_multiplier_overrides.is_empty()
+            && self.alerts_enabled
+            && self.alert_thresholds_pct == USAGE_ALERT_THRESHOLDS
+            && self.calibration.is_none()
+            && self.fired_alerts_by_cycle.is_empty()
+    }
+
+    /// Normalizes thresholds (deduplicated, sorted ascending, clamped to `1..=100`).
+    pub fn normalize_thresholds(&mut self) {
+        self.alert_thresholds_pct
+            .retain(|&t| (1..=100).contains(&t));
+        self.alert_thresholds_pct.sort_unstable();
+        self.alert_thresholds_pct.dedup();
+    }
+
+    /// Clamps `reset_day` to `1..=31`.
+    pub fn clamp_reset_day(&mut self) {
+        self.reset_day = self.reset_day.clamp(1, 31);
+    }
+
+    /// Converts quota and billing reset fields into the persistent [`SubscriptionUsageConfig`]
+    /// accepted by `UiCommand::ConfigureSubscriptionUsage`.
+    #[must_use]
+    pub fn to_ledger_config(&self) -> SubscriptionUsageConfig {
+        SubscriptionUsageConfig {
+            enabled: self.quota_bytes.is_some(),
+            quota_bytes: self.quota_bytes,
+            reset_day: Some(self.reset_day.clamp(1, 31)),
+        }
+        .normalized()
+    }
+}
+
+/// Three mutually exclusive source states for the Subscription Usage view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageSourceState {
+    /// Official provider `subscription-userinfo` headers (`used_bytes` + `total_bytes`).
+    ProviderData,
+    /// Local estimation configured with a user-provided cycle quota (`quota_bytes`).
+    LocalEstimate,
+    /// Neither provider quota data nor local estimation quota is configured.
+    Unconfigured,
+}
+
+impl UsageSourceState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProviderData => "机场数据",
+            Self::LocalEstimate => "本地估算",
+            Self::Unconfigured => "未设置",
+        }
+    }
+}
+
+/// Visual highlight severity for the subscription usage hero card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageAlertLevel {
+    #[default]
+    None,
+    Warning {
+        threshold_pct: u8,
+    },
+    Critical {
+        threshold_pct: u8,
+    },
+}
+
+/// One node row inside the usage estimation breakdown table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageNodeBreakdownRow {
+    pub node_name: String,
+    pub raw_bytes: u64,
+    pub multiplier: NodeMultiplier,
+    pub source: MultiplierSource,
+    pub weighted_bytes: u64,
+}
+
+/// Local billing-cycle telemetry recorded for one subscription (used by demo fixtures or overrides).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageCycleTelemetry {
+    pub cycle_key: String,
+    pub cycle_days: u16,
+    pub elapsed_days: u16,
+    /// Daily cumulative raw proxy bytes from day 1 through `elapsed_days`.
+    pub daily_cumulative_raw_bytes: Vec<u64>,
+    /// Per-node raw proxy bytes accumulated in this billing cycle.
+    pub node_raw_bytes: Vec<(String, u64)>,
+}
+
+/// Fully resolved view model for the Subscription Usage tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedUsageView {
+    pub source_state: UsageSourceState,
+    pub subscription_id: String,
+    pub subscription_name: String,
+    pub expire_date: Option<String>,
+    pub cycle_key: String,
+    pub cycle_days: u16,
+    pub elapsed_days: u16,
+    pub days_remaining: u16,
+    pub reset_day: u8,
+    pub used_bytes: u64,
+    pub quota_bytes: Option<u64>,
+    pub remaining_bytes: Option<u64>,
+    pub usage_pct: Option<f64>,
+    pub projected_end_bytes: u64,
+    pub projected_overage_bytes: u64,
+    pub actual_curve_bytes: Vec<u64>,
+    pub raw_proxy_bytes: u64,
+    pub weighted_proxy_bytes: u64,
+    pub calibration_delta_bytes: i128,
+    pub calibration_label: Option<String>,
+    pub auto_parse_multiplier: bool,
+    pub node_breakdown: Vec<UsageNodeBreakdownRow>,
+    pub alert_level: UsageAlertLevel,
+}
+
+/// Resolves the subscription usage view model from subscription metadata, config, optional demo
+/// telemetry, and live backend [`TrafficAccountingSummary`] / [`ConnectionsSnapshot`].
+#[must_use]
+pub fn resolve_usage_view(
+    sub: Option<&SubscriptionMeta>,
+    cfg: &StatsUsageConfig,
+    telemetry: Option<&UsageCycleTelemetry>,
+    accounting: Option<&TrafficAccountingSummary>,
+    connections: Option<&ConnectionsSnapshot>,
+) -> ResolvedUsageView {
+    let sub_id = sub.map(|s| s.id.clone()).unwrap_or_default();
+    let sub_name = sub
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "默认配置".into());
+    let expire_date = sub.and_then(|s| s.expire_date.clone());
+
+    let reset_day = cfg.reset_day.clamp(1, 31);
+    let ledger_sub = accounting.and_then(|acc| {
+        if !sub_id.is_empty() {
+            acc.subscription_usages.get(&sub_id)
+        } else {
+            acc.active_subscription_usage.as_ref()
+        }
+    });
+
+    // Derive real billing cycle boundaries from backend `as_of_unix` + `reset_day` whenever live
+    // accounting data is present; otherwise honor explicit fixture telemetry or a safe fallback.
+    let (cycle_key, cycle_days, elapsed_days, days_remaining, live_daily_curve, live_cycle_proxy) =
+        if let Some(acc) = accounting.filter(|a| a.as_of_unix > 0) {
+            let today = local_date_from_hour(local_hour_from_unix(acc.as_of_unix as i64, 0));
+            let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(today);
+            let total_d = cycle.total_days().clamp(1, 366) as u16;
+            let elapsed_d =
+                (cycle.elapsed_days(today).saturating_add(1)).clamp(1, total_d as u32) as u16;
+            let rem_d = cycle.remaining_days(today).min(u32::from(u16::MAX)) as u16;
+            let c_key = format!(
+                "{:04}-{:02}-{:02}",
+                cycle.start.year, cycle.start.month, cycle.start.day
+            );
+            let (curve, cycle_proxy_sum) =
+                build_cycle_daily_curve(&acc.daily_history, cycle, elapsed_d as usize);
+            (c_key, total_d, elapsed_d, rem_d, curve, cycle_proxy_sum)
+        } else if let Some(tel) = telemetry {
+            let cd = tel.cycle_days.max(1);
+            let ed = tel.elapsed_days.clamp(1, cd);
+            (
+                tel.cycle_key.clone(),
+                cd,
+                ed,
+                cd.saturating_sub(ed),
+                tel.daily_cumulative_raw_bytes.clone(),
+                0u64,
+            )
+        } else {
+            let fallback_today = CivilDate {
+                year: 2026,
+                month: 12,
+                day: 4,
+            };
+            let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(fallback_today);
+            let total_d = cycle.total_days().clamp(1, 366) as u16;
+            let elapsed_d = (cycle.elapsed_days(fallback_today).saturating_add(1))
+                .clamp(1, total_d as u32) as u16;
+            let rem_d = cycle
+                .remaining_days(fallback_today)
+                .min(u32::from(u16::MAX)) as u16;
+            let c_key = format!(
+                "{:04}-{:02}-{:02}",
+                cycle.start.year, cycle.start.month, cycle.start.day
+            );
+            (c_key, total_d, elapsed_d, rem_d, Vec::new(), 0u64)
+        };
+
+    // Per-node breakdown: prefer fixture telemetry when provided, else aggregate active proxy nodes.
+    let raw_nodes: Vec<(String, u64)> = if let Some(tel) = telemetry
+        && !tel.node_raw_bytes.is_empty()
+    {
+        tel.node_raw_bytes.clone()
+    } else if let Some(conns) = connections {
+        let mut by_node: BTreeMap<String, u64> = BTreeMap::new();
+        for c in &conns.connections {
+            let (cat, leaf) = classify_chains(&c.chains);
+            if cat == TrafficCategory::Proxy
+                && let Some(node) = leaf
+            {
+                let bytes = c.upload.saturating_add(c.download);
+                let entry = by_node.entry(node.to_string()).or_insert(0);
+                *entry = entry.saturating_add(bytes);
+            }
+        }
+        by_node.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut node_breakdown: Vec<UsageNodeBreakdownRow> = raw_nodes
+        .iter()
+        .map(|(node_name, raw_bytes)| {
+            let (multiplier, source) = resolve_node_multiplier(node_name, cfg);
+            let weighted_bytes = multiplier.apply_bytes(*raw_bytes);
+            UsageNodeBreakdownRow {
+                node_name: node_name.clone(),
+                raw_bytes: *raw_bytes,
+                multiplier,
+                source,
+                weighted_bytes,
+            }
+        })
+        .collect();
+    node_breakdown.sort_by_key(|row| std::cmp::Reverse(row.weighted_bytes));
+
+    let node_raw_sum = node_breakdown
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.raw_bytes));
+    let node_weighted_sum = node_breakdown
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.weighted_bytes));
+
+    // When live backend accounting has accumulated more cycle proxy traffic than active connections,
+    // use the persisted ledger totals so local estimates survive restarts and idle windows.
+    let ledger_delta = ledger_sub.map_or(0, |s| s.calibration.delta_since_calibration_bytes);
+    let raw_proxy_bytes = node_raw_sum.max(live_cycle_proxy).max(ledger_delta);
+    let weighted_proxy_bytes = if node_raw_sum > 0 && node_raw_sum >= live_cycle_proxy {
+        node_weighted_sum
+    } else if node_raw_sum > 0 && raw_proxy_bytes > node_raw_sum {
+        let extra = raw_proxy_bytes.saturating_sub(node_raw_sum);
+        node_weighted_sum.saturating_add(extra)
+    } else {
+        raw_proxy_bytes
+    };
+
+    let active_calibration = cfg
+        .calibration
+        .as_ref()
+        .filter(|cal| cal.cycle_key == cycle_key);
+
+    let (local_used_bytes, calibration_delta_bytes, calibration_label) =
+        if let Some(cal) = active_calibration {
+            let post_cal_delta = weighted_proxy_bytes.saturating_sub(cal.baseline_weighted_bytes);
+            let used = cal.calibrated_used_bytes.saturating_add(post_cal_delta);
+            let offset =
+                i128::from(cal.calibrated_used_bytes) - i128::from(cal.baseline_weighted_bytes);
+            (
+                used,
+                offset,
+                Some(format!(
+                    "已校准至 {}（{}）",
+                    format_bytes(cal.calibrated_used_bytes),
+                    if cal.updated_label.is_empty() {
+                        "本周期"
+                    } else {
+                        &cal.updated_label
+                    }
+                )),
+            )
+        } else if let Some(ls) = ledger_sub
+            && ls.calibration.calibrated_at_unix > 0
+        {
+            let used = ls.estimated_used_bytes;
+            let offset = i128::from(used) - i128::from(weighted_proxy_bytes);
+            (
+                used,
+                offset,
+                Some(format!(
+                    "已校准至 {}（本地账本）",
+                    format_bytes(ls.calibration.baseline_used_bytes)
+                )),
+            )
+        } else {
+            (weighted_proxy_bytes, 0, None)
+        };
+
+    let provider_pair = sub.and_then(|s| match (s.used_bytes, s.total_bytes) {
+        (Some(used), Some(total)) if total > 0 => Some((used, total)),
+        _ => None,
+    });
+
+    let effective_local_quota = cfg
+        .quota_bytes
+        .or_else(|| ledger_sub.and_then(|ls| ls.config.quota_bytes))
+        .filter(|&q| q > 0);
+
+    let (source_state, used_bytes, quota_bytes) = if let Some((used, total)) = provider_pair {
+        (UsageSourceState::ProviderData, used, Some(total))
+    } else if let Some(quota) = effective_local_quota {
+        (
+            UsageSourceState::LocalEstimate,
+            local_used_bytes,
+            Some(quota),
+        )
+    } else {
+        (UsageSourceState::Unconfigured, local_used_bytes, None)
+    };
+
+    let remaining_bytes = quota_bytes.map(|q| q.saturating_sub(used_bytes));
+    let usage_pct = quota_bytes.and_then(|q| {
+        if q > 0 {
+            Some((used_bytes as f64 / q as f64) * 100.0)
+        } else {
+            None
+        }
+    });
+
+    let actual_curve_bytes =
+        build_scaled_cumulative_curve(&live_daily_curve, elapsed_days as usize, used_bytes);
+
+    let projected_end_bytes = if elapsed_days == 0 || used_bytes == 0 {
+        0
+    } else if elapsed_days >= cycle_days {
+        used_bytes
+    } else {
+        let daily_avg = used_bytes as f64 / f64::from(elapsed_days);
+        (daily_avg * f64::from(cycle_days))
+            .round()
+            .max(used_bytes as f64) as u64
+    };
+    let projected_overage_bytes = quota_bytes
+        .map(|q| projected_end_bytes.saturating_sub(q))
+        .unwrap_or(0);
+
+    let alert_level = compute_alert_level(usage_pct, cfg);
+
+    ResolvedUsageView {
+        source_state,
+        subscription_id: sub_id,
+        subscription_name: sub_name,
+        expire_date,
+        cycle_key,
+        cycle_days,
+        elapsed_days,
+        days_remaining,
+        reset_day,
+        used_bytes,
+        quota_bytes,
+        remaining_bytes,
+        usage_pct,
+        projected_end_bytes,
+        projected_overage_bytes,
+        actual_curve_bytes,
+        raw_proxy_bytes,
+        weighted_proxy_bytes,
+        calibration_delta_bytes,
+        calibration_label,
+        auto_parse_multiplier: cfg.auto_parse_multiplier,
+        node_breakdown,
+        alert_level,
+    }
+}
+
+fn build_cycle_daily_curve(
+    daily_history: &[DailyTrafficBucket],
+    cycle: BillingCycle,
+    elapsed_days: usize,
+) -> (Vec<u64>, u64) {
+    let start_day = cycle.start.to_unix_days();
+    let end_day = cycle.end.to_unix_days();
+    let mut per_day = vec![0u64; elapsed_days.max(1)];
+    for bucket in daily_history {
+        let day = bucket.day_epoch as i64;
+        if day >= start_day && day < end_day {
+            let offset = (day - start_day) as usize;
+            if offset < per_day.len() {
+                per_day[offset] = per_day[offset].saturating_add(bucket.split.proxy_total());
+            }
+        }
+    }
+    let mut cum = 0u64;
+    let mut curve = Vec::with_capacity(per_day.len());
+    for d in per_day {
+        cum = cum.saturating_add(d);
+        curve.push(cum);
+    }
+    (curve, cum)
+}
+
+fn build_scaled_cumulative_curve(
+    raw_series: &[u64],
+    elapsed_days: usize,
+    final_used_bytes: u64,
+) -> Vec<u64> {
+    let len = elapsed_days.max(1);
+    if final_used_bytes == 0 {
+        return vec![0; len];
+    }
+    if raw_series.len() >= 2 {
+        let last_raw = *raw_series.last().unwrap_or(&0);
+        if last_raw > 0 {
+            let scale = final_used_bytes as f64 / last_raw as f64;
+            let mut out = Vec::with_capacity(len);
+            let mut prev = 0u64;
+            for idx in 0..len {
+                let src_idx = if len == 1 {
+                    raw_series.len() - 1
+                } else {
+                    (idx * (raw_series.len() - 1)) / (len - 1)
+                };
+                let scaled = (raw_series[src_idx] as f64 * scale).round() as u64;
+                let mono = scaled.max(prev);
+                out.push(mono);
+                prev = mono;
+            }
+            if let Some(last) = out.last_mut() {
+                *last = final_used_bytes;
+            }
+            return out;
+        }
+    }
+    (1..=len)
+        .map(|day| {
+            let ratio = day as f64 / len as f64;
+            (final_used_bytes as f64 * ratio).round() as u64
+        })
+        .collect()
+}
+
+fn compute_alert_level(usage_pct: Option<f64>, cfg: &StatsUsageConfig) -> UsageAlertLevel {
+    if !cfg.alerts_enabled {
+        return UsageAlertLevel::None;
+    }
+    let Some(pct) = usage_pct else {
+        return UsageAlertLevel::None;
+    };
+    let mut crossed: Option<u8> = None;
+    for &threshold in &cfg.alert_thresholds_pct {
+        if pct + 1e-6 >= f64::from(threshold) && crossed.is_none_or(|cur| threshold > cur) {
+            crossed = Some(threshold);
+        }
+    }
+    match crossed {
+        Some(t) if t >= 100 => UsageAlertLevel::Critical { threshold_pct: t },
+        Some(t) => UsageAlertLevel::Warning { threshold_pct: t },
+        None => UsageAlertLevel::None,
+    }
+}
+
+/// Evaluates whether crossing a quota threshold should emit a new in-app Toast notification.
+///
+/// Enforces strict deduplication: each threshold in `cfg.alert_thresholds_pct` fires **at most
+/// once per `cycle_key`**. Crossing multiple thresholds in a single jump marks all of them as
+/// fired and emits one Toast for the highest crossed threshold.
+pub fn evaluate_usage_alert(
+    subscription_name: &str,
+    cycle_key: &str,
+    used_bytes: u64,
+    quota_bytes: Option<u64>,
+    cfg: &mut StatsUsageConfig,
+) -> Option<ToastNotice> {
+    if !cfg.alerts_enabled {
+        return None;
+    }
+    let quota = quota_bytes.filter(|&q| q > 0)?;
+    let pct = (used_bytes as f64 / quota as f64) * 100.0;
+
+    let mut thresholds = cfg.alert_thresholds_pct.clone();
+    thresholds.sort_unstable();
+    thresholds.dedup();
+
+    let fired = cfg
+        .fired_alerts_by_cycle
+        .entry(cycle_key.to_string())
+        .or_default();
+
+    let mut newly_crossed: Vec<u8> = Vec::new();
+    for threshold in thresholds {
+        if pct + 1e-6 >= f64::from(threshold) && !fired.contains(&threshold) {
+            newly_crossed.push(threshold);
+        }
+    }
+    if newly_crossed.is_empty() {
+        return None;
+    }
+
+    for &t in &newly_crossed {
+        fired.push(t);
+    }
+    fired.sort_unstable();
+    fired.dedup();
+
+    let highest = *newly_crossed.last()?;
+    let (level, title) = if highest >= 100 {
+        (
+            ToastLevel::Error,
+            format!("{subscription_name} 已超出本周期套餐上限"),
+        )
+    } else {
+        (
+            ToastLevel::Warning,
+            format!("{subscription_name} 本周期用量已达 {highest}%"),
+        )
+    };
+    let summary = format!(
+        "当前累计 {} / {}（{pct:.1}%），每个计费周期内同一阈值仅提醒一次。",
+        format_bytes(used_bytes),
+        format_bytes(quota),
+    );
+    Some(ToastNotice::new(level, title, Some(summary), None))
+}
+
+/// Holds UI selection state and optional fixture datasets inside [`crate::AppState`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatsState {
+    pub tab: StatsTab,
+    pub range: StatsRange,
+    pub rank_dim: StatsRankDimension,
+    pub selected_subscription_id: Option<String>,
+    pub split_by_range: BTreeMap<StatsRange, SplitPeriodData>,
+    pub usage_telemetry_by_sub: BTreeMap<String, UsageCycleTelemetry>,
+}
+
+impl StatsState {
+    /// Returns the fixture split-routing dataset for the active [`StatsRange`], if present.
+    #[must_use]
+    pub fn active_split(&self) -> Option<&SplitPeriodData> {
+        self.split_by_range.get(&self.range)
+    }
+
+    /// Builds rich deterministic sample data for all 4 time ranges, 4 ranking dimensions,
+    /// and multi-subscription usage telemetry (used by `--scene stats*`).
+    #[must_use]
+    pub fn demo_fixture() -> Self {
+        let mut split_by_range = BTreeMap::new();
+        split_by_range.insert(StatsRange::Today, demo_split_today());
+        split_by_range.insert(StatsRange::Days7, demo_split_7d());
+        split_by_range.insert(StatsRange::Days30, demo_split_30d());
+        split_by_range.insert(StatsRange::Days90, demo_split_90d());
+
+        let mut usage_telemetry_by_sub = BTreeMap::new();
+        usage_telemetry_by_sub.insert("nebula".into(), demo_usage_telemetry_nebula());
+        usage_telemetry_by_sub.insert("backup-local".into(), demo_usage_telemetry_backup());
+
+        Self {
+            tab: StatsTab::Split,
+            range: StatsRange::Days7,
+            rank_dim: StatsRankDimension::App,
+            selected_subscription_id: Some("nebula".into()),
+            split_by_range,
+            usage_telemetry_by_sub,
+        }
+    }
+}
+
+const GIB: u64 = 1_073_741_824;
+const MIB: u64 = 1_048_576;
+
+fn demo_split_today() -> SplitPeriodData {
+    let buckets = vec![
+        SplitBucket {
+            label: "00:00".into(),
+            proxy_bytes: 210 * MIB,
+            direct_bytes: 95 * MIB,
+        },
+        SplitBucket {
+            label: "04:00".into(),
+            proxy_bytes: 120 * MIB,
+            direct_bytes: 60 * MIB,
+        },
+        SplitBucket {
+            label: "08:00".into(),
+            proxy_bytes: 640 * MIB,
+            direct_bytes: 280 * MIB,
+        },
+        SplitBucket {
+            label: "12:00".into(),
+            proxy_bytes: 1_120 * MIB,
+            direct_bytes: 490 * MIB,
+        },
+        SplitBucket {
+            label: "16:00".into(),
+            proxy_bytes: 1_480 * MIB,
+            direct_bytes: 520 * MIB,
+        },
+        SplitBucket {
+            label: "20:00".into(),
+            proxy_bytes: 960 * MIB,
+            direct_bytes: 340 * MIB,
+        },
+    ];
+    let proxy_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.proxy_bytes));
+    let direct_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.direct_bytes));
+    let unclassified_bytes = 285 * MIB;
+    let total_bytes = proxy_bytes
+        .saturating_add(direct_bytes)
+        .saturating_add(unclassified_bytes);
+    SplitPeriodData {
+        total_bytes,
+        proxy_bytes,
+        direct_bytes,
+        unclassified_bytes,
+        new_connections: 3_420,
+        blocked_connections: 198,
+        buckets,
+        top_apps: vec![
+            rank(
+                "Cursor",
+                "经代理 · 东京 03",
+                "C",
+                1_680 * MIB,
+                642,
+                1_620 * MIB,
+                60 * MIB,
+                4,
+            ),
+            rank(
+                "Arc",
+                "经代理 + 直连",
+                "A",
+                1_540 * MIB,
+                1_120,
+                1_090 * MIB,
+                450 * MIB,
+                142,
+            ),
+            rank(
+                "WeChat",
+                "直连 · 中国大陆",
+                "W",
+                840 * MIB,
+                412,
+                40 * MIB,
+                800 * MIB,
+                0,
+            ),
+            rank(
+                "Discord",
+                "经代理 · 东京 03",
+                "D",
+                720 * MIB,
+                286,
+                720 * MIB,
+                0,
+                12,
+            ),
+            rank(
+                "cargo",
+                "经代理 · 自动选择",
+                "R",
+                490 * MIB,
+                188,
+                440 * MIB,
+                50 * MIB,
+                0,
+            ),
+        ],
+        top_domains: vec![
+            rank(
+                "api.anthropic.com",
+                "规则 · OpenAI / AI",
+                "AI",
+                1_140 * MIB,
+                488,
+                1_140 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "github.com",
+                "规则 · 境外域名",
+                "GH",
+                890 * MIB,
+                512,
+                890 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "googlevideo.com",
+                "规则 · 流媒体",
+                "YT",
+                780 * MIB,
+                210,
+                780 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "www.bilibili.com",
+                "规则 · 国内直连",
+                "BL",
+                620 * MIB,
+                390,
+                0,
+                620 * MIB,
+                0,
+            ),
+            rank(
+                "doubleclick.net",
+                "规则 · 广告拦截",
+                "AD",
+                18 * MIB,
+                198,
+                0,
+                0,
+                198,
+            ),
+        ],
+        top_rules: vec![
+            rank(
+                "GEOSITE,geolocation-!cn",
+                "节点选择 · 东京 03",
+                "GS",
+                2_540 * MIB,
+                1_310,
+                2_540 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "GEOIP,CN",
+                "DIRECT",
+                "CN",
+                1_510 * MIB,
+                1_120,
+                0,
+                1_510 * MIB,
+                0,
+            ),
+            rank(
+                "DOMAIN-SUFFIX,anthropic.com",
+                "OpenAI",
+                "DM",
+                1_140 * MIB,
+                488,
+                1_140 * MIB,
+                0,
+                0,
+            ),
+            rank("MATCH", "节点选择（兜底）", "MT", 285 * MIB, 304, 0, 0, 0),
+            rank(
+                "GEOSITE,category-ads-all",
+                "REJECT",
+                "RJ",
+                18 * MIB,
+                198,
+                0,
+                0,
+                198,
+            ),
+        ],
+        top_nodes: vec![
+            rank(
+                "东京 03 · 1.5x",
+                "VLESS · 38 ms",
+                "JP",
+                2_460 * MIB,
+                1_120,
+                2_460 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "DIRECT",
+                "直连出口",
+                "CN",
+                1_785 * MIB,
+                1_172,
+                0,
+                1_785 * MIB,
+                0,
+            ),
+            rank(
+                "香港 01 · 2x",
+                "Shadowsocks · 62 ms",
+                "HK",
+                1_180 * MIB,
+                640,
+                1_180 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "新加坡 01 · 0.5x",
+                "AnyTLS · 79 ms",
+                "SG",
+                610 * MIB,
+                290,
+                610 * MIB,
+                0,
+                0,
+            ),
+            rank("REJECT", "规则拦截", "RJ", 18 * MIB, 198, 0, 0, 198),
+        ],
+    }
+}
+
+fn demo_split_7d() -> SplitPeriodData {
+    let buckets = vec![
+        SplitBucket {
+            label: "11/28".into(),
+            proxy_bytes: 5_100 * MIB,
+            direct_bytes: 1_820 * MIB,
+        },
+        SplitBucket {
+            label: "11/29".into(),
+            proxy_bytes: 4_350 * MIB,
+            direct_bytes: 1_540 * MIB,
+        },
+        SplitBucket {
+            label: "11/30".into(),
+            proxy_bytes: 6_240 * MIB,
+            direct_bytes: 2_180 * MIB,
+        },
+        SplitBucket {
+            label: "12/01".into(),
+            proxy_bytes: 5_820 * MIB,
+            direct_bytes: 1_960 * MIB,
+        },
+        SplitBucket {
+            label: "12/02".into(),
+            proxy_bytes: 7_150 * MIB,
+            direct_bytes: 2_410 * MIB,
+        },
+        SplitBucket {
+            label: "12/03".into(),
+            proxy_bytes: 6_480 * MIB,
+            direct_bytes: 2_090 * MIB,
+        },
+        SplitBucket {
+            label: "12/04".into(),
+            proxy_bytes: 4_530 * MIB,
+            direct_bytes: 1_785 * MIB,
+        },
+    ];
+    let proxy_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.proxy_bytes));
+    let direct_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.direct_bytes));
+    let unclassified_bytes = 2_420 * MIB;
+    let total_bytes = proxy_bytes
+        .saturating_add(direct_bytes)
+        .saturating_add(unclassified_bytes);
+    SplitPeriodData {
+        total_bytes,
+        proxy_bytes,
+        direct_bytes,
+        unclassified_bytes,
+        new_connections: 26_480,
+        blocked_connections: 1_284,
+        buckets,
+        top_apps: vec![
+            rank(
+                "Arc",
+                "经代理 + 直连",
+                "A",
+                16_820 * MIB,
+                9_210,
+                12_400 * MIB,
+                4_420 * MIB,
+                892,
+            ),
+            rank(
+                "Cursor",
+                "经代理 · 东京 03",
+                "C",
+                11_640 * MIB,
+                4_890,
+                11_120 * MIB,
+                520 * MIB,
+                28,
+            ),
+            rank(
+                "WeChat",
+                "直连 · 中国大陆",
+                "W",
+                6_920 * MIB,
+                3_620,
+                210 * MIB,
+                6_710 * MIB,
+                0,
+            ),
+            rank(
+                "Discord",
+                "经代理 · 东京 03",
+                "D",
+                5_410 * MIB,
+                2_180,
+                5_410 * MIB,
+                0,
+                64,
+            ),
+            rank(
+                "cargo",
+                "经代理 · 自动选择",
+                "R",
+                4_290 * MIB,
+                1_410,
+                3_910 * MIB,
+                380 * MIB,
+                0,
+            ),
+            rank(
+                "Docker",
+                "经代理 · 新加坡 01",
+                "D",
+                3_180 * MIB,
+                980,
+                3_180 * MIB,
+                0,
+                0,
+            ),
+        ],
+        top_domains: vec![
+            rank(
+                "googlevideo.com",
+                "规则 · 流媒体",
+                "YT",
+                10_920 * MIB,
+                1_840,
+                10_920 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "api.anthropic.com",
+                "规则 · OpenAI / AI",
+                "AI",
+                8_640 * MIB,
+                3_920,
+                8_640 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "github.com",
+                "规则 · 境外域名",
+                "GH",
+                7_180 * MIB,
+                4_210,
+                7_180 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "www.bilibili.com",
+                "规则 · 国内直连",
+                "BL",
+                5_420 * MIB,
+                2_890,
+                0,
+                5_420 * MIB,
+                0,
+            ),
+            rank(
+                "registry.npmjs.org",
+                "规则 · 开发镜像",
+                "NP",
+                3_190 * MIB,
+                1_640,
+                2_690 * MIB,
+                500 * MIB,
+                0,
+            ),
+            rank(
+                "doubleclick.net",
+                "规则 · 广告拦截",
+                "AD",
+                142 * MIB,
+                1_284,
+                0,
+                0,
+                1_284,
+            ),
+        ],
+        top_rules: vec![
+            rank(
+                "GEOSITE,geolocation-!cn",
+                "节点选择 · 东京 03",
+                "GS",
+                21_480 * MIB,
+                10_820,
+                21_480 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "GEOIP,CN",
+                "DIRECT",
+                "CN",
+                13_785 * MIB,
+                8_410,
+                0,
+                13_785 * MIB,
+                0,
+            ),
+            rank(
+                "DOMAIN-SUFFIX,anthropic.com",
+                "OpenAI",
+                "DM",
+                8_640 * MIB,
+                3_920,
+                8_640 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "GEOSITE,youtube",
+                "流媒体",
+                "YT",
+                6_550 * MIB,
+                1_420,
+                6_550 * MIB,
+                0,
+                0,
+            ),
+            rank("MATCH", "未归类 / 兜底", "MT", 2_420 * MIB, 626, 0, 0, 0),
+            rank(
+                "GEOSITE,category-ads-all",
+                "REJECT",
+                "RJ",
+                142 * MIB,
+                1_284,
+                0,
+                0,
+                1_284,
+            ),
+        ],
+        top_nodes: vec![
+            rank(
+                "东京 03 · 1.5x",
+                "VLESS · 38 ms",
+                "JP",
+                18_420 * MIB,
+                8_420,
+                18_420 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "DIRECT",
+                "直连出口",
+                "CN",
+                13_785 * MIB,
+                7_946,
+                0,
+                13_785 * MIB,
+                0,
+            ),
+            rank(
+                "香港 01 · 2x",
+                "Shadowsocks · 62 ms",
+                "HK",
+                10_650 * MIB,
+                4_910,
+                10_650 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "新加坡 01 · 0.5x",
+                "AnyTLS · 79 ms",
+                "SG",
+                6_840 * MIB,
+                2_610,
+                6_840 * MIB,
+                0,
+                0,
+            ),
+            rank(
+                "洛杉矶 01",
+                "Hysteria2 · 162 ms",
+                "US",
+                3_760 * MIB,
+                1_310,
+                3_760 * MIB,
+                0,
+                0,
+            ),
+            rank("REJECT", "规则拦截", "RJ", 142 * MIB, 1_284, 0, 0, 1_284),
+        ],
+    }
+}
+
+fn demo_split_30d() -> SplitPeriodData {
+    let buckets = vec![
+        SplitBucket {
+            label: "11/05".into(),
+            proxy_bytes: 18 * GIB,
+            direct_bytes: 6 * GIB,
+        },
+        SplitBucket {
+            label: "11/10".into(),
+            proxy_bytes: 22 * GIB,
+            direct_bytes: 7 * GIB,
+        },
+        SplitBucket {
+            label: "11/15".into(),
+            proxy_bytes: 19 * GIB,
+            direct_bytes: 8 * GIB,
+        },
+        SplitBucket {
+            label: "11/20".into(),
+            proxy_bytes: 25 * GIB,
+            direct_bytes: 9 * GIB,
+        },
+        SplitBucket {
+            label: "11/25".into(),
+            proxy_bytes: 21 * GIB,
+            direct_bytes: 7 * GIB,
+        },
+        SplitBucket {
+            label: "11/30".into(),
+            proxy_bytes: 26 * GIB,
+            direct_bytes: 8 * GIB,
+        },
+        SplitBucket {
+            label: "12/04".into(),
+            proxy_bytes: 20 * GIB,
+            direct_bytes: 6 * GIB,
+        },
+    ];
+    let proxy_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.proxy_bytes));
+    let direct_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.direct_bytes));
+    let unclassified_bytes = 9 * GIB;
+    let total_bytes = proxy_bytes
+        .saturating_add(direct_bytes)
+        .saturating_add(unclassified_bytes);
+    SplitPeriodData {
+        total_bytes,
+        proxy_bytes,
+        direct_bytes,
+        unclassified_bytes,
+        new_connections: 112_840,
+        blocked_connections: 5_642,
+        buckets,
+        top_apps: vec![
+            rank(
+                "Arc",
+                "经代理 + 直连",
+                "A",
+                68 * GIB,
+                41_200,
+                51 * GIB,
+                17 * GIB,
+                4_120,
+            ),
+            rank(
+                "Cursor",
+                "经代理 · 东京 03",
+                "C",
+                46 * GIB,
+                19_800,
+                44 * GIB,
+                2 * GIB,
+                120,
+            ),
+            rank(
+                "WeChat",
+                "直连 · 中国大陆",
+                "W",
+                29 * GIB,
+                16_400,
+                GIB,
+                28 * GIB,
+                0,
+            ),
+            rank(
+                "Discord",
+                "经代理 · 东京 03",
+                "D",
+                21 * GIB,
+                8_910,
+                21 * GIB,
+                0,
+                240,
+            ),
+            rank(
+                "Docker",
+                "经代理 · 新加坡 01",
+                "D",
+                16 * GIB,
+                4_320,
+                16 * GIB,
+                0,
+                0,
+            ),
+        ],
+        top_domains: vec![
+            rank(
+                "googlevideo.com",
+                "规则 · 流媒体",
+                "YT",
+                44 * GIB,
+                7_620,
+                44 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "api.anthropic.com",
+                "规则 · OpenAI / AI",
+                "AI",
+                36 * GIB,
+                16_400,
+                36 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "github.com",
+                "规则 · 境外域名",
+                "GH",
+                29 * GIB,
+                18_120,
+                29 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "www.bilibili.com",
+                "规则 · 国内直连",
+                "BL",
+                24 * GIB,
+                12_800,
+                0,
+                24 * GIB,
+                0,
+            ),
+            rank(
+                "doubleclick.net",
+                "规则 · 广告拦截",
+                "AD",
+                620 * MIB,
+                5_642,
+                0,
+                0,
+                5_642,
+            ),
+        ],
+        top_rules: vec![
+            rank(
+                "GEOSITE,geolocation-!cn",
+                "节点选择 · 东京 03",
+                "GS",
+                82 * GIB,
+                46_200,
+                82 * GIB,
+                0,
+                0,
+            ),
+            rank("GEOIP,CN", "DIRECT", "CN", 51 * GIB, 35_400, 0, 51 * GIB, 0),
+            rank(
+                "DOMAIN-SUFFIX,anthropic.com",
+                "OpenAI",
+                "DM",
+                36 * GIB,
+                16_400,
+                36 * GIB,
+                0,
+                0,
+            ),
+            rank("MATCH", "未归类 / 兜底", "MT", 9 * GIB, 3_198, 0, 0, 0),
+            rank(
+                "GEOSITE,category-ads-all",
+                "REJECT",
+                "RJ",
+                620 * MIB,
+                5_642,
+                0,
+                0,
+                5_642,
+            ),
+        ],
+        top_nodes: vec![
+            rank(
+                "东京 03 · 1.5x",
+                "VLESS · 38 ms",
+                "JP",
+                71 * GIB,
+                36_400,
+                71 * GIB,
+                0,
+                0,
+            ),
+            rank("DIRECT", "直连出口", "CN", 51 * GIB, 35_400, 0, 51 * GIB, 0),
+            rank(
+                "香港 01 · 2x",
+                "Shadowsocks · 62 ms",
+                "HK",
+                42 * GIB,
+                19_200,
+                42 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "新加坡 01 · 0.5x",
+                "AnyTLS · 79 ms",
+                "SG",
+                26 * GIB,
+                11_400,
+                26 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "洛杉矶 01",
+                "Hysteria2 · 162 ms",
+                "US",
+                12 * GIB,
+                4_800,
+                12 * GIB,
+                0,
+                0,
+            ),
+        ],
+    }
+}
+
+fn demo_split_90d() -> SplitPeriodData {
+    let buckets = vec![
+        SplitBucket {
+            label: "09月下".into(),
+            proxy_bytes: 62 * GIB,
+            direct_bytes: 21 * GIB,
+        },
+        SplitBucket {
+            label: "10月上".into(),
+            proxy_bytes: 74 * GIB,
+            direct_bytes: 24 * GIB,
+        },
+        SplitBucket {
+            label: "10月下".into(),
+            proxy_bytes: 69 * GIB,
+            direct_bytes: 26 * GIB,
+        },
+        SplitBucket {
+            label: "11月上".into(),
+            proxy_bytes: 81 * GIB,
+            direct_bytes: 28 * GIB,
+        },
+        SplitBucket {
+            label: "11月下".into(),
+            proxy_bytes: 78 * GIB,
+            direct_bytes: 25 * GIB,
+        },
+        SplitBucket {
+            label: "12月初".into(),
+            proxy_bytes: 66 * GIB,
+            direct_bytes: 22 * GIB,
+        },
+    ];
+    let proxy_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.proxy_bytes));
+    let direct_bytes: u64 = buckets
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.direct_bytes));
+    let unclassified_bytes = 28 * GIB;
+    let total_bytes = proxy_bytes
+        .saturating_add(direct_bytes)
+        .saturating_add(unclassified_bytes);
+    SplitPeriodData {
+        total_bytes,
+        proxy_bytes,
+        direct_bytes,
+        unclassified_bytes,
+        new_connections: 334_920,
+        blocked_connections: 16_920,
+        buckets,
+        top_apps: vec![
+            rank(
+                "Arc",
+                "经代理 + 直连",
+                "A",
+                198 * GIB,
+                124_000,
+                148 * GIB,
+                50 * GIB,
+                11_800,
+            ),
+            rank(
+                "Cursor",
+                "经代理 · 东京 03",
+                "C",
+                132 * GIB,
+                58_400,
+                126 * GIB,
+                6 * GIB,
+                340,
+            ),
+            rank(
+                "WeChat",
+                "直连 · 中国大陆",
+                "W",
+                84 * GIB,
+                49_200,
+                3 * GIB,
+                81 * GIB,
+                0,
+            ),
+            rank(
+                "Discord",
+                "经代理 · 东京 03",
+                "D",
+                64 * GIB,
+                26_100,
+                64 * GIB,
+                0,
+                720,
+            ),
+            rank(
+                "Docker",
+                "经代理 · 新加坡 01",
+                "D",
+                49 * GIB,
+                13_900,
+                49 * GIB,
+                0,
+                0,
+            ),
+        ],
+        top_domains: vec![
+            rank(
+                "googlevideo.com",
+                "规则 · 流媒体",
+                "YT",
+                128 * GIB,
+                22_400,
+                128 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "api.anthropic.com",
+                "规则 · OpenAI / AI",
+                "AI",
+                104 * GIB,
+                48_900,
+                104 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "github.com",
+                "规则 · 境外域名",
+                "GH",
+                86 * GIB,
+                54_200,
+                86 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "www.bilibili.com",
+                "规则 · 国内直连",
+                "BL",
+                69 * GIB,
+                38_100,
+                0,
+                69 * GIB,
+                0,
+            ),
+            rank(
+                "doubleclick.net",
+                "规则 · 广告拦截",
+                "AD",
+                2 * GIB,
+                16_920,
+                0,
+                0,
+                16_920,
+            ),
+        ],
+        top_rules: vec![
+            rank(
+                "GEOSITE,geolocation-!cn",
+                "节点选择 · 东京 03",
+                "GS",
+                236 * GIB,
+                138_000,
+                236 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "GEOIP,CN",
+                "DIRECT",
+                "CN",
+                146 * GIB,
+                104_000,
+                0,
+                146 * GIB,
+                0,
+            ),
+            rank(
+                "DOMAIN-SUFFIX,anthropic.com",
+                "OpenAI",
+                "DM",
+                104 * GIB,
+                48_900,
+                104 * GIB,
+                0,
+                0,
+            ),
+            rank("MATCH", "未归类 / 兜底", "MT", 28 * GIB, 9_400, 0, 0, 0),
+            rank(
+                "GEOSITE,category-ads-all",
+                "REJECT",
+                "RJ",
+                2 * GIB,
+                16_920,
+                0,
+                0,
+                16_920,
+            ),
+        ],
+        top_nodes: vec![
+            rank(
+                "东京 03 · 1.5x",
+                "VLESS · 38 ms",
+                "JP",
+                204 * GIB,
+                108_000,
+                204 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "DIRECT",
+                "直连出口",
+                "CN",
+                146 * GIB,
+                104_000,
+                0,
+                146 * GIB,
+                0,
+            ),
+            rank(
+                "香港 01 · 2x",
+                "Shadowsocks · 62 ms",
+                "HK",
+                118 * GIB,
+                56_000,
+                118 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "新加坡 01 · 0.5x",
+                "AnyTLS · 79 ms",
+                "SG",
+                72 * GIB,
+                34_000,
+                72 * GIB,
+                0,
+                0,
+            ),
+            rank(
+                "洛杉矶 01",
+                "Hysteria2 · 162 ms",
+                "US",
+                36 * GIB,
+                16_000,
+                36 * GIB,
+                0,
+                0,
+            ),
+        ],
+    }
+}
+
+fn demo_usage_telemetry_nebula() -> UsageCycleTelemetry {
+    let daily: Vec<u64> = [
+        3, 7, 11, 15, 19, 24, 28, 32, 36, 40, 44, 48, 52, 55, 59, 62, 65, 68,
+    ]
+    .into_iter()
+    .map(|g| g * GIB)
+    .collect();
+    UsageCycleTelemetry {
+        cycle_key: "2026-12-01".into(),
+        cycle_days: 30,
+        elapsed_days: 18,
+        daily_cumulative_raw_bytes: daily,
+        node_raw_bytes: vec![
+            ("东京 03 · 1.5x".into(), 26 * GIB),
+            ("香港 01 · 2x".into(), 11 * GIB),
+            ("新加坡 01 · 0.5x".into(), 14 * GIB),
+            ("洛杉矶 01".into(), 6 * GIB),
+        ],
+    }
+}
+
+fn demo_usage_telemetry_backup() -> UsageCycleTelemetry {
+    let daily: Vec<u64> = [
+        6, 13, 21, 29, 36, 45, 54, 62, 71, 80, 89, 98, 107, 116, 125, 134, 144, 154,
+    ]
+    .into_iter()
+    .map(|g| g * GIB)
+    .collect();
+    UsageCycleTelemetry {
+        cycle_key: "2026-12-01".into(),
+        cycle_days: 30,
+        elapsed_days: 18,
+        daily_cumulative_raw_bytes: daily,
+        node_raw_bytes: vec![
+            ("香港 IPLC · 2x".into(), 38 * GIB),
+            ("东京 03 · 1.5x".into(), 42 * GIB),
+            ("新加坡 01 · 0.5x".into(), 28 * GIB),
+            ("洛杉矶 01".into(), 11 * GIB),
+        ],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank(
+    name: &str,
+    subtitle: &str,
+    badge: &str,
+    bytes: u64,
+    connections: u64,
+    proxy_bytes: u64,
+    direct_bytes: u64,
+    blocked_count: u64,
+) -> SplitRankItem {
+    SplitRankItem {
+        name: name.into(),
+        subtitle: subtitle.into(),
+        badge: badge.into(),
+        bytes,
+        connections,
+        proxy_bytes,
+        direct_bytes,
+        blocked_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::SubscriptionKind;
+    use crate::traffic_ledger::{SECS_PER_DAY, TrafficSplitBytes};
+
+    #[test]
+    fn resolve_multiplier_uses_hardened_parser_zero_x_override_and_master_switch() {
+        let mut cfg = StatsUsageConfig {
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        };
+
+        // Supports standard multipliers AND 0x/0倍 free nodes via traffic_stats::parse_node_multiplier.
+        assert_eq!(
+            resolve_node_multiplier("香港 01 · 2x", &cfg),
+            (
+                NodeMultiplier::from_milli(2_000),
+                MultiplierSource::AutoParsed
+            )
+        );
+        assert_eq!(
+            resolve_node_multiplier("下载专用 0x 免费", &cfg),
+            (NodeMultiplier::ZERO, MultiplierSource::AutoParsed)
+        );
+        // Rejects node labels like HK-X02 / x86.
+        assert_eq!(
+            resolve_node_multiplier("HK-X02", &cfg),
+            (NodeMultiplier::ONE, MultiplierSource::Default)
+        );
+        assert_eq!(
+            resolve_node_multiplier("x86 服务器", &cfg),
+            (NodeMultiplier::ONE, MultiplierSource::Default)
+        );
+
+        // Turning off master switch disables auto-parsing.
+        cfg.auto_parse_multiplier = false;
+        assert_eq!(
+            resolve_node_multiplier("香港 01 · 2x", &cfg),
+            (NodeMultiplier::ONE, MultiplierSource::Disabled)
+        );
+
+        // Reserved per-node manual override takes precedence even when auto-parse is disabled.
+        cfg.node_multiplier_overrides
+            .insert("香港 01 · 2x".into(), NodeMultiplier::from_milli(3_500));
+        assert_eq!(
+            resolve_node_multiplier("香港 01 · 2x", &cfg),
+            (
+                NodeMultiplier::from_milli(3_500),
+                MultiplierSource::ManualOverride
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_usage_view_distinguishes_provider_local_estimate_and_unconfigured() {
+        let tel = demo_usage_telemetry_backup();
+
+        let provider_sub = SubscriptionMeta {
+            id: "nebula".into(),
+            name: "Nebula Cloud".into(),
+            kind: SubscriptionKind::Remote,
+            used_bytes: Some(80 * GIB),
+            total_bytes: Some(200 * GIB),
+            ..SubscriptionMeta::default()
+        };
+        let cfg_empty = StatsUsageConfig::default();
+        let v_provider =
+            resolve_usage_view(Some(&provider_sub), &cfg_empty, Some(&tel), None, None);
+        assert_eq!(v_provider.source_state, UsageSourceState::ProviderData);
+        assert_eq!(v_provider.used_bytes, 80 * GIB);
+        assert_eq!(v_provider.quota_bytes, Some(200 * GIB));
+
+        let local_sub = SubscriptionMeta {
+            id: "backup-local".into(),
+            name: "Backup · 自建".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..SubscriptionMeta::default()
+        };
+        let v_unset = resolve_usage_view(Some(&local_sub), &cfg_empty, Some(&tel), None, None);
+        assert_eq!(v_unset.source_state, UsageSourceState::Unconfigured);
+        assert_eq!(v_unset.quota_bytes, None);
+
+        let mut cfg_local = StatsUsageConfig {
+            quota_bytes: Some(200 * GIB),
+            reset_day: 1,
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        };
+        let v_est = resolve_usage_view(Some(&local_sub), &cfg_local, Some(&tel), None, None);
+        assert_eq!(v_est.source_state, UsageSourceState::LocalEstimate);
+        assert_eq!(v_est.weighted_proxy_bytes, 164 * GIB);
+        assert_eq!(v_est.used_bytes, 164 * GIB);
+        assert_eq!(
+            v_est.alert_level,
+            UsageAlertLevel::Warning { threshold_pct: 80 }
+        );
+
+        cfg_local.calibration = Some(UsageCalibration {
+            cycle_key: tel.cycle_key.clone(),
+            calibrated_used_bytes: 184 * GIB,
+            baseline_weighted_bytes: v_est.weighted_proxy_bytes,
+            updated_label: "刚刚".into(),
+        });
+        let v_cal = resolve_usage_view(Some(&local_sub), &cfg_local, Some(&tel), None, None);
+        assert_eq!(v_cal.used_bytes, 184 * GIB);
+        assert_eq!(v_cal.calibration_delta_bytes, i128::from(20 * GIB));
+        assert_eq!(
+            v_cal.alert_level,
+            UsageAlertLevel::Warning { threshold_pct: 90 }
+        );
+    }
+
+    #[test]
+    fn live_traffic_accounting_populates_split_and_real_billing_cycle_usage() {
+        // 2026-12-18 12:00:00 UTC -> CivilDate(2026, 12, 18), reset_day=1 => elapsed=18/31, remaining=13.
+        let dec18 = CivilDate::try_new(2026, 12, 18).expect("valid date");
+        let as_of_unix = (dec18.to_unix_days() as u64) * SECS_PER_DAY + 43_200;
+        let dec17_epoch = (CivilDate::try_new(2026, 12, 17)
+            .expect("valid date")
+            .to_unix_days()) as u64;
+        let dec18_epoch = dec18.to_unix_days() as u64;
+
+        let accounting = TrafficAccountingSummary {
+            as_of_unix,
+            today: TrafficSplitBytes {
+                proxy_up: GIB,
+                proxy_down: 4 * GIB,
+                direct_up: 512 * MIB,
+                direct_down: GIB,
+            },
+            last_7d: TrafficSplitBytes {
+                proxy_up: 5 * GIB,
+                proxy_down: 20 * GIB,
+                direct_up: 2 * GIB,
+                direct_down: 8 * GIB,
+            },
+            daily_history: vec![
+                DailyTrafficBucket {
+                    day_epoch: dec17_epoch,
+                    date: "2026-12-17".into(),
+                    split: TrafficSplitBytes {
+                        proxy_up: 4 * GIB,
+                        proxy_down: 16 * GIB,
+                        direct_up: GIB,
+                        direct_down: 4 * GIB,
+                    },
+                },
+                DailyTrafficBucket {
+                    day_epoch: dec18_epoch,
+                    date: "2026-12-18".into(),
+                    split: TrafficSplitBytes {
+                        proxy_up: GIB,
+                        proxy_down: 4 * GIB,
+                        direct_up: 512 * MIB,
+                        direct_down: GIB,
+                    },
+                },
+            ],
+            ..TrafficAccountingSummary::default()
+        };
+
+        let split = build_split_period_from_accounting(
+            StatsRange::Days7,
+            &accounting,
+            &ConnectionsSnapshot::default(),
+        );
+        assert!(!split.is_empty());
+        assert_eq!(split.proxy_bytes, 25 * GIB);
+        assert_eq!(split.direct_bytes, 10 * GIB);
+        assert_eq!(split.buckets.len(), 2);
+
+        let local_sub = SubscriptionMeta {
+            id: "self-hosted".into(),
+            name: "Self Hosted".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..SubscriptionMeta::default()
+        };
+        let cfg = StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            reset_day: 1,
+            ..StatsUsageConfig::default()
+        };
+        let usage = resolve_usage_view(Some(&local_sub), &cfg, None, Some(&accounting), None);
+        assert_eq!(usage.source_state, UsageSourceState::LocalEstimate);
+        assert_eq!(usage.cycle_key, "2026-12-01");
+        assert_eq!(usage.cycle_days, 31);
+        assert_eq!(usage.elapsed_days, 18);
+        assert_eq!(usage.used_bytes, 25 * GIB);
+        // Projected over 31 days from 25 GB in 18 days = ~43 GB (NOT 30x = 750 GB!).
+        assert!(usage.projected_end_bytes > 40 * GIB && usage.projected_end_bytes < 46 * GIB);
+    }
+
+    #[test]
+    fn usage_alert_fires_at_most_once_per_threshold_per_billing_cycle() {
+        let mut cfg = StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            alerts_enabled: true,
+            alert_thresholds_pct: vec![80, 90, 100],
+            ..StatsUsageConfig::default()
+        };
+
+        assert!(
+            evaluate_usage_alert("Backup", "2026-12-01", 79 * GIB, cfg.quota_bytes, &mut cfg)
+                .is_none()
+        );
+        let t80 = evaluate_usage_alert("Backup", "2026-12-01", 82 * GIB, cfg.quota_bytes, &mut cfg)
+            .expect("80% threshold should fire");
+        assert_eq!(t80.level, ToastLevel::Warning);
+        assert!(t80.title.contains("80%"));
+
+        assert!(
+            evaluate_usage_alert("Backup", "2026-12-01", 85 * GIB, cfg.quota_bytes, &mut cfg)
+                .is_none()
+        );
+
+        let t100 =
+            evaluate_usage_alert("Backup", "2026-12-01", 102 * GIB, cfg.quota_bytes, &mut cfg)
+                .expect("100% threshold should fire");
+        assert_eq!(t100.level, ToastLevel::Error);
+        assert_eq!(
+            cfg.fired_alerts_by_cycle
+                .get("2026-12-01")
+                .map(Vec::as_slice),
+            Some(&[80, 90, 100][..])
+        );
+
+        let next_cycle =
+            evaluate_usage_alert("Backup", "2027-01-01", 81 * GIB, cfg.quota_bytes, &mut cfg)
+                .expect("new billing cycle should fire 80% once");
+        assert_eq!(next_cycle.level, ToastLevel::Warning);
+    }
+
+    #[test]
+    fn split_period_blocked_ratio_and_shares_handle_zero_and_unclassified() {
+        let empty = SplitPeriodData::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.blocked_ratio_pct(), 0.0);
+        assert_eq!(empty.proxy_share_pct(), 0.0);
+
+        let demo = demo_split_7d();
+        assert!(!demo.is_empty());
+        assert!(demo.unclassified_bytes > 0);
+        let sum_pct =
+            demo.proxy_share_pct() + demo.direct_share_pct() + demo.unclassified_share_pct();
+        assert!((sum_pct - 100.0).abs() < 0.01);
+        assert!(demo.blocked_ratio_pct() > 4.0 && demo.blocked_ratio_pct() < 6.0);
+        // Demo top_nodes are strictly non-increasing by bytes.
+        for pair in demo.top_nodes.windows(2) {
+            assert!(pair[0].bytes >= pair[1].bytes);
+        }
+    }
+}

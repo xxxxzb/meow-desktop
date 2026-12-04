@@ -58,6 +58,11 @@ impl Card {
         self
     }
 
+    pub fn border(mut self, width: f32, color: Color) -> Self {
+        self.outer = self.outer.border(width, color);
+        self
+    }
+
     pub fn padding(mut self, pad: f32) -> Self {
         self.inner = self.inner.padding(pad);
         self
@@ -709,6 +714,7 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
     let dot_color = match toast.level {
         ToastLevel::Info => p.info,
         ToastLevel::Success => p.good,
+        ToastLevel::Warning => p.warn,
         ToastLevel::Error => p.bad,
     };
     let mut body = col()

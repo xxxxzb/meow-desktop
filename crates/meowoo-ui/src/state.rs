@@ -6,9 +6,11 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppState, AppUpdateStatus, BackendEvent, ColorTheme, CoreStatus, OutboundMode, Page,
-    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample, UiCommand,
+    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample,
+    USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState, evaluate_usage_alert,
 };
 use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit, Tx};
 
@@ -96,6 +98,19 @@ pub struct UiState {
     /// Inline validation error for the Settings add-subscription form (`sub-add-form`).
     pub sub_form_error: Option<String>,
     pub empty_sub_url_edit: TextEdit,
+
+    // Stats subscription usage estimation modal & inline calibration state.
+    pub stats_config_modal_open: bool,
+    /// Pinned target subscription ID captured when opening the modal so background deletions cannot redirect saves.
+    pub stats_modal_target_sub_id: Option<String>,
+    pub stats_modal_quota_edit: TextEdit,
+    pub stats_modal_reset_edit: TextEdit,
+    pub stats_modal_auto_mult: bool,
+    pub stats_modal_alerts_enabled: bool,
+    pub stats_modal_thresholds: Vec<u8>,
+    pub stats_modal_error: Option<String>,
+    pub stats_calibrate_edit: TextEdit,
+    pub stats_calibrate_error: Option<String>,
 }
 
 /// Applies optimistic local UI updates shared between the main window and menubar popover.
@@ -156,6 +171,7 @@ pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
         }
         UiCommand::DeleteSubscription(id) => {
             app.settings.subscriptions.retain(|s| &s.id != id);
+            app.settings.usage_estimates.remove(id);
             if app.settings.active_subscription_id.as_deref() == Some(id.as_str()) {
                 app.settings.active_subscription_id =
                     app.settings.subscriptions.first().map(|s| s.id.clone());
@@ -211,6 +227,16 @@ impl UiState {
             sub_source_edit: TextEdit::new(""),
             sub_form_error: None,
             empty_sub_url_edit: TextEdit::new(""),
+            stats_config_modal_open: false,
+            stats_modal_target_sub_id: None,
+            stats_modal_quota_edit: TextEdit::new("200"),
+            stats_modal_reset_edit: TextEdit::new("1"),
+            stats_modal_auto_mult: true,
+            stats_modal_alerts_enabled: true,
+            stats_modal_thresholds: USAGE_ALERT_THRESHOLDS.to_vec(),
+            stats_modal_error: None,
+            stats_calibrate_edit: TextEdit::new(""),
+            stats_calibrate_error: None,
         }
     }
 
@@ -314,6 +340,8 @@ impl UiState {
 
     pub(crate) fn on_main_window_closed(&mut self) {
         self.theme_popover_open = false;
+        self.stats_config_modal_open = false;
+        self.stats_modal_target_sub_id = None;
         self.hide_dock_icon_for_close();
         self.app.release_transient_buffers();
         self.set_visibility(false, self.popover_visible);
@@ -568,6 +596,7 @@ impl UiState {
         let mut changed = false;
         let mut takeover_required = false;
         let mut takeover_from_tray = false;
+        let mut check_usage_alert = false;
         let mut events = Vec::new();
         if let Some(bridge) = &self.bridge {
             while let Ok(ev) = bridge.event_rx.try_recv() {
@@ -586,6 +615,12 @@ impl UiState {
                 &ev,
                 BackendEvent::SubscriptionImportFinished { ok: true, .. }
             );
+            if matches!(
+                &ev,
+                BackendEvent::TrafficAccounting(_) | BackendEvent::Subscriptions(..)
+            ) {
+                check_usage_alert = true;
+            }
             match &ev {
                 BackendEvent::SystemProxyTakeoverRequired(_) => {
                     takeover_required = true;
@@ -624,6 +659,9 @@ impl UiState {
             }
             changed = true;
         }
+        if check_usage_alert {
+            self.evaluate_live_usage_alerts();
+        }
         let takeover_active = takeover_required && self.app.sysproxy_takeover.is_some();
         if should_reveal_main_for_takeover(
             takeover_active,
@@ -653,6 +691,332 @@ impl UiState {
         if page != Page::Settings {
             self.port_error = None;
             self.sub_form_error = None;
+        }
+        if page != Page::Stats {
+            self.stats_config_modal_open = false;
+            self.stats_modal_target_sub_id = None;
+            self.stats_modal_error = None;
+            self.stats_calibrate_error = None;
+        }
+    }
+
+    /// Evaluates quota threshold alerts on live `BackendEvent::TrafficAccounting` / `Subscriptions`
+    /// updates and persists `fired_alerts_by_cycle` whenever a new threshold fires.
+    pub fn evaluate_live_usage_alerts(&mut self) {
+        let resolved = self.app.resolved_stats_usage();
+        let target_id = if resolved.subscription_id.is_empty() {
+            None
+        } else {
+            Some(resolved.subscription_id.as_str())
+        };
+        let alert_toast = {
+            let cfg = self.app.settings.usage_estimate_mut(target_id);
+            evaluate_usage_alert(
+                &resolved.subscription_name,
+                &resolved.cycle_key,
+                resolved.used_bytes,
+                resolved.quota_bytes,
+                cfg,
+            )
+        };
+        if let Some(toast) = alert_toast {
+            self.show_toast(toast.level, toast.title, toast.summary);
+            let settings = self.app.settings.clone();
+            self.dispatch(UiCommand::SaveSettings(settings));
+        }
+    }
+
+    /// Opens the usage estimation configuration modal prefilled with the active subscription's config.
+    pub fn open_stats_usage_modal(&mut self) {
+        let sub = self.app.stats_target_subscription();
+        let sub_id_owned = sub.map(|s| s.id.clone());
+        let sub_id = sub_id_owned.as_deref();
+        let cfg = self.app.settings.usage_estimate_for(sub_id);
+        let quota_gb_str = cfg
+            .quota_bytes
+            .or_else(|| sub.and_then(|s| s.total_bytes))
+            .filter(|&b| b > 0)
+            .map(|b| {
+                let gb = b as f64 / 1_073_741_824.0;
+                if (gb - gb.round()).abs() < 0.01 {
+                    format!("{:.0}", gb.round())
+                } else {
+                    format!("{gb:.1}")
+                }
+            })
+            .unwrap_or_default();
+        self.stats_modal_target_sub_id = sub_id_owned;
+        self.stats_modal_quota_edit.replace_text(&quota_gb_str);
+        self.stats_modal_reset_edit
+            .replace_text(cfg.reset_day.clamp(1, 31).to_string());
+        self.stats_modal_auto_mult = cfg.auto_parse_multiplier;
+        self.stats_modal_alerts_enabled = cfg.alerts_enabled;
+        self.stats_modal_thresholds = if cfg.alert_thresholds_pct.is_empty() {
+            USAGE_ALERT_THRESHOLDS.to_vec()
+        } else {
+            cfg.alert_thresholds_pct
+        };
+        self.stats_modal_error = None;
+        self.stats_config_modal_open = true;
+    }
+
+    pub fn close_stats_usage_modal(&mut self) {
+        self.stats_config_modal_open = false;
+        self.stats_modal_target_sub_id = None;
+        self.stats_modal_error = None;
+    }
+
+    pub fn toggle_stats_modal_threshold(&mut self, threshold: u8) {
+        if let Some(pos) = self
+            .stats_modal_thresholds
+            .iter()
+            .position(|&t| t == threshold)
+        {
+            if self.stats_modal_thresholds.len() > 1 {
+                self.stats_modal_thresholds.remove(pos);
+            }
+        } else {
+            self.stats_modal_thresholds.push(threshold);
+            self.stats_modal_thresholds.sort_unstable();
+            self.stats_modal_thresholds.dedup();
+        }
+        self.stats_modal_error = None;
+    }
+
+    fn resolve_pinned_modal_target(&mut self) -> Result<Option<String>, ()> {
+        if let Some(pinned) = &self.stats_modal_target_sub_id {
+            if self
+                .app
+                .settings
+                .subscriptions
+                .iter()
+                .any(|s| &s.id == pinned)
+            {
+                return Ok(Some(pinned.clone()));
+            }
+            // Subscription was deleted in the background while modal was open: abort cleanly.
+            self.close_stats_usage_modal();
+            self.show_toast(
+                ToastLevel::Info,
+                "目标订阅已删除",
+                Some("已取消保存用量预估设置，未修改其他订阅配置".into()),
+            );
+            return Err(());
+        }
+        Ok(self.app.stats_target_subscription().map(|s| s.id.clone()))
+    }
+
+    pub fn save_stats_usage_modal(&mut self) {
+        let Ok(target_id) = self.resolve_pinned_modal_target() else {
+            return;
+        };
+        let quota_raw = self.stats_modal_quota_edit.text.trim();
+        let Ok(quota_gb) = quota_raw.parse::<f64>() else {
+            self.stats_modal_error = Some("请输入有效的套餐总额（数字，单位 GB）".into());
+            return;
+        };
+        if !quota_gb.is_finite() || quota_gb <= 0.0 || quota_gb > 100_000.0 {
+            self.stats_modal_error = Some("套餐总额需大于 0 且不超过 100,000 GB".into());
+            return;
+        }
+        let reset_raw = self.stats_modal_reset_edit.text.trim();
+        let Ok(reset_day) = reset_raw.parse::<u8>() else {
+            self.stats_modal_error = Some("每月重置日需为 1 到 31 之间的整数".into());
+            return;
+        };
+        if !(1..=31).contains(&reset_day) {
+            self.stats_modal_error = Some("每月重置日需在 1 到 31 之间".into());
+            return;
+        }
+
+        let quota_bytes = (quota_gb * 1_073_741_824.0).round() as u64;
+        let sub_id = target_id.as_deref();
+
+        // Capture pre-toggle effective used total & auto_parse flag so toggling `auto_parse_multiplier`
+        // after calibration cleanly re-anchors `baseline_weighted_bytes` without jumping or swallowing traffic.
+        let resolved_before = self.app.resolved_stats_usage();
+        let prev_auto_mult = self
+            .app
+            .settings
+            .usage_estimate_for(sub_id)
+            .auto_parse_multiplier;
+
+        {
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            cfg.quota_bytes = Some(quota_bytes);
+            cfg.reset_day = reset_day;
+            cfg.auto_parse_multiplier = self.stats_modal_auto_mult;
+            cfg.alerts_enabled = self.stats_modal_alerts_enabled;
+            cfg.alert_thresholds_pct = self.stats_modal_thresholds.clone();
+            cfg.normalize_thresholds();
+            cfg.clamp_reset_day();
+        }
+
+        if prev_auto_mult != self.stats_modal_auto_mult {
+            let weighted_after = self.app.resolved_stats_usage().weighted_proxy_bytes;
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            if let Some(cal) = cfg
+                .calibration
+                .as_mut()
+                .filter(|c| c.cycle_key == resolved_before.cycle_key)
+            {
+                cal.calibrated_used_bytes = resolved_before.used_bytes;
+                cal.baseline_weighted_bytes = weighted_after;
+            }
+        }
+
+        self.stats_config_modal_open = false;
+        self.stats_modal_target_sub_id = None;
+        self.stats_modal_error = None;
+        self.stats_calibrate_error = None;
+
+        let resolved = self.app.resolved_stats_usage();
+        let alert_toast = {
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            evaluate_usage_alert(
+                &resolved.subscription_name,
+                &resolved.cycle_key,
+                resolved.used_bytes,
+                resolved.quota_bytes,
+                cfg,
+            )
+        };
+        if let Some(toast) = alert_toast {
+            self.show_toast(toast.level, toast.title, toast.summary);
+        } else {
+            self.show_toast(
+                ToastLevel::Success,
+                "已保存用量预估设置",
+                Some(format!(
+                    "{} · 套餐 {} · 每月 {} 日重置",
+                    resolved.subscription_name,
+                    format_bytes(quota_bytes),
+                    reset_day
+                )),
+            );
+        }
+
+        let settings = self.app.settings.clone();
+        self.dispatch(UiCommand::SaveSettings(settings));
+        if let Some(sub_id) = target_id {
+            let ledger_cfg = self
+                .app
+                .settings
+                .usage_estimate_for(Some(sub_id.as_str()))
+                .to_ledger_config();
+            self.dispatch(UiCommand::ConfigureSubscriptionUsage {
+                subscription_id: sub_id,
+                config: ledger_cfg,
+            });
+        }
+    }
+
+    pub fn clear_stats_usage_config(&mut self) {
+        let Ok(target_id) = self.resolve_pinned_modal_target() else {
+            return;
+        };
+        let sub_id = target_id.as_deref();
+        {
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            cfg.quota_bytes = None;
+            cfg.calibration = None;
+        }
+        self.app.settings.prune_default_usage_estimate(sub_id);
+        self.stats_config_modal_open = false;
+        self.stats_modal_target_sub_id = None;
+        self.stats_modal_error = None;
+        self.stats_calibrate_error = None;
+        self.stats_calibrate_edit.clear();
+        self.show_toast(
+            ToastLevel::Info,
+            "已清除本地用量预估配置",
+            Some("无机场流量头时将回到未设置状态".into()),
+        );
+        let settings = self.app.settings.clone();
+        self.dispatch(UiCommand::SaveSettings(settings));
+        if let Some(sub_id) = target_id {
+            let ledger_cfg = self
+                .app
+                .settings
+                .usage_estimate_for(Some(sub_id.as_str()))
+                .to_ledger_config();
+            self.dispatch(UiCommand::ConfigureSubscriptionUsage {
+                subscription_id: sub_id,
+                config: ledger_cfg,
+            });
+        }
+    }
+
+    /// Commits a one-click calibration: syncs to provider bytes in ProviderData mode,
+    /// or pins local estimate to the user-entered GB value in LocalEstimate mode.
+    pub fn submit_stats_calibration(&mut self) {
+        let resolved_before = self.app.resolved_stats_usage();
+        let target_id = self.app.stats_target_subscription().map(|s| s.id.clone());
+        let sub_id = target_id.as_deref();
+
+        let (calibrated_bytes, label) = match resolved_before.source_state {
+            UsageSourceState::ProviderData => {
+                (resolved_before.used_bytes, "已同步机场数据".to_string())
+            }
+            UsageSourceState::LocalEstimate | UsageSourceState::Unconfigured => {
+                let raw = self.stats_calibrate_edit.text.trim();
+                let Ok(gb) = raw.parse::<f64>() else {
+                    self.stats_calibrate_error =
+                        Some("请输入有效的当前已用流量（数字，单位 GB）".into());
+                    return;
+                };
+                if !gb.is_finite() || !(0.0..=100_000.0).contains(&gb) {
+                    self.stats_calibrate_error = Some("已用流量需在 0 到 100,000 GB 之间".into());
+                    return;
+                }
+                ((gb * 1_073_741_824.0).round() as u64, "刚刚".to_string())
+            }
+        };
+
+        {
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            cfg.calibration = Some(UsageCalibration {
+                cycle_key: resolved_before.cycle_key.clone(),
+                calibrated_used_bytes: calibrated_bytes,
+                baseline_weighted_bytes: resolved_before.weighted_proxy_bytes,
+                updated_label: label,
+            });
+        }
+        self.stats_calibrate_error = None;
+        self.stats_calibrate_edit.clear();
+
+        let resolved_after = self.app.resolved_stats_usage();
+        let alert_toast = {
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            evaluate_usage_alert(
+                &resolved_after.subscription_name,
+                &resolved_after.cycle_key,
+                resolved_after.used_bytes,
+                resolved_after.quota_bytes,
+                cfg,
+            )
+        };
+        if let Some(toast) = alert_toast {
+            self.show_toast(toast.level, toast.title, toast.summary);
+        } else {
+            self.show_toast(
+                ToastLevel::Success,
+                "已校准本周期已用流量",
+                Some(format!(
+                    "{} 当前基准已设为 {}",
+                    resolved_after.subscription_name,
+                    format_bytes(calibrated_bytes)
+                )),
+            );
+        }
+
+        let settings = self.app.settings.clone();
+        self.dispatch(UiCommand::SaveSettings(settings));
+        if let Some(sub_id) = target_id {
+            self.dispatch(UiCommand::CalibrateSubscriptionUsage {
+                subscription_id: sub_id,
+                used_bytes: calibrated_bytes,
+            });
         }
     }
 

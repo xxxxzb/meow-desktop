@@ -572,6 +572,36 @@ static SCENES: &[SceneSpec] = &[
             false,
         )
     }),
+    ("rules-toolbar-stress", |s| {
+        load_tun_scene(
+            s,
+            Page::Rules,
+            ThemePreference::Dark,
+            false,
+            TunStatus::BlockedByOther {
+                reason: "检测到其他 VPN / TUN 虚拟网卡冲突（utun4 已被占用）".into(),
+            },
+            HelperServiceState::Installed,
+            true,
+        );
+        s.app.system_proxy = SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        };
+    }),
+    ("rules-toolbar-stress-busy", |s| {
+        load_tun_scene(
+            s,
+            Page::Rules,
+            ThemePreference::Light,
+            false,
+            TunStatus::InstallingHelper,
+            HelperServiceState::Installing,
+            false,
+        );
+        s.app.system_proxy = SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7890".into(),
+        };
+    }),
 ];
 
 fn load_tun_scene(

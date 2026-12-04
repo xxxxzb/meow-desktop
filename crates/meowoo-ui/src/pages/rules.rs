@@ -6,14 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::{format_count, format_relative_time, format_updated_at};
 use meowoo_model::{RuleEntry, UiCommand};
-use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
 use crate::widgets::{
     TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip, progress_bar,
-    quoted_search_filter, search_box, switch_control, table_empty_state, tag,
+    quoted_search_filter, search_box, switch_control, table_empty_state, tag, themed_text_input,
 };
 
 pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
@@ -266,12 +266,11 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                                 .border(1.0, p.line2)
                                 .items_center()
                                 .child(
-                                    text_input(&s.add_rule_edit, mono(12.0, 400.0))
+                                    themed_text_input(&s.add_rule_edit, mono(12.0, 400.0), p)
                                         .key("add-rule-input")
                                         .single_line()
                                         .w_full()
                                         .min_w(0.0)
-                                        .color(p.ink)
                                         .placeholder("DOMAIN-SUFFIX,example.com,节点选择", p.ink3)
                                         .on_edit(|st: &mut UiState| &mut st.add_rule_edit)
                                         .on_submit(|st: &mut UiState, _| submit_new_rule(st)),

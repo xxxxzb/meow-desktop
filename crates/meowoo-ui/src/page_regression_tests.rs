@@ -15,10 +15,12 @@ use meowoo_model::{
     SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TunStatus, UiCommand,
     UpdateChannel,
 };
-use rune::{Env, Key, KeyEvent, Mods, Runtime, SystemMaterial, motion_gate};
+use rune::{
+    Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SystemMaterial, col, motion_gate, text,
+};
 
 use crate::menubar::{self, PopoverEvent, PopoverState};
-use crate::theme::SIDEBAR_WIDTH;
+use crate::theme::{Palette, SIDEBAR_WIDTH};
 use crate::tray_logic::{StatusBarPresentation, TrayMenuChecks};
 use crate::{UiBridge, UiState, on_key, on_popover_key, shell};
 
@@ -4436,4 +4438,348 @@ fn main_close_while_connections_and_logs_paused_recovers_live_tables_on_reopen()
     rt.frame(0.30);
     assert!(!rt.state.app.logs.is_empty());
     assert!(rt.find("log-1").is_some());
+}
+
+fn premul_matches(actual: [f32; 4], expected: [f32; 4]) -> bool {
+    (0..4).all(|i| (actual[i] - expected[i]).abs() < 1e-3)
+}
+
+fn instance_inside_rect(inst_rect_px: [f32; 4], target_pt: [f32; 4], scale: f32) -> bool {
+    let x = inst_rect_px[0] / scale;
+    let y = inst_rect_px[1] / scale;
+    let w = inst_rect_px[2] / scale;
+    let h = inst_rect_px[3] / scale;
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let pad = 2.0;
+    cx >= target_pt[0] - pad
+        && cx <= target_pt[0] + target_pt[2] + pad
+        && cy >= target_pt[1] - pad
+        && cy <= target_pt[1] + target_pt[3] + pad
+}
+
+#[test]
+fn window_views_set_foreground_fallback_across_all_themes_and_modes() {
+    fn probe_shell_view(s: &UiState, cx: &mut Cx<UiState>) -> El {
+        let root = shell::view(s, cx);
+        root.child(text("fg-probe").key("fg-probe"))
+    }
+
+    fn probe_popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
+        let root = menubar::popover_view(s, cx);
+        col()
+            .w(340.0)
+            .child(root)
+            .child(text("fg-probe").key("fg-probe"))
+    }
+
+    for preset in ColorTheme::ALL {
+        for (pref, dark) in [
+            (ThemePreference::Dark, true),
+            (ThemePreference::Light, false),
+        ] {
+            let expected = Palette::resolve(preset, dark).ink;
+
+            // Main desktop window view + menubar_only scene preview branch in shell::view.
+            for menubar_only in [false, true] {
+                let mut app = AppState::demo_fixture(pref, false);
+                app.settings.color_theme = preset;
+                let mut ui = UiState::new(app, None);
+                ui.menubar_only = menubar_only;
+                let mut rt =
+                    Runtime::new(ui, probe_shell_view, (1280.0, 820.0), Env::new(dark, 2.0));
+                rt.frame(0.0);
+                let probe = rt
+                    .elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some("fg-probe"))
+                    .expect("shell fg-probe element rendered");
+                assert_eq!(
+                    probe.text_color,
+                    Some(expected),
+                    "shell::view (preset={preset:?}, dark={dark}, menubar_only={menubar_only}) must set cx.foreground(p.ink)"
+                );
+            }
+
+            // Standalone menubar popover view.
+            let mut app = AppState::demo_fixture(pref, false);
+            app.settings.color_theme = preset;
+            let mut rt = Runtime::new(
+                PopoverState::new(app, None),
+                probe_popover_view,
+                (340.0, 900.0),
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            let probe = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some("fg-probe"))
+                .expect("popover fg-probe element rendered");
+            assert_eq!(
+                probe.text_color,
+                Some(expected),
+                "menubar::popover_view (preset={preset:?}, dark={dark}) must set cx.foreground(p.ink)"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_bare_text_input_without_themed_caret_in_ui_crate() {
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read meowoo-ui/src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn strip_line_comments_and_tests(src: &str) -> String {
+        let mut out = String::new();
+        for line in src.lines() {
+            if line.trim() == "#[cfg(test)]" {
+                break;
+            }
+            let code = line.split("//").next().unwrap_or("");
+            out.push_str(code);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn count_bare_text_input_calls(code: &str) -> usize {
+        let bytes = code.as_bytes();
+        let needle = b"text_input(";
+        let mut count = 0;
+        let mut i = 0;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_is_ident {
+                    count += 1;
+                }
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        count
+    }
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    files.sort();
+
+    let mut bare_calls = Vec::new();
+    let mut themed_calls = 0usize;
+
+    for path in &files {
+        if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&src_root)
+            .expect("strip src root")
+            .to_string_lossy()
+            .into_owned();
+        let raw = std::fs::read_to_string(path).expect("read ui source file");
+        let code = strip_line_comments_and_tests(&raw);
+
+        let bare = count_bare_text_input_calls(&code);
+        if bare > 0 {
+            bare_calls.push((rel.clone(), bare));
+        }
+
+        // Count call sites (exclude the `pub fn themed_text_input(` definition itself).
+        for line in code.lines() {
+            if line.contains("themed_text_input(") && !line.contains("fn themed_text_input(") {
+                themed_calls += 1;
+            }
+        }
+
+        if rel == "widgets.rs" {
+            assert!(
+                code.contains("pub fn themed_text_input(")
+                    && code.contains(".caret(p.input_caret(), p.input_selection())"),
+                "widgets::themed_text_input must apply .caret(p.input_caret(), p.input_selection())"
+            );
+        }
+    }
+
+    assert_eq!(
+        bare_calls,
+        vec![("widgets.rs".to_string(), 1)],
+        "bare rune::text_input( must only exist once inside widgets::themed_text_input; found: {bare_calls:?}"
+    );
+    assert!(
+        themed_calls >= 7,
+        "expected at least 7 themed_text_input call sites across meowoo-ui, found {themed_calls}"
+    );
+}
+
+#[test]
+fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
+    let scale = 2.0f32;
+    let white_caret = Color::WHITE.premul(1.0);
+    let default_white_sel = Color::WHITE.alpha(0.2).premul(1.0);
+
+    let assert_input_caret_and_selection_painted =
+        |rt: &mut Runtime<UiState>, key: &str, preset: ColorTheme, t_base: f64| {
+            let p = Palette::resolve(preset, false);
+            let expected_caret = p.input_caret().premul(1.0);
+            let expected_selection = p.input_selection().premul(1.0);
+
+            click_key(rt, key, t_base);
+            let (rect, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("expected presented rect for '{key}'"));
+
+            let has_themed_caret = rt.instances.iter().any(|inst| {
+                inst.params[1] == 0.0
+                    && instance_inside_rect(inst.rect, rect, scale)
+                    && premul_matches(inst.fill, expected_caret)
+                    && inst.rect[2] / scale <= 4.0
+                    && inst.rect[3] / scale >= 8.0
+            });
+            assert!(
+                has_themed_caret,
+                "light-mode '{key}' ({preset:?}) must paint an accent-colored caret rect inside {rect:?}"
+            );
+            let has_white_caret = rt.instances.iter().any(|inst| {
+                inst.params[1] == 0.0
+                    && instance_inside_rect(inst.rect, rect, scale)
+                    && premul_matches(inst.fill, white_caret)
+                    && inst.rect[2] / scale <= 4.0
+                    && inst.rect[3] / scale >= 8.0
+            });
+            assert!(
+                !has_white_caret,
+                "light-mode '{key}' ({preset:?}) must never paint an invisible white caret"
+            );
+
+            // Cmd+A selects all text and paints the themed translucent selection highlight.
+            rt.key(KeyEvent {
+                key: Key::Command('a'),
+                mods: Mods::default(),
+            });
+            rt.frame(t_base + 0.05);
+
+            let has_themed_selection = rt.instances.iter().any(|inst| {
+                inst.params[1] == 0.0
+                    && instance_inside_rect(inst.rect, rect, scale)
+                    && premul_matches(inst.fill, expected_selection)
+                    && inst.rect[2] / scale >= 6.0
+                    && inst.rect[3] / scale >= 8.0
+            });
+            assert!(
+                has_themed_selection,
+                "light-mode '{key}' ({preset:?}) Cmd+A must paint themed selection highlight inside {rect:?}"
+            );
+            let has_default_white_sel = rt.instances.iter().any(|inst| {
+                inst.params[1] == 0.0
+                    && instance_inside_rect(inst.rect, rect, scale)
+                    && premul_matches(inst.fill, default_white_sel)
+                    && inst.rect[2] / scale >= 6.0
+            });
+            assert!(
+                !has_default_white_sel,
+                "light-mode '{key}' ({preset:?}) must never fall back to WHITE@0.2 selection"
+            );
+        };
+
+    // 1. All 4 ColorTheme::ALL presets in Light mode on Settings `set-port-in` + subscription inputs.
+    for preset in ColorTheme::ALL {
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.page = Page::Settings;
+        app.settings.color_theme = preset;
+        app.add_sub_open = true;
+        let mut ui = UiState::new(app, None);
+        ui.sub_name_edit.replace_text("星云机场");
+        ui.sub_source_edit
+            .replace_text("https://sub.example.com/profile");
+        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
+        rt.frame(0.0);
+
+        assert_input_caret_and_selection_painted(&mut rt, "sub-name-in", preset, 0.05);
+        assert_input_caret_and_selection_painted(&mut rt, "sub-url-in", preset, 0.15);
+
+        // Scroll to bring `set-port-in` clearly into view.
+        rt.wheel(640.0, 400.0, -340.0);
+        rt.frame(0.25);
+        assert_input_caret_and_selection_painted(&mut rt, "set-port-in", preset, 0.30);
+    }
+
+    // 2. Shared search_box (`px-search`), Proxies empty input (`pe-url-in`), DNS (`dns-query-input`),
+    // and Rules (`add-rule-input`) in Light mode.
+    {
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.page = Page::Proxies;
+        let mut ui = UiState::new(app, None);
+        ui.proxy_search_edit.replace_text("日本");
+        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
+        rt.frame(0.0);
+        assert_input_caret_and_selection_painted(
+            &mut rt,
+            "px-search",
+            ColorTheme::Catppuccin,
+            0.05,
+        );
+    }
+    {
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.page = Page::Proxies;
+        app.proxies = ProxiesSnapshot::default();
+        let mut ui = UiState::new(app, None);
+        ui.empty_sub_url_edit
+            .replace_text("https://sub.example.com/demo");
+        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
+        rt.frame(0.0);
+        assert_input_caret_and_selection_painted(
+            &mut rt,
+            "pe-url-in",
+            ColorTheme::Catppuccin,
+            0.05,
+        );
+    }
+    {
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.page = Page::Dns;
+        let mut ui = UiState::new(app, None);
+        ui.dns_query_edit.replace_text("chatgpt.com");
+        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
+        rt.frame(0.0);
+        assert_input_caret_and_selection_painted(
+            &mut rt,
+            "dns-query-input",
+            ColorTheme::Catppuccin,
+            0.05,
+        );
+    }
+    {
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.page = Page::Rules;
+        app.add_rule_open = true;
+        let mut ui = UiState::new(app, None);
+        ui.add_rule_edit
+            .replace_text("DOMAIN-SUFFIX,example.com,节点选择");
+        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
+        rt.frame(0.0);
+        assert_input_caret_and_selection_painted(
+            &mut rt,
+            "add-rule-input",
+            ColorTheme::Catppuccin,
+            0.05,
+        );
+    }
 }

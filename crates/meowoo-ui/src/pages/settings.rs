@@ -5,14 +5,14 @@ use meowoo_model::{
     AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsMode, HelperServiceState, LogLevel, Port,
     SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
 };
-use rune::{Cursor, El, Shadow, col, el, icon, row, text, text_input};
+use rune::{Cursor, El, Shadow, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, sans};
 use crate::widgets::{
     button_ghost, button_primary, button_tonal, card, pill, progress_bar, progress_bar_fluid,
-    seg_container, seg_item, switch_control, tag,
+    seg_container, seg_item, switch_control, tag, themed_text_input,
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
@@ -371,12 +371,11 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     .clip_rounded(6.0)
                     .items_center()
                     .child(
-                        text_input(&s.sub_source_edit, mono(12.0, 400.0))
+                        themed_text_input(&s.sub_source_edit, mono(12.0, 400.0), p)
                             .key("sub-url-in")
                             .single_line()
                             .w_full()
                             .min_w(0.0)
-                            .color(p.ink)
                             .placeholder(
                                 "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
                                 p.ink3,
@@ -420,12 +419,11 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                             .border(1.0, p.line2)
                             .items_center()
                             .child(
-                                text_input(&s.sub_name_edit, sans(12.0, 400.0))
+                                themed_text_input(&s.sub_name_edit, sans(12.0, 400.0), p)
                                     .key("sub-name-in")
                                     .single_line()
                                     .w_full()
                                     .min_w(0.0)
-                                    .color(p.ink)
                                     .placeholder("订阅名称", p.ink3)
                                     .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
                                     .on_submit(|st: &mut UiState, _| submit_subscription(st)),
@@ -1003,12 +1001,11 @@ fn port_row(s: &UiState, p: Palette) -> El {
                 .clip_rounded(6.0)
                 .items_center()
                 .child(
-                    text_input(&s.port_edit, mono(12.0, 400.0))
+                    themed_text_input(&s.port_edit, mono(12.0, 400.0), p)
                         .key("set-port-in")
                         .single_line()
                         .w_full()
                         .min_w(0.0)
-                        .color(p.ink)
                         .on_edit(|st: &mut UiState| &mut st.port_edit)
                         .on_input_change(|st: &mut UiState, _| {
                             st.port_error = None;

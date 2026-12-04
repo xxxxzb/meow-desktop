@@ -150,6 +150,7 @@ enum TileVisualState {
 pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
     let dark = s.resolve_dark(cx.system_dark());
     let p = Palette::resolve(s.app.settings.color_theme, dark);
+    cx.foreground(p.ink);
     flyout_card(s, p, FlyoutSurface::NativePopover)
 }
 

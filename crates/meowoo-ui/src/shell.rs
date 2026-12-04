@@ -18,6 +18,7 @@ use crate::widgets::{
 pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let dark = s.resolve_dark(cx.system_dark());
     let p = Palette::resolve(s.app.settings.color_theme, dark);
+    cx.foreground(p.ink);
 
     if s.menubar_only {
         return el()

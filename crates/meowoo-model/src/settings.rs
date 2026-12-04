@@ -69,6 +69,23 @@ fn default_auto_check_app_update() -> bool {
     true
 }
 
+/// Controls whether Meowoo preserves subscription-provided DNS & hosts configuration or
+/// overrides DNS with Meowoo's built-in settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DnsConfigStrategy {
+    #[default]
+    Subscription,
+    Override,
+}
+
+impl DnsConfigStrategy {
+    #[must_use]
+    pub const fn is_override(self) -> bool {
+        matches!(self, Self::Override)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -76,6 +93,10 @@ pub struct AppSettings {
     pub color_theme: ColorTheme,
     pub mixed_port: Port,
     pub allow_lan: bool,
+    #[serde(default)]
+    pub dns_strategy: DnsConfigStrategy,
+    #[serde(default)]
+    pub ipv6: bool,
     pub dns_mode: DnsMode,
     pub dns_upstream: String,
     pub log_level: LogLevel,
@@ -100,8 +121,10 @@ impl Default for AppSettings {
             color_theme: ColorTheme::Catppuccin,
             mixed_port: Port::DEFAULT_MIXED,
             allow_lan: false,
+            dns_strategy: DnsConfigStrategy::Subscription,
+            ipv6: false,
             dns_mode: DnsMode::FakeIp,
-            dns_upstream: "https://1.1.1.1/dns-query".into(),
+            dns_upstream: "https://223.5.5.5/dns-query".into(),
             log_level: LogLevel::Info,
             launch_at_login: false,
             auto_check_app_update: default_auto_check_app_update(),
@@ -399,6 +422,9 @@ mod tests {
         let parsed = AppSettings::deserialize(de).expect("legacy map must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
         assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
+        assert_eq!(parsed.dns_strategy, DnsConfigStrategy::Subscription);
+        assert!(!parsed.ipv6);
+        assert_eq!(parsed.dns_upstream, "https://223.5.5.5/dns-query");
 
         // Verify kebab-case serde names for all 4 presets.
         for preset in ColorTheme::ALL {
@@ -407,6 +433,28 @@ mod tests {
             assert_eq!(decoded, preset);
         }
         assert!(parsed.rule_overlays.is_empty());
+    }
+
+    #[test]
+    fn dns_strategy_and_ipv6_defaults_and_serde_roundtrip() {
+        use serde::de::value::{Error as DeError, StrDeserializer};
+        use serde::de::{Deserialize, IntoDeserializer};
+
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.dns_strategy, DnsConfigStrategy::Subscription);
+        assert!(!defaults.dns_strategy.is_override());
+        assert!(!defaults.ipv6);
+        assert_eq!(defaults.dns_upstream, "https://223.5.5.5/dns-query");
+
+        let sub_de: StrDeserializer<'_, DeError> = "subscription".into_deserializer();
+        assert_eq!(
+            DnsConfigStrategy::deserialize(sub_de).expect("subscription deserializes"),
+            DnsConfigStrategy::Subscription
+        );
+        let ov_de: StrDeserializer<'_, DeError> = "override".into_deserializer();
+        let ov = DnsConfigStrategy::deserialize(ov_de).expect("override deserializes");
+        assert_eq!(ov, DnsConfigStrategy::Override);
+        assert!(ov.is_override());
     }
 
     #[test]

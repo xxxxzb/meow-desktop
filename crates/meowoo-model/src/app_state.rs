@@ -12,8 +12,8 @@ use crate::app_update_machine::AppUpdateStatus;
 use crate::core_machine::CoreStatus;
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::settings::{
-    AppSettings, HelperServiceState, SubscriptionKind, SubscriptionMeta, SystemProxyState,
-    SystemProxyTakeoverPrompt, TunStatus,
+    AppSettings, DnsConfigStrategy, HelperServiceState, SubscriptionKind, SubscriptionMeta,
+    SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
 };
 use crate::stats::{
     ResolvedUsageView, SplitPeriodData, StatsRange, StatsState, StatsUsageConfig,
@@ -168,6 +168,8 @@ pub enum UiCommand {
     FlushFakeIp,
     SetMixedPort(Port),
     SetAllowLan(bool),
+    SetDnsStrategy(DnsConfigStrategy),
+    SetIpv6(bool),
     SetDnsMode(DnsMode),
     SetDnsUpstream(String),
     SetLogLevel(LogLevel),

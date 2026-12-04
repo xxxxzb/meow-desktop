@@ -5,7 +5,7 @@ use meowoo_model::{
     AppUpdateStatus, ColorTheme, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode,
     Page, TunStatus, UiCommand,
 };
-use rune::{Cursor, Cx, El, ScrollSpec, Spring, col, el, icon, row, text};
+use rune::{Cursor, Cx, El, MotionIntent, ScrollSpec, Spring, col, el, icon, row, text};
 
 use crate::icons;
 use crate::menubar;
@@ -368,6 +368,8 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                 .pt(10.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
                 .gap(8.0)
+                .instant_changes()
+                .motion_intent(MotionIntent::STEP)
                 .child(
                     col()
                         .grow(1.0)

@@ -24,7 +24,8 @@ use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, ConnectionFilter, CoreStatus,
     HelperServiceState, LogLevel, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
     ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, SystemProxyConflictKind,
-    SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TunStatus, UiCommand,
+    SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
+    UiCommand,
 };
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, MacWindowOptions, RunOptions,
@@ -33,7 +34,7 @@ use rune::{
 
 use crate::menubar::{FlyoutTarget, PopoverEvent, PopoverEventHandler, PopoverState};
 use crate::native_tray::NativeTrayEvent;
-use crate::state::{DesktopShell, hide_and_clear_popover};
+use crate::state::{DesktopShell, SceneRateTick, hide_and_clear_popover};
 use crate::theme::FLYOUT_WIDTH;
 use crate::tray_logic::{DisplayBounds, PopoverAction, PopoverToggleGate};
 
@@ -59,6 +60,18 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
+    }),
+    ("overview-5m", |s| {
+        load_overview_5m_scene(s, ThemePreference::Dark, ColorTheme::Catppuccin, false)
+    }),
+    ("overview-5m-aurora", |s| {
+        load_overview_5m_scene(s, ThemePreference::Dark, ColorTheme::AuroraMist, false)
+    }),
+    ("overview-5m-live", |s| {
+        load_overview_5m_scene(s, ThemePreference::Dark, ColorTheme::Catppuccin, true)
+    }),
+    ("overview-5m-aurora-live", |s| {
+        load_overview_5m_scene(s, ThemePreference::Dark, ColorTheme::AuroraMist, true)
     }),
     ("overview-aurora", |s| {
         load_color_scene(
@@ -651,10 +664,41 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.app.page = page;
     s.menubar_only = false;
     s.theme_popover_open = false;
+    s.scene_rate_ticks.clear();
     s.port_error = None;
     s.sub_form_error = None;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
+}
+
+fn load_overview_5m_scene(
+    s: &mut UiState,
+    theme: ThemePreference,
+    color_theme: ColorTheme,
+    with_live_rate_jumps: bool,
+) {
+    load_color_scene(s, Page::Overview, theme, color_theme, false);
+    s.app.traffic_window = TrafficWindow::Minutes5;
+    if with_live_rate_jumps {
+        // Finite deterministic schedule spanning B/s, KB/s, and MB/s (1- to 5-char numbers)
+        // followed by quiet settle time so `--trace` motion-lint verifies zero idle redraws.
+        s.scene_rate_ticks = [
+            (0.15, 42, 18),
+            (0.35, 966_656, 65_536),
+            (0.55, 13_002_342, 840_704),
+            (0.75, 8, 512),
+            (0.95, 134_637_158, 10_328_474),
+            (1.15, 655_360, 49_152),
+            (1.35, 3_586_130, 319_488),
+        ]
+        .into_iter()
+        .map(|(at_secs, down_bps, up_bps)| SceneRateTick {
+            at_secs,
+            down_bps,
+            up_bps,
+        })
+        .collect();
+    }
 }
 
 fn load_color_scene(
@@ -1074,7 +1118,7 @@ fn on_setup(s: &mut UiState, waker: Waker) {
     }
 }
 
-fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
+fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
     s.flush_pending_visibility();
     let backend_changed = s.drain_backend_events();
     if s.pending_quit_for_update {
@@ -1085,6 +1129,9 @@ fn on_poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = backend_changed;
+    if s.apply_scene_rate_ticks(clock, tx) {
+        changed = true;
+    }
     if s.is_main_window_visible() && s.sync_live_uptime() {
         changed = true;
     }

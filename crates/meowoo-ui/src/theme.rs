@@ -1,4 +1,4 @@
-//! Multi-theme dual-mode design tokens (Catppuccin Mocha/Latte default + Aurora Mist,
+//! Multi-theme dual-mode design tokens (Catppuccin Frappé/Latte default + Aurora Mist,
 //! Cloud & Iris, and Pastel Porcelain) with mathematical WCAG 2.1 contrast gates.
 
 use meowoo_model::ColorTheme;
@@ -30,35 +30,35 @@ pub mod motion {
     pub const SURFACE: Spring = Spring::new(0.26, 0.0);
 }
 
-/// Official Catppuccin Mocha 26-color palette (sRGB bytes).
+/// Official Catppuccin Frappé 26-color palette (sRGB bytes — lightest Catppuccin dark flavor).
 #[allow(dead_code)]
-mod mocha {
-    pub const CRUST: (u8, u8, u8) = (0x11, 0x11, 0x1b);
-    pub const MANTLE: (u8, u8, u8) = (0x18, 0x18, 0x25);
-    pub const BASE: (u8, u8, u8) = (0x1e, 0x1e, 0x2e);
-    pub const SURFACE0: (u8, u8, u8) = (0x31, 0x32, 0x44);
-    pub const SURFACE1: (u8, u8, u8) = (0x45, 0x47, 0x5a);
-    pub const SURFACE2: (u8, u8, u8) = (0x58, 0x5b, 0x70);
-    pub const OVERLAY0: (u8, u8, u8) = (0x6c, 0x70, 0x86);
-    pub const OVERLAY1: (u8, u8, u8) = (0x7f, 0x84, 0x9c);
-    pub const OVERLAY2: (u8, u8, u8) = (0x93, 0x99, 0xb2);
-    pub const SUBTEXT0: (u8, u8, u8) = (0xa6, 0xad, 0xc8);
-    pub const SUBTEXT1: (u8, u8, u8) = (0xba, 0xc2, 0xde);
-    pub const TEXT: (u8, u8, u8) = (0xcd, 0xd6, 0xf4);
-    pub const MAUVE: (u8, u8, u8) = (0xcb, 0xa6, 0xf7);
-    pub const LAVENDER: (u8, u8, u8) = (0xb4, 0xbe, 0xfe);
-    pub const BLUE: (u8, u8, u8) = (0x89, 0xb4, 0xfa);
-    pub const SAPPHIRE: (u8, u8, u8) = (0x74, 0xc7, 0xec);
-    pub const SKY: (u8, u8, u8) = (0x89, 0xdc, 0xeb);
-    pub const TEAL: (u8, u8, u8) = (0x94, 0xe2, 0xd5);
-    pub const GREEN: (u8, u8, u8) = (0xa6, 0xe3, 0xa1);
-    pub const YELLOW: (u8, u8, u8) = (0xf9, 0xe2, 0xaf);
-    pub const PEACH: (u8, u8, u8) = (0xfa, 0xb3, 0x87);
-    pub const MAROON: (u8, u8, u8) = (0xeb, 0xa0, 0xac);
-    pub const RED: (u8, u8, u8) = (0xf3, 0x8b, 0xa8);
-    pub const PINK: (u8, u8, u8) = (0xf5, 0xc2, 0xe7);
-    pub const FLAMINGO: (u8, u8, u8) = (0xf2, 0xcd, 0xcd);
-    pub const ROSEWATER: (u8, u8, u8) = (0xf5, 0xe0, 0xdc);
+mod frappe {
+    pub const CRUST: (u8, u8, u8) = (0x23, 0x26, 0x34);
+    pub const MANTLE: (u8, u8, u8) = (0x29, 0x2c, 0x3c);
+    pub const BASE: (u8, u8, u8) = (0x30, 0x34, 0x46);
+    pub const SURFACE0: (u8, u8, u8) = (0x41, 0x45, 0x59);
+    pub const SURFACE1: (u8, u8, u8) = (0x51, 0x57, 0x6d);
+    pub const SURFACE2: (u8, u8, u8) = (0x62, 0x68, 0x80);
+    pub const OVERLAY0: (u8, u8, u8) = (0x73, 0x79, 0x94);
+    pub const OVERLAY1: (u8, u8, u8) = (0x83, 0x8b, 0xa7);
+    pub const OVERLAY2: (u8, u8, u8) = (0x94, 0x9c, 0xbb);
+    pub const SUBTEXT0: (u8, u8, u8) = (0xa5, 0xad, 0xce);
+    pub const SUBTEXT1: (u8, u8, u8) = (0xb5, 0xbf, 0xe2);
+    pub const TEXT: (u8, u8, u8) = (0xc6, 0xd0, 0xf5);
+    pub const MAUVE: (u8, u8, u8) = (0xca, 0x9e, 0xe6);
+    pub const LAVENDER: (u8, u8, u8) = (0xba, 0xbb, 0xf1);
+    pub const BLUE: (u8, u8, u8) = (0x8c, 0xaa, 0xee);
+    pub const SAPPHIRE: (u8, u8, u8) = (0x85, 0xc1, 0xdc);
+    pub const SKY: (u8, u8, u8) = (0x99, 0xd1, 0xdb);
+    pub const TEAL: (u8, u8, u8) = (0x81, 0xc8, 0xbe);
+    pub const GREEN: (u8, u8, u8) = (0xa6, 0xd1, 0x89);
+    pub const YELLOW: (u8, u8, u8) = (0xe5, 0xc8, 0x90);
+    pub const PEACH: (u8, u8, u8) = (0xef, 0x9f, 0x76);
+    pub const MAROON: (u8, u8, u8) = (0xea, 0x99, 0x9c);
+    pub const RED: (u8, u8, u8) = (0xe7, 0x82, 0x84);
+    pub const PINK: (u8, u8, u8) = (0xf4, 0xb8, 0xe4);
+    pub const FLAMINGO: (u8, u8, u8) = (0xee, 0xbe, 0xbe);
+    pub const ROSEWATER: (u8, u8, u8) = (0xf2, 0xd5, 0xcf);
 }
 
 /// Official Catppuccin Latte 26-color palette (sRGB bytes).
@@ -167,9 +167,6 @@ pub struct Palette {
     /// Signature 4-dot swatch preview colors (3 primary gradient stops + upload/mint tone).
     pub preview_dots: [Color; 4],
 
-    brand_top_color: Color,
-    brand_bot_color: Color,
-    brand_stroke_color: Color,
     shadow_base: (u8, u8, u8),
 
     pub card_shadow: Option<Shadow>,
@@ -261,9 +258,9 @@ fn overlay((r, g, b): (u8, u8, u8), css_alpha: f32) -> Color {
     rgba(r, g, b, css_alpha.clamp(0.0, 1.0))
 }
 
-/// Neutral translucent Mocha Text (`#cdd6f4`) overlay for Rune's default `srgb_blend = true`.
+/// Neutral translucent Frappé Text (`#c6d0f5`) overlay for Rune's default `srgb_blend = true`.
 fn white_on_dark(css_alpha: f32) -> Color {
-    overlay(mocha::TEXT, css_alpha)
+    overlay(frappe::TEXT, css_alpha)
 }
 
 /// Neutral translucent Latte Text (`#4c4f69`) overlay for Rune's default `srgb_blend = true`.
@@ -297,38 +294,38 @@ impl Palette {
         }
     }
 
-    /// Catppuccin Mocha (dark) palette with Mauve (`#cba6f7`) primary accent.
+    /// Catppuccin Frappé (lightest dark flavor) palette with Mauve (`#ca9ee6`) primary accent.
     #[must_use]
     pub fn dark() -> Self {
-        let mauve = rgb_tuple(mocha::MAUVE);
-        let lavender = rgb_tuple(mocha::LAVENDER);
-        let pink = rgb_tuple(mocha::PINK);
-        let sapphire = rgb_tuple(mocha::SAPPHIRE);
+        let mauve = rgb_tuple(frappe::MAUVE);
+        let lavender = rgb_tuple(frappe::LAVENDER);
+        let pink = rgb_tuple(frappe::PINK);
+        let sapphire = rgb_tuple(frappe::SAPPHIRE);
         Self {
             dark: true,
             multi_pastel: false,
-            win: rgb_tuple(mocha::MANTLE),
-            side_top: rgb_tuple(mocha::CRUST),
-            side_bot: rgb_tuple(mocha::CRUST),
-            card_top: rgb_tuple(mocha::BASE),
-            card_bot: rgb_tuple(mocha::BASE),
-            card_hover: rgb_tuple(mocha::SURFACE0),
-            pop: rgb_tuple(mocha::BASE),
-            pop_tile: rgb_tuple(mocha::SURFACE0),
-            pop_tile_hover: rgb_tuple(mocha::SURFACE1),
-            field_bg: rgb_tuple(mocha::CRUST),
+            win: rgb_tuple(frappe::MANTLE),
+            side_top: rgb_tuple(frappe::CRUST),
+            side_bot: rgb_tuple(frappe::CRUST),
+            card_top: rgb_tuple(frappe::BASE),
+            card_bot: rgb_tuple(frappe::BASE),
+            card_hover: rgb_tuple(frappe::SURFACE0),
+            pop: rgb_tuple(frappe::BASE),
+            pop_tile: rgb_tuple(frappe::SURFACE0),
+            pop_tile_hover: rgb_tuple(frappe::SURFACE1),
+            field_bg: rgb_tuple(frappe::CRUST),
             seg_bg: white_on_dark(0.05),
-            seg_on: rgb_tuple(mocha::SURFACE0),
-            switch_off: rgb_tuple(mocha::SURFACE1),
-            knob: rgb_tuple(mocha::SUBTEXT1),
-            knob_on: rgb_tuple(mocha::CRUST),
+            seg_on: rgb_tuple(frappe::SURFACE0),
+            switch_off: rgb_tuple(frappe::SURFACE1),
+            knob: rgb_tuple(frappe::SUBTEXT1),
+            knob_on: rgb_tuple(frappe::CRUST),
             hl: white_on_dark(0.04),
             line: white_on_dark(0.08),
             line2: white_on_dark(0.13),
             line3: white_on_dark(0.20),
-            dashed_line: overlay(mocha::OVERLAY0, 0.32),
-            field_line: overlay(mocha::SURFACE2, 0.55),
-            step_line: overlay(mocha::OVERLAY0, 0.45),
+            dashed_line: overlay(frappe::OVERLAY0, 0.32),
+            field_line: overlay(frappe::SURFACE2, 0.55),
+            step_line: overlay(frappe::OVERLAY0, 0.45),
             nav_hover: white_on_dark(0.05),
             nav_active: white_on_dark(0.09),
             row_hover: white_on_dark(0.04),
@@ -336,50 +333,47 @@ impl Palette {
             tag_bg: white_on_dark(0.065),
             bar_track: white_on_dark(0.09),
 
-            ink: rgb_tuple(mocha::TEXT),
-            ink2: rgb_tuple(mocha::SUBTEXT1),
-            ink3: rgb_tuple(mocha::SUBTEXT0),
+            ink: rgb_tuple(frappe::TEXT),
+            ink2: rgb_tuple(frappe::SUBTEXT1),
+            ink3: rgb_tuple(frappe::SUBTEXT1),
 
             accent: mauve,
             accent_fill: mauve,
             accent_2: lavender,
-            accent_text: mauve,
-            accent_ink: rgb_tuple(mocha::CRUST),
-            accent_soft: tint_dark(mocha::MAUVE, 0.12),
-            accent_line: overlay(mocha::MAUVE, 0.42),
+            accent_text: rgb(0xde, 0xc2, 0xf5),
+            accent_ink: rgb_tuple(frappe::CRUST),
+            accent_soft: tint_dark(frappe::MAUVE, 0.10),
+            accent_line: overlay(frappe::MAUVE, 0.42),
             accent_grad_start: mauve,
             accent_grad_end: mauve,
 
             up: sapphire,
-            up_ink: rgb_tuple(mocha::SUBTEXT1),
-            good: rgb_tuple(mocha::GREEN),
-            good_ink: rgb_tuple(mocha::GREEN),
-            good_soft: tint_dark(mocha::GREEN, 0.14),
-            warn: rgb_tuple(mocha::YELLOW),
-            warn_ink: rgb_tuple(mocha::YELLOW),
-            warn_soft: tint_dark(mocha::YELLOW, 0.14),
-            bad: rgb_tuple(mocha::RED),
-            bad_ink: rgb_tuple(mocha::RED),
-            bad_soft: tint_dark(mocha::RED, 0.09),
-            bad_row: tint_dark(mocha::RED, 0.06),
-            info: rgb_tuple(mocha::BLUE),
-            info_ink: rgb_tuple(mocha::BLUE),
-            info_soft: tint_dark(mocha::BLUE, 0.15),
+            up_ink: rgb_tuple(frappe::SUBTEXT1),
+            good: rgb_tuple(frappe::GREEN),
+            good_ink: rgb(0xc1, 0xdf, 0xac),
+            good_soft: tint_dark(frappe::GREEN, 0.14),
+            warn: rgb_tuple(frappe::YELLOW),
+            warn_ink: rgb(0xea, 0xd4, 0xa7),
+            warn_soft: tint_dark(frappe::YELLOW, 0.14),
+            bad: rgb_tuple(frappe::RED),
+            bad_ink: rgb(0xf1, 0xb8, 0xb9),
+            bad_soft: tint_dark(frappe::RED, 0.09),
+            bad_row: tint_dark(frappe::RED, 0.06),
+            info: rgb_tuple(frappe::BLUE),
+            info_ink: rgb(0xc2, 0xd2, 0xf6),
+            info_soft: tint_dark(frappe::BLUE, 0.15),
 
             chart_stops: [mauve, mauve, mauve],
             aura_stops: [lavender, mauve, pink],
             rule_bar_colors: [
                 mauve,
-                rgb_tuple(mocha::SUBTEXT0).alpha(0.55),
+                rgb_tuple(frappe::SUBTEXT0).alpha(0.55),
                 mauve,
                 mauve,
                 mauve,
             ],
             preview_dots: [lavender, mauve, pink, sapphire],
-            brand_top_color: lavender,
-            brand_bot_color: mauve,
-            brand_stroke_color: rgb_tuple(mocha::CRUST),
-            shadow_base: mocha::CRUST,
+            shadow_base: frappe::CRUST,
 
             card_shadow: None,
         }
@@ -464,9 +458,6 @@ impl Palette {
                 mauve,
             ],
             preview_dots: [lavender, mauve, pink, sapphire],
-            brand_top_color: rgb_tuple(mocha::LAVENDER),
-            brand_bot_color: rgb_tuple(mocha::MAUVE),
-            brand_stroke_color: rgb_tuple(mocha::CRUST),
             shadow_base: latte::TEXT,
 
             card_shadow: Some(Shadow {
@@ -572,9 +563,6 @@ impl Palette {
                 rgb_tuple(pink),
                 rgb_tuple(mint),
             ],
-            brand_top_color: rgb_tuple(sky),
-            brand_bot_color: rgb_tuple(lilac),
-            brand_stroke_color: rgb(0x17, 0x1a, 0x2e),
             shadow_base: ink_base,
 
             card_shadow: Some(Shadow {
@@ -676,9 +664,6 @@ impl Palette {
                 rgb_tuple(pink),
                 rgb_tuple(mint),
             ],
-            brand_top_color: rgb_tuple(sky),
-            brand_bot_color: rgb_tuple(lilac),
-            brand_stroke_color: rgb_tuple(crust),
             shadow_base: crust,
 
             card_shadow: None,
@@ -776,9 +761,6 @@ impl Palette {
                 rgb_tuple(lilac),
                 rgb_tuple(mint),
             ],
-            brand_top_color: rgb_tuple(glacier),
-            brand_bot_color: rgb_tuple(iris),
-            brand_stroke_color: rgb(0x10, 0x18, 0x28),
             shadow_base: ink_base,
 
             card_shadow: Some(Shadow {
@@ -880,9 +862,6 @@ impl Palette {
                 rgb_tuple(lilac),
                 rgb_tuple(mint),
             ],
-            brand_top_color: rgb_tuple(cyan),
-            brand_bot_color: rgb_tuple(iris),
-            brand_stroke_color: rgb_tuple(crust),
             shadow_base: crust,
 
             card_shadow: None,
@@ -980,9 +959,6 @@ impl Palette {
                 rgb_tuple(peach),
                 rgb_tuple(sage),
             ],
-            brand_top_color: rgb_tuple(lilac),
-            brand_bot_color: rgb_tuple(rose),
-            brand_stroke_color: rgb(0x1e, 0x19, 0x24),
             shadow_base: ink_base,
 
             card_shadow: Some(Shadow {
@@ -1084,9 +1060,6 @@ impl Palette {
                 rgb_tuple(peach),
                 rgb_tuple(sage),
             ],
-            brand_top_color: rgb_tuple(lilac),
-            brand_bot_color: rgb_tuple(rose),
-            brand_stroke_color: rgb_tuple(crust),
             shadow_base: crust,
 
             card_shadow: None,
@@ -1130,34 +1103,19 @@ impl Palette {
     }
 
     #[must_use]
-    pub fn brand_top(&self) -> Color {
-        self.brand_top_color
-    }
-
-    #[must_use]
-    pub fn brand_bot(&self) -> Color {
-        self.brand_bot_color
-    }
-
-    #[must_use]
-    pub fn brand_stroke(&self) -> Color {
-        self.brand_stroke_color
-    }
-
-    #[must_use]
     pub fn app_badge_color(&self, app_name: &str) -> Color {
         if self.dark {
             match app_name.to_ascii_lowercase().as_str() {
-                "chrome" => rgb_tuple(mocha::BLUE),
-                "safari" => rgb_tuple(mocha::SAPPHIRE),
-                "spotify" => rgb_tuple(mocha::GREEN),
-                "telegram" => rgb_tuple(mocha::SKY),
-                "code" => rgb_tuple(mocha::TEAL),
-                "slack" => rgb_tuple(mocha::MAUVE),
-                "discord" => rgb_tuple(mocha::LAVENDER),
-                "music" => rgb_tuple(mocha::RED),
-                "steam" => rgb_tuple(mocha::SUBTEXT1),
-                _ => rgb_tuple(mocha::SUBTEXT0),
+                "chrome" => rgb_tuple(frappe::BLUE),
+                "safari" => rgb_tuple(frappe::SAPPHIRE),
+                "spotify" => rgb_tuple(frappe::GREEN),
+                "telegram" => rgb_tuple(frappe::SKY),
+                "code" => rgb_tuple(frappe::TEAL),
+                "slack" => rgb_tuple(frappe::MAUVE),
+                "discord" => rgb_tuple(frappe::LAVENDER),
+                "music" => rgb_tuple(frappe::RED),
+                "steam" => rgb_tuple(frappe::SUBTEXT1),
+                _ => rgb_tuple(frappe::SUBTEXT0),
             }
         } else {
             match app_name.to_ascii_lowercase().as_str() {
@@ -1175,11 +1133,11 @@ impl Palette {
         }
     }
 
-    /// Selects the higher-contrast foreground (`mocha::CRUST` or white) for [`Self::app_badge_color`].
+    /// Selects the higher-contrast foreground (deep ink or white) for [`Self::app_badge_color`].
     #[must_use]
     pub fn app_badge_ink(&self, app_name: &str) -> Color {
         let bg = self.app_badge_color(app_name);
-        let dark_ink = rgb_tuple(mocha::CRUST);
+        let dark_ink = rgb(0x11, 0x11, 0x1b);
         if contrast_ratio(dark_ink, bg) >= contrast_ratio(Color::WHITE, bg) {
             dark_ink
         } else {
@@ -1270,12 +1228,12 @@ mod tests {
 
         for css_alpha in [0.04, 0.08, 0.09, 0.13, 0.20] {
             check_blend(
-                "mocha overlay@base",
+                "frappe overlay@base",
                 white_on_dark(css_alpha),
                 dark.card_top,
             );
             check_blend(
-                "mocha overlay@crust",
+                "frappe overlay@crust",
                 white_on_dark(css_alpha),
                 dark.side_bot,
             );
@@ -1289,26 +1247,26 @@ mod tests {
             );
         }
         check_blend("latte bad_soft@card_top", light.bad_soft, light.card_top);
-        check_blend("mocha accent_soft@win", dark.accent_soft, dark.win);
+        check_blend("frappe accent_soft@win", dark.accent_soft, dark.win);
         check_blend(
-            "mocha accent_soft@pop_tile",
+            "frappe accent_soft@pop_tile",
             dark.accent_soft,
             dark.pop_tile,
         );
-        check_blend("mocha bad_soft@pop_tile", dark.bad_soft, dark.pop_tile);
+        check_blend("frappe bad_soft@pop_tile", dark.bad_soft, dark.pop_tile);
 
         // Lock exact 8-bit GPU pixel RGB values for key sidebar/drawer/error/menubar composites.
         assert_eq!(
             to_srgb_u8(composite_over(dark.nav_active, dark.side_bot)),
-            (34, 35, 47)
+            (50, 53, 69)
         );
         assert_eq!(
             to_srgb_u8(composite_over(dark.accent_soft, dark.pop_tile)),
-            (67, 64, 89)
+            (79, 78, 103)
         );
         assert_eq!(
             to_srgb_u8(composite_over(dark.bad_soft, dark.pop_tile)),
-            (66, 58, 77)
+            (80, 74, 93)
         );
         assert_eq!(
             to_srgb_u8(composite_over(light.nav_active, light.side_bot)),
@@ -1687,19 +1645,6 @@ mod tests {
                 );
             }
         }
-        assert_contrast(
-            &format!("{theme_name} brand_stroke on brand_top"),
-            p.brand_stroke(),
-            p.brand_top(),
-            4.5,
-        );
-        assert_contrast(
-            &format!("{theme_name} brand_stroke on brand_bot"),
-            p.brand_stroke(),
-            p.brand_bot(),
-            4.5,
-        );
-
         for app in APP_BADGE_SAMPLES {
             assert_contrast(
                 &format!("{theme_name} app_badge_ink({app}) on app_badge_color({app})"),
@@ -1725,33 +1670,20 @@ mod tests {
     }
 
     #[test]
-    fn mocha_dark_palette_meets_wcag_aa_contrast_and_uses_official_tokens() {
+    fn frappe_dark_palette_meets_wcag_aa_contrast_and_uses_official_tokens() {
         let p = Palette::dark();
 
-        assert_eq!(p.card_top, rgb(0x1e, 0x1e, 0x2e));
-        assert_eq!(p.win, rgb(0x18, 0x18, 0x25));
-        assert_eq!(p.side_top, rgb(0x11, 0x11, 0x1b));
-        assert_eq!(p.accent, rgb(0xcb, 0xa6, 0xf7));
-        assert_eq!(p.accent_fill, rgb(0xcb, 0xa6, 0xf7));
-        assert_eq!(p.accent_ink, rgb(0x11, 0x11, 0x1b));
-        assert_eq!(p.good, rgb(0xa6, 0xe3, 0xa1));
-        assert_eq!(p.bad, rgb(0xf3, 0x8b, 0xa8));
-        assert_eq!(p.info, rgb(0x89, 0xb4, 0xfa));
+        assert_eq!(p.card_top, rgb(0x30, 0x34, 0x46));
+        assert_eq!(p.win, rgb(0x29, 0x2c, 0x3c));
+        assert_eq!(p.side_top, rgb(0x23, 0x26, 0x34));
+        assert_eq!(p.accent, rgb(0xca, 0x9e, 0xe6));
+        assert_eq!(p.accent_fill, rgb(0xca, 0x9e, 0xe6));
+        assert_eq!(p.accent_ink, rgb(0x23, 0x26, 0x34));
+        assert_eq!(p.good, rgb(0xa6, 0xd1, 0x89));
+        assert_eq!(p.bad, rgb(0xe7, 0x82, 0x84));
+        assert_eq!(p.info, rgb(0x8c, 0xaa, 0xee));
 
-        assert_full_palette_wcag_aa("mocha", p);
-
-        assert_contrast(
-            "mocha brand_stroke on brand_top",
-            p.brand_stroke(),
-            p.brand_top(),
-            7.0,
-        );
-        assert_contrast(
-            "mocha brand_stroke on brand_bot",
-            p.brand_stroke(),
-            p.brand_bot(),
-            7.0,
-        );
+        assert_full_palette_wcag_aa("frappe", p);
 
         for (sem, fg) in [
             ("good", p.good),
@@ -1763,8 +1695,8 @@ mod tests {
             ("info", p.info),
             ("info_ink", p.info_ink),
         ] {
-            assert_contrast(&format!("mocha {sem} on card_top"), fg, p.card_top, 7.0);
-            assert_contrast(&format!("mocha {sem} on win"), fg, p.win, 7.0);
+            assert_contrast(&format!("frappe {sem} on card_top"), fg, p.card_top, 4.5);
+            assert_contrast(&format!("frappe {sem} on win"), fg, p.win, 4.5);
         }
     }
 

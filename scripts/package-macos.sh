@@ -211,12 +211,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Rendering macOS app icon (AppIcon.icns)..."
+echo "==> Preparing macOS app icon (AppIcon.icns)..."
+ICON_SOURCE_PNG="$ROOT_DIR/docs/screenshots/app-icon.png"
 MASTER_PNG="$WORK_TMP/icon-1024.png"
 ICONSET_DIR="$WORK_TMP/AppIcon.iconset"
 ICNS_PATH="$WORK_TMP/AppIcon.icns"
 mkdir -p "$ICONSET_DIR"
-swift "$ROOT_DIR/scripts/render-icon.swift" "$MASTER_PNG"
+if [[ -f "$ICON_SOURCE_PNG" ]]; then
+  cp "$ICON_SOURCE_PNG" "$MASTER_PNG"
+else
+  swift "$ROOT_DIR/scripts/render-icon.swift" "$MASTER_PNG"
+fi
 
 for spec in \
   "16 icon_16x16.png" \

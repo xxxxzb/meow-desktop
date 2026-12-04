@@ -1514,6 +1514,8 @@ mod tests {
             "oversized hosts value must be rejected"
         );
         for bad_listen in [
+            "127.0.0.53:1053",
+            "127.0.0.2:7874",
             "localhost:5353",
             "::1:5353",
             "[127.0.0.1]:5353",

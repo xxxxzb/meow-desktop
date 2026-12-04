@@ -11,7 +11,7 @@
 //! - Unverified caller-submitted core archives are rejected fail-closed so an unprivileged caller
 //!   can never achieve arbitrary code execution as `root`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -170,20 +170,24 @@ pub fn is_loopback_bind(addr: &str) -> bool {
     matches!(addr, "127.0.0.1" | "::1" | "localhost")
 }
 
-/// Validates that `dns.listen` is a strict loopback [`SocketAddr`] on an unprivileged port
-/// (`>= 1024`).
+/// Validates that `dns.listen` is a strict local loopback [`SocketAddr`] (`127.0.0.1` or `::1`)
+/// on an unprivileged port (`>= 1024`).
+///
+/// Other `127.0.0.0/8` addresses (such as `127.0.0.53` or `127.0.0.2`) are rejected because macOS
+/// `lo0` only binds `127.0.0.1` and `::1` by default, causing cold-start bind failures (`EADDRNOTAVAIL`).
 ///
 /// # Errors
-/// Returns a human-readable diagnostic when `raw` does not parse as a [`SocketAddr`], binds to a
-/// non-loopback address, or uses a privileged port `< 1024`.
+/// Returns a human-readable diagnostic when `raw` does not parse as a [`SocketAddr`], binds to an
+/// address other than `127.0.0.1` / `::1`, or uses a privileged port `< 1024`.
 pub fn validate_dns_listen(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     let addr: SocketAddr = trimmed
         .parse()
         .map_err(|_| format!("invalid dns.listen socket address '{trimmed}'"))?;
-    if !addr.ip().is_loopback() {
+    if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) && addr.ip() != IpAddr::V6(Ipv6Addr::LOCALHOST)
+    {
         return Err(format!(
-            "non-loopback dns.listen '{trimmed}' is forbidden under privileged helper"
+            "dns.listen '{trimmed}' must bind to 127.0.0.1 or ::1 under privileged helper"
         ));
     }
     if addr.port() < 1024 {
@@ -375,6 +379,8 @@ mod tests {
         assert!(validate_dns_listen(" 127.0.0.1:1024 ").is_ok());
 
         for rejected in [
+            "127.0.0.53:1053",
+            "127.0.0.2:7874",
             "localhost:5353",
             "::1:5353",
             "[127.0.0.1]:5353",

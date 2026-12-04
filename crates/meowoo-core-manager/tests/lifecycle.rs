@@ -743,7 +743,8 @@ rules:
             ControlEndpoint::Unix(dirs.control_sock.clone()),
             Some(secret),
         );
-        health_check(&client, mixed_port.get(), Duration::from_secs(5))
+        // Allow headroom for `meow` to download `Country.mmdb` (~7.6 MiB) for the GEOIP rules.
+        health_check(&client, mixed_port.get(), Duration::from_secs(20))
             .await
             .unwrap();
 
@@ -800,5 +801,119 @@ rules:
         std::fs::write(&upgraded, b"upgraded").unwrap();
         store.commit_version("0.30.1", "abc").unwrap();
         assert_eq!(store.resolve_binary().unwrap(), upgraded);
+    }
+
+    #[tokio::test]
+    async fn non_localhost_loopback_dns_listen_cold_starts_cleanly_on_real_meow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping non-localhost loopback dns.listen test: no meow binary installed");
+            return;
+        };
+
+        let secret = ensure_secret_file(&dirs).unwrap();
+
+        // Case A: 127.0.0.53:1053 + dangling proxy-server-nameserver must be stripped/pruned so
+        // real `meow` cold-starts cleanly on macOS (no `os error 49`) and resolves DNS.
+        let mixed_port_a = free_port();
+        let sub_53 = r#"
+hosts:
+  local-check.example.test: 198.51.100.88
+dns:
+  enable: true
+  use-hosts: true
+  listen: 127.0.0.53:1053
+  proxy-server-nameserver:
+    - udp://127.0.0.53:1053
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let settings_a = AppSettings {
+            mixed_port: mixed_port_a,
+            ..AppSettings::default()
+        };
+        let yaml_a =
+            build_runtime_config(&settings_a, OutboundMode::Rule, false, Some(sub_53)).unwrap();
+        let parsed_a: serde_json::Value = serde_saphyr::from_str(&yaml_a).unwrap();
+        assert!(parsed_a["dns"].get("listen").is_none());
+        assert!(parsed_a["dns"].get("proxy-server-nameserver").is_none());
+
+        atomic_write_private(&dirs.config_yaml, yaml_a.as_bytes()).unwrap();
+        let check_log_a = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+        assert!(!check_log_a.contains("unknown keys in dns"));
+
+        let mut core_a = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client_a = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret.clone()),
+        );
+        health_check(&client_a, mixed_port_a.get(), Duration::from_secs(5))
+            .await
+            .expect("meow cold-start must succeed after stripping 127.0.0.53:1053");
+        let host_ans = client_a
+            .dns_query("local-check.example.test")
+            .await
+            .unwrap();
+        assert!(
+            host_ans
+                .answer
+                .as_deref()
+                .is_some_and(|a| a.contains("198.51.100.88")),
+            "expected hosts record 198.51.100.88, got {host_ans:?}"
+        );
+        let live_ans = client_a.dns_query("example.com").await.unwrap();
+        assert!(live_ans.answer.is_some());
+        core_a.stop_gracefully().await;
+
+        // Case B: 127.0.0.2:7874 where pruning empties `nameserver` falls back to built-in
+        // domestic-first DNS and cold-starts cleanly on real `meow`.
+        let mixed_port_b = free_port();
+        let sub_2 = r#"
+dns:
+  enable: true
+  listen: 127.0.0.2:7874
+  proxy-server-nameserver:
+    - udp://127.0.0.2:7874
+  nameserver:
+    - udp://127.0.0.2:7874
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let settings_b = AppSettings {
+            mixed_port: mixed_port_b,
+            ..AppSettings::default()
+        };
+        let yaml_b =
+            build_runtime_config(&settings_b, OutboundMode::Rule, false, Some(sub_2)).unwrap();
+        let parsed_b: serde_json::Value = serde_saphyr::from_str(&yaml_b).unwrap();
+        assert!(parsed_b["dns"].get("listen").is_none());
+        assert!(parsed_b["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(
+            parsed_b["dns"]["nameserver"],
+            serde_json::json!([meowoo_model::DEFAULT_DNS_UPSTREAM])
+        );
+
+        atomic_write_private(&dirs.config_yaml, yaml_b.as_bytes()).unwrap();
+        let _ = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+
+        let mut core_b = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client_b = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        health_check(&client_b, mixed_port_b.get(), Duration::from_secs(5))
+            .await
+            .expect("meow cold-start must succeed after fallback from 127.0.0.2:7874");
+        let ans_b = client_b.dns_query("example.com").await.unwrap();
+        assert!(ans_b.answer.is_some());
+        core_b.stop_gracefully().await;
     }
 }

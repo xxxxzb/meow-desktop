@@ -1183,6 +1183,60 @@ rules:
     }
 
     #[test]
+    fn non_localhost_ipv4_loopback_dns_listen_is_stripped_and_prunes_loopback_refs() {
+        let settings = AppSettings::default();
+
+        // macOS `lo0` only binds 127.0.0.1/::1 by default; 127.0.0.53:1053 must be stripped
+        // along with dangling loopback references targeting its port.
+        let sub_53 = r#"
+dns:
+  enable: true
+  listen: 127.0.0.53:1053
+  proxy-server-nameserver:
+    - udp://127.0.0.53:1053
+    - udp://127.0.0.1:1053
+  nameserver:
+    - https://doh.pub/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let yaml_53 =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_53)).unwrap();
+        let parsed_53: Value = serde_saphyr::from_str(&yaml_53).unwrap();
+        assert!(parsed_53["dns"].get("listen").is_none());
+        assert!(parsed_53["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(
+            parsed_53["dns"]["nameserver"],
+            json!(["https://doh.pub/dns-query"])
+        );
+
+        // When pruning non-localhost loopback refs empties `nameserver`, fall back to built-in DNS.
+        let sub_2 = r#"
+dns:
+  enable: true
+  listen: 127.0.0.2:7874
+  proxy-server-nameserver:
+    - udp://127.0.0.2:7874
+  nameserver:
+    - udp://127.0.0.2:7874
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let yaml_2 =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_2)).unwrap();
+        let parsed_2: Value = serde_saphyr::from_str(&yaml_2).unwrap();
+        assert!(parsed_2["dns"].get("listen").is_none());
+        assert!(parsed_2["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(parsed_2["dns"]["nameserver"], json!([DEFAULT_DNS_UPSTREAM]));
+        assert_eq!(
+            parsed_2["dns"]["default-nameserver"],
+            json!(["223.5.5.5", "119.29.29.29"])
+        );
+    }
+
+    #[test]
     fn parses_subscription_userinfo_header() {
         let info =
             parse_subscription_userinfo("upload=100; download=250; total=1000; expire=1800000000");

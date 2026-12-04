@@ -12,6 +12,10 @@ pub const MAX_APP_LOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const APP_LOG_FILE_NAME: &str = "meowoo.log";
 pub const APP_LOG_BACKUP_NAME: &str = "meowoo.log.1";
 
+/// Darwin `O_NOFOLLOW` flag (`<sys/fcntl.h>`) so `open(2)` atomically refuses symlinks (`ELOOP`).
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+
 /// Synchronous bounded rotating writer used by `tracing_subscriber`.
 ///
 /// The internal `std::sync::Mutex` is held only during short synchronous file writes and never
@@ -56,12 +60,14 @@ impl RotatingFileState {
     fn rotate(&mut self) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let _ = f.flush();
+            // Enforce `0600` on the open fd before closing/renaming so we never invoke
+            // path-based `set_permissions` on `backup_path` after rename (eliminating symlink TOCTOU).
+            enforce_private_mode_fd(&f)?;
         }
         refuse_symlink(&self.path)?;
         refuse_symlink(&self.backup_path)?;
-        if self.path.exists() {
+        if fs::symlink_metadata(&self.path).is_ok() {
             fs::rename(&self.path, &self.backup_path)?;
-            enforce_private_mode(&self.backup_path)?;
         }
         let file = open_private_fresh(&self.path)?;
         self.file = Some(file);
@@ -154,9 +160,11 @@ fn open_private_append(path: &Path) -> io::Result<(File, u64)> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(O_NOFOLLOW);
     }
     let file = opts.open(path)?;
-    enforce_private_mode(path)?;
+    enforce_private_mode_fd(&file)?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     Ok((file, size))
 }
@@ -169,20 +177,22 @@ fn open_private_fresh(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(O_NOFOLLOW);
     }
     let file = opts.open(path)?;
-    enforce_private_mode(path)?;
+    enforce_private_mode_fd(&file)?;
     Ok(file)
 }
 
 #[cfg(unix)]
-fn enforce_private_mode(path: &Path) -> io::Result<()> {
+fn enforce_private_mode_fd(file: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn enforce_private_mode(_path: &Path) -> io::Result<()> {
+fn enforce_private_mode_fd(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
@@ -316,5 +326,90 @@ mod tests {
             "external symlink target permissions must remain 0o644"
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "external-data");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn o_nofollow_and_fd_permissions_resist_symlink_open_and_concurrent_swap_race() {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let logs_dir = tmp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let target = tmp.path().join("external-race-target.txt");
+        fs::write(&target, b"external-untouched").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 1. Direct proof that `O_NOFOLLOW` makes the kernel itself reject symlinks (`ELOOP`)
+        //    even without the pre-check `refuse_symlink`.
+        let direct_link = tmp.path().join("direct-link.log");
+        std::os::unix::fs::symlink(&target, &direct_link).unwrap();
+        let err = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&direct_link)
+            .expect_err("O_NOFOLLOW must reject symlink at kernel open(2)");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(62), // ELOOP on macOS
+            "expected macOS ELOOP (62), got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "external-untouched");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // 2. Concurrent rename-swap TOCTOU race against open_private_append, open_private_fresh,
+        //    and RotatingLogWriter::rotate: external target must never be written, truncated, or chmod'd.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_attacker = Arc::clone(&stop);
+        let race_logs_dir = logs_dir.clone();
+        let race_target = target.clone();
+
+        let attacker = std::thread::spawn(move || {
+            let active = race_logs_dir.join(APP_LOG_FILE_NAME);
+            let backup = race_logs_dir.join(APP_LOG_BACKUP_NAME);
+            let tmp_link_a = race_logs_dir.join(".race-link-a");
+            let tmp_link_b = race_logs_dir.join(".race-link-b");
+            while !stop_attacker.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&tmp_link_a);
+                if std::os::unix::fs::symlink(&race_target, &tmp_link_a).is_ok() {
+                    let _ = fs::rename(&tmp_link_a, &active);
+                }
+                let _ = fs::remove_file(&tmp_link_b);
+                if std::os::unix::fs::symlink(&race_target, &tmp_link_b).is_ok() {
+                    let _ = fs::rename(&tmp_link_b, &backup);
+                }
+            }
+        });
+
+        for i in 0..400u32 {
+            if let Ok(writer) = RotatingLogWriter::with_max_bytes(&logs_dir, 32) {
+                let mut w = writer.make_writer();
+                let line = format!("race-entry-{i:04}-0123456789abcdef\n");
+                let _ = w.write_all(line.as_bytes());
+                let _ = w.write_all(line.as_bytes());
+                let _ = w.flush();
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        attacker.join().expect("join race attacker thread");
+
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "external-untouched",
+            "symlink race must never append to or truncate external target"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "symlink race must never chmod external target to 0600"
+        );
     }
 }

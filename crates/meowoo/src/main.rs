@@ -9,6 +9,7 @@ compile_error!(
 mod backend;
 mod error_format;
 mod helper_bridge;
+mod traffic_accounting;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

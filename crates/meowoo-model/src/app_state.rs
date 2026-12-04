@@ -15,6 +15,7 @@ use crate::settings::{
     AppSettings, HelperServiceState, SubscriptionKind, SubscriptionMeta, SystemProxyState,
     SystemProxyTakeoverPrompt, TunStatus,
 };
+use crate::traffic_ledger::{SubscriptionUsageConfig, TrafficAccountingSummary};
 use crate::types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
     Port, ProxySort, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,
@@ -170,6 +171,14 @@ pub enum UiCommand {
     SwitchSubscription(String),
     RefreshSubscription(String),
     DeleteSubscription(String),
+    ConfigureSubscriptionUsage {
+        subscription_id: String,
+        config: SubscriptionUsageConfig,
+    },
+    CalibrateSubscriptionUsage {
+        subscription_id: String,
+        used_bytes: u64,
+    },
     RetryCore,
     OpenLogFolder,
     RevealConfigFile,
@@ -190,6 +199,7 @@ pub enum BackendEvent {
         dns_stats: Option<DnsCacheStats>,
     },
     Traffic(TrafficSample),
+    TrafficAccounting(Box<TrafficAccountingSummary>),
     ProcessMemory(ProcessMemorySnapshot),
     Statistics(StatisticsSnapshot),
     Proxies(ProxiesSnapshot),
@@ -251,6 +261,7 @@ pub struct AppState {
     pub down_history: VecDeque<u64>,
     pub up_history: VecDeque<u64>,
     pub traffic_window: TrafficWindow,
+    pub traffic_accounting: TrafficAccountingSummary,
     pub client_memory_bytes: Option<u64>,
     pub core_memory_bytes: Option<u64>,
     pub memory_peak_bytes: u64,
@@ -332,6 +343,7 @@ impl Default for AppState {
             down_history: VecDeque::from(vec![0; 60]),
             up_history: VecDeque::from(vec![0; 60]),
             traffic_window: TrafficWindow::Seconds60,
+            traffic_accounting: TrafficAccountingSummary::default(),
             client_memory_bytes: None,
             core_memory_bytes: None,
             memory_peak_bytes: 0,
@@ -419,6 +431,9 @@ impl AppState {
                 }
                 self.down_history.push_back(sample.down);
                 self.up_history.push_back(sample.up);
+            }
+            BackendEvent::TrafficAccounting(summary) => {
+                self.traffic_accounting = *summary;
             }
             BackendEvent::ProcessMemory(mem) => {
                 self.client_memory_bytes = mem.client_bytes;
@@ -2005,5 +2020,31 @@ mod tests {
 
         assert!(!state.connections.connections.is_empty());
         assert!(!state.logs.is_empty());
+    }
+
+    #[test]
+    fn traffic_accounting_event_updates_state_and_survives_transient_buffer_release() {
+        use crate::traffic_ledger::{TrafficAccountingSummary, TrafficSplitBytes};
+
+        let mut state = AppState::default();
+        let summary = TrafficAccountingSummary {
+            as_of_unix: 1_796_390_400,
+            today: TrafficSplitBytes {
+                proxy_up: 1_024,
+                proxy_down: 4_096,
+                direct_up: 512,
+                direct_down: 2_048,
+            },
+            hourly_bucket_count: 3,
+            ..TrafficAccountingSummary::default()
+        };
+        state.apply_event(BackendEvent::TrafficAccounting(Box::new(summary.clone())));
+        assert_eq!(state.traffic_accounting, summary);
+
+        state.release_transient_buffers();
+        assert_eq!(
+            state.traffic_accounting, summary,
+            "persisted traffic accounting summary must survive window close/reopen"
+        );
     }
 }

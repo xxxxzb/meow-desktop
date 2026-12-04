@@ -12,6 +12,7 @@ use crate::error_format::{
     format_sysproxy_error, format_text_error,
 };
 use crate::helper_bridge::{HelperAsyncMsg, HelperBridge, HelperOpError};
+use crate::traffic_accounting::{ACCOUNTING_RPC_TIMEOUT, TrafficAccountingRuntime};
 use meowoo_core_client::{ControlEndpoint, CoreClient, StreamHandle};
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private, atomic_write_public};
 use meowoo_core_manager::process::{
@@ -23,7 +24,7 @@ use meowoo_core_manager::{
     build_runtime_config_with_overlay, extract_base_rules, normalize_profile_content,
     resolve_runtime_rules,
 };
-use meowoo_model::format::redact_subscription_url;
+use meowoo_model::format::{format_unix_date_utc, redact_subscription_url};
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
     AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
@@ -43,7 +44,7 @@ use meowoo_platform::helper::{
     HelperClientError, HelperEndpointPolicy, HelperServiceInstaller, MacHelperInstaller,
 };
 use meowoo_platform::{
-    CredentialStore as _, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
+    CredentialStore, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
     ProcessMemorySample, SystemProxyBackend, SystemProxyError, SystemProxyPolicy,
     SystemProxyService, current_process_memory_bytes, lookup_exit_ip, open_directory,
     open_external_url, reveal_in_file_manager, sample_process_memory as sample_os_process_memory,
@@ -60,8 +61,25 @@ const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const SYSPROXY_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const HELPER_SUPERVISE_INTERVAL: Duration = Duration::from_secs(2);
 const CHILD_SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
+/// Low-frequency background `/connections` poll interval kept active even in `StreamProfile::Hibernate`.
+const ACCOUNTING_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Periodic atomic flush interval for `traffic_ledger.json` when dirty.
+const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const APP_UPDATE_INITIAL_CHECK_DELAY: Duration = Duration::from_secs(10);
 const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+
+#[derive(Clone, Copy, Debug)]
+struct BackendIntervals {
+    accounting_poll: Duration,
+    accounting_flush: Duration,
+}
+
+impl BackendIntervals {
+    const PRODUCTION: Self = Self {
+        accounting_poll: ACCOUNTING_POLL_INTERVAL,
+        accounting_flush: ACCOUNTING_FLUSH_INTERVAL,
+    };
+}
 
 struct StagedAppRelease {
     version: String,
@@ -543,6 +561,36 @@ async fn run_backend_with_services<
     H: HelperServiceInstaller + 'static,
 >(
     dirs: AppDirs,
+    settings: AppSettings,
+    allow_auto_app_update: bool,
+    cmd_rx: mpsc::Receiver<UiCommand>,
+    ev_tx: mpsc::SyncSender<BackendEvent>,
+    waker: SharedWaker,
+    sysproxy: Arc<SystemProxyService<B>>,
+    helper: HelperBridge<H>,
+) {
+    run_backend_with_deps(
+        dirs,
+        settings,
+        allow_auto_app_update,
+        cmd_rx,
+        ev_tx,
+        waker,
+        sysproxy,
+        helper,
+        PlatformKeychain,
+        BackendIntervals::PRODUCTION,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_backend_with_deps<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+    K: CredentialStore + 'static,
+>(
+    dirs: AppDirs,
     mut settings: AppSettings,
     allow_auto_app_update: bool,
     cmd_rx: mpsc::Receiver<UiCommand>,
@@ -550,6 +598,8 @@ async fn run_backend_with_services<
     waker: SharedWaker,
     sysproxy: Arc<SystemProxyService<B>>,
     mut helper: HelperBridge<H>,
+    keychain: K,
+    intervals: BackendIntervals,
 ) {
     let emit = Arc::new(Emitter { tx: ev_tx, waker });
     emit.send(BackendEvent::ConfigPath(
@@ -558,7 +608,8 @@ async fn run_backend_with_services<
 
     let bundled = detect_bundled_core();
     let store = CoreStore::new(dirs.clone(), bundled);
-    let keychain = PlatformKeychain;
+    let mut accounting =
+        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
 
     // Probe helper daemon first (isolated dev/headless/test runs skip production socket cleanly)
     // so an already-running helper-managed `meow` holding `settings.mixed_port` (e.g. after GUI
@@ -672,11 +723,13 @@ async fn run_backend_with_services<
         &mut helper,
         &mut client,
         &mut streams,
+        &mut accounting,
         &mut backoff_deadline,
         &internal_tx,
     )
     .await;
     if streams.is_main_visible() {
+        emit_traffic_accounting(&mut accounting, true, false, &settings, &emit);
         sample_and_emit_memory(
             machine.status.is_running(),
             active_core_pid(managed_core.as_ref(), &helper),
@@ -691,6 +744,8 @@ async fn run_backend_with_services<
     let mut sysproxy_ticker = delayed_interval(SYSPROXY_POLL_INTERVAL);
     let mut helper_supervise_ticker = delayed_interval(HELPER_SUPERVISE_INTERVAL);
     let mut child_supervise_ticker = delayed_interval(CHILD_SUPERVISE_INTERVAL);
+    let mut accounting_poll_ticker = delayed_interval(intervals.accounting_poll);
+    let mut accounting_flush_ticker = delayed_interval(intervals.accounting_flush);
 
     loop {
         tokio::select! {
@@ -727,6 +782,7 @@ async fn run_backend_with_services<
                             &mut helper,
                             &mut client,
                             &mut streams,
+                            &mut accounting,
                             &mut delay_cancel,
                             &mut backoff_deadline,
                             &internal_tx,
@@ -758,6 +814,7 @@ async fn run_backend_with_services<
                         &mut helper,
                         &mut client,
                         &mut streams,
+                        &mut accounting,
                         &mut delay_cancel,
                         &mut backoff_deadline,
                         &internal_tx,
@@ -825,6 +882,7 @@ async fn run_backend_with_services<
                         &mut helper,
                         &mut client,
                         &mut streams,
+                        &mut accounting,
                         &mut delay_cancel,
                         &mut backoff_deadline,
                         &internal_tx,
@@ -851,6 +909,7 @@ async fn run_backend_with_services<
                     &mut helper,
                     &mut client,
                     &mut streams,
+                    &mut accounting,
                     &mut backoff_deadline,
                     &internal_tx,
                 )
@@ -878,6 +937,7 @@ async fn run_backend_with_services<
                     &mut helper,
                     &mut client,
                     &mut streams,
+                    &mut accounting,
                     &mut backoff_deadline,
                     &internal_tx,
                     &emit,
@@ -896,6 +956,8 @@ async fn run_backend_with_services<
             }
             _ = helper_supervise_ticker.tick(), if machine.status.is_under_helper() && !helper.op_in_flight => {
                 if let Some(exit_reason) = supervise_helper_core(&mut helper, &emit).await {
+                    let _ = accounting.flush_if_dirty(unix_now());
+                    accounting.reset_core_cursor();
                     let fx = machine.step(CoreEvent::ProcessExited {
                         code: None,
                         reason: exit_reason,
@@ -914,6 +976,7 @@ async fn run_backend_with_services<
                         &mut helper,
                         &mut client,
                         &mut streams,
+                        &mut accounting,
                         &mut backoff_deadline,
                         &internal_tx,
                     )
@@ -951,6 +1014,7 @@ async fn run_backend_with_services<
                     &mut helper,
                     &mut client,
                     &mut streams,
+                    &mut accounting,
                     &mut backoff_deadline,
                     &internal_tx,
                     &emit,
@@ -968,6 +1032,30 @@ async fn run_backend_with_services<
                 if let Some(c) = client.as_ref() {
                     refresh_snapshots(c, &emit).await;
                 }
+            }
+            _ = accounting_poll_ticker.tick(), if machine.status.is_running() => {
+                if let Some(c) = client.as_ref() {
+                    let now = unix_now();
+                    let _ = accounting
+                        .sample_from_client(
+                            c,
+                            mode,
+                            settings.active_subscription_id.as_deref(),
+                            now,
+                            ACCOUNTING_RPC_TIMEOUT,
+                        )
+                        .await;
+                    emit_traffic_accounting(
+                        &mut accounting,
+                        streams.is_main_visible(),
+                        false,
+                        &settings,
+                        &emit,
+                    );
+                }
+            }
+            _ = accounting_flush_ticker.tick(), if accounting.is_dirty() => {
+                let _ = accounting.flush_if_dirty(unix_now());
             }
             _ = sysproxy_ticker.tick(), if machine.status.is_running() => {
                 if async_cmd_rx.is_empty() {
@@ -990,6 +1078,7 @@ async fn run_backend_with_services<
                     &mut helper,
                     &mut client,
                     &mut streams,
+                    &mut accounting,
                     &mut backoff_deadline,
                     &internal_tx,
                 ).await;
@@ -1017,6 +1106,7 @@ async fn run_backend_with_services<
                     &mut helper,
                     &mut client,
                     &mut streams,
+                    &mut accounting,
                     &mut backoff_deadline,
                     &internal_tx,
                     &emit,
@@ -1047,6 +1137,7 @@ async fn run_backend_with_services<
                     &mut helper,
                     &mut client,
                     &mut streams,
+                    &mut accounting,
                     &mut delay_cancel,
                     &mut backoff_deadline,
                     &internal_tx,
@@ -1063,14 +1154,18 @@ async fn run_backend_with_services<
     }
 
     if !already_torn_down {
-        // Strict §7.3 teardown order: restore system proxy -> drop streams -> stop core (user or helper) -> exit.
+        // Strict §7.3 teardown order: sample & flush traffic ledger -> restore system proxy -> drop streams -> stop core -> exit.
         teardown_core_and_proxy(
             &mut sysproxy_coord,
+            &settings,
             active_port,
+            mode,
             &mut machine,
             &mut managed_core,
             &mut helper,
+            client.as_ref(),
             &mut streams,
+            &mut accounting,
             &mut delay_cancel,
         )
         .await;
@@ -1110,6 +1205,7 @@ async fn reap_exited_user_core<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -1121,6 +1217,8 @@ async fn reap_exited_user_core<H: HelperServiceInstaller + 'static>(
         return false;
     };
     *managed_core = None;
+    let _ = accounting.flush_if_dirty(unix_now());
+    accounting.reset_core_cursor();
     let fx = machine.step(CoreEvent::ProcessExited {
         code: exit.code(),
         reason: format!("核心进程意外退出 ({exit})"),
@@ -1139,6 +1237,7 @@ async fn reap_exited_user_core<H: HelperServiceInstaller + 'static>(
         helper,
         client,
         streams,
+        accounting,
         backoff_deadline,
         internal_tx,
     )
@@ -1146,19 +1245,32 @@ async fn reap_exited_user_core<H: HelperServiceInstaller + 'static>(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn teardown_core_and_proxy<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
 >(
     sysproxy_coord: &mut SysproxyCoordinator<B>,
+    settings: &AppSettings,
     active_port: Port,
+    mode: OutboundMode,
     machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
+    client: Option<&CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     delay_cancel: &mut Option<CancellationToken>,
 ) {
     info!("shutting down Meowoo backend");
+    accounting
+        .finalize_before_core_stop(
+            client,
+            mode,
+            settings.active_subscription_id.as_deref(),
+            unix_now(),
+        )
+        .await;
     if let Some(cancel) = delay_cancel.take() {
         cancel.cancel();
     }
@@ -1200,6 +1312,7 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
 ) {
@@ -1272,6 +1385,14 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                     Some(tokio::time::Instant::now() + Duration::from_secs(wait_secs));
             }
             CoreEffect::StopCore => {
+                accounting
+                    .finalize_before_core_stop(
+                        client.as_ref(),
+                        mode,
+                        settings.active_subscription_id.as_deref(),
+                        unix_now(),
+                    )
+                    .await;
                 if let Some(mut core) = managed_core.take() {
                     core.stop_gracefully().await;
                 }
@@ -1331,6 +1452,7 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     internal_tx,
                 )
                 .await;
@@ -1623,13 +1745,14 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
-    _mode: OutboundMode,
+    mode: OutboundMode,
     target_version: &str,
     emit: &Arc<Emitter>,
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
 ) {
     if helper.should_supervise_under_helper() {
@@ -1732,6 +1855,14 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     }
 
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
+    accounting
+        .finalize_before_core_stop(
+            client.as_ref(),
+            mode,
+            settings.active_subscription_id.as_deref(),
+            unix_now(),
+        )
+        .await;
     streams.disconnect();
     if let Some(mut old) = managed_core.take() {
         old.stop_gracefully().await;
@@ -1784,12 +1915,16 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstaller + 'static>(
+async fn handle_command<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+    K: CredentialStore + 'static,
+>(
     cmd: UiCommand,
     dirs: &AppDirs,
     store: &CoreStore,
     sysproxy_coord: &mut SysproxyCoordinator<B>,
-    keychain: &PlatformKeychain,
+    keychain: &K,
     settings: &mut AppSettings,
     active_port: &mut Port,
     mode: &mut OutboundMode,
@@ -1799,6 +1934,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     delay_cancel: &mut Option<CancellationToken>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -1840,6 +1976,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
                 emit,
@@ -1859,6 +1996,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
                 emit,
@@ -2135,6 +2273,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 streams,
+                accounting,
                 emit,
             )
             .await
@@ -2287,6 +2426,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 streams,
+                accounting,
                 delay_cancel,
                 backoff_deadline,
                 internal_tx,
@@ -2315,6 +2455,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     helper,
                     client,
                     streams,
+                    accounting,
                     delay_cancel,
                     backoff_deadline,
                     internal_tx,
@@ -2374,6 +2515,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
             )
@@ -2512,7 +2654,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 node_count: res.node_count,
                 used_bytes: res.userinfo.used_bytes,
                 total_bytes: res.userinfo.total_bytes,
-                expire_date: None,
+                expire_date: res.userinfo.expire_unix.and_then(format_unix_date_utc),
                 updated_label: Some("刚刚更新".into()),
             };
             commit_new_subscription(
@@ -2530,6 +2672,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 emit,
             )
             .await;
+            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
         }
         UiCommand::AddLocalProfile { name, path } => {
             let src = resolve_local_source_path(&path);
@@ -2663,6 +2806,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 emit,
             )
             .await;
+            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
         }
         UiCommand::AddProxyLinks { name, content } => {
             let (normalized, node_count) = match normalize_profile_content(&content) {
@@ -2743,8 +2887,22 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 emit,
             )
             .await;
+            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
         }
         UiCommand::SwitchSubscription(id) => {
+            if machine.status.is_running()
+                && let Some(c) = client.as_ref()
+            {
+                let _ = accounting
+                    .sample_from_client(
+                        c,
+                        *mode,
+                        settings.active_subscription_id.as_deref(),
+                        unix_now(),
+                        ACCOUNTING_RPC_TIMEOUT,
+                    )
+                    .await;
+            }
             let prev_active = settings.active_subscription_id.clone();
             if let Ok(yaml) = std::fs::read_to_string(dirs.profile_path(&id))
                 && let Err(err) = validate_candidate_profile(
@@ -2788,6 +2946,13 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                     settings.subscriptions.clone(),
                     settings.active_subscription_id.clone(),
                 ));
+                emit_traffic_accounting(
+                    accounting,
+                    streams.is_main_visible(),
+                    false,
+                    settings,
+                    emit,
+                );
                 emit.toast(ToastLevel::Success, "已切换订阅", None);
             } else {
                 settings.active_subscription_id = prev_active.clone();
@@ -2875,12 +3040,20 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                         sub.node_count = res.node_count;
                         sub.used_bytes = res.userinfo.used_bytes;
                         sub.total_bytes = res.userinfo.total_bytes;
+                        sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
                         sub.updated_label = Some("刚刚更新".into());
                     }
                     emit.send(BackendEvent::Subscriptions(
                         settings.subscriptions.clone(),
                         settings.active_subscription_id.clone(),
                     ));
+                    emit_traffic_accounting(
+                        accounting,
+                        streams.is_main_visible(),
+                        false,
+                        settings,
+                        emit,
+                    );
                     if apply_settings_change(
                         dirs,
                         store,
@@ -2905,6 +3078,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             settings.subscriptions.retain(|s| s.id != id);
             settings.rule_overlays.remove(&id);
+            accounting.remove_subscription(&id, unix_now());
             let _ = std::fs::remove_file(dirs.profile_path(&id));
             let _ = std::fs::remove_file(dirs.profile_source_path(&id));
             let _ = keychain.delete(&format!("subscription:{id}"));
@@ -2916,6 +3090,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 settings.subscriptions.clone(),
                 settings.active_subscription_id.clone(),
             ));
+            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
             if was_active {
                 if apply_settings_change(
                     dirs,
@@ -2938,6 +3113,45 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 emit.toast(ToastLevel::Success, "已删除订阅", None);
             }
         }
+        UiCommand::ConfigureSubscriptionUsage {
+            subscription_id,
+            config,
+        } => {
+            let sub_id = subscription_id.trim();
+            if sub_id.is_empty() {
+                emit.toast(ToastLevel::Error, "无效的订阅标识", None);
+                return;
+            }
+            accounting.configure_subscription(sub_id, config, unix_now());
+            emit_traffic_accounting(accounting, true, true, settings, emit);
+        }
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id,
+            used_bytes,
+        } => {
+            let sub_id = subscription_id.trim();
+            if sub_id.is_empty() {
+                emit.toast(ToastLevel::Error, "无效的订阅标识", None);
+                return;
+            }
+            // Drain any pending /connections delta before anchoring calibration so traffic that
+            // occurred prior to calibration is never attributed to `delta_since_calibration_bytes`.
+            if machine.status.is_running()
+                && let Some(c) = client.as_ref()
+            {
+                let _ = accounting
+                    .sample_from_client(
+                        c,
+                        *mode,
+                        settings.active_subscription_id.as_deref(),
+                        unix_now(),
+                        ACCOUNTING_RPC_TIMEOUT,
+                    )
+                    .await;
+            }
+            accounting.calibrate_subscription(sub_id, used_bytes, unix_now());
+            emit_traffic_accounting(accounting, true, true, settings, emit);
+        }
         UiCommand::RetryCore => {
             let fx = machine.step(CoreEvent::RetryRequested);
             emit.send(BackendEvent::CoreStatus(machine.status.clone()));
@@ -2954,6 +3168,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
             )
@@ -2984,6 +3199,15 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                 if machine.status.is_running()
                     && let Some(c) = client.clone()
                 {
+                    let _ = accounting
+                        .sample_from_client(
+                            &c,
+                            *mode,
+                            settings.active_subscription_id.as_deref(),
+                            unix_now(),
+                            ACCOUNTING_RPC_TIMEOUT,
+                        )
+                        .await;
                     let need_initial_probes = !streams.full_bootstrap_done.load(Ordering::Acquire);
                     let cancel = streams.begin_bootstrap();
                     let done = Arc::clone(&streams.full_bootstrap_done);
@@ -3001,6 +3225,7 @@ async fn handle_command<B: SystemProxyBackend + 'static, H: HelperServiceInstall
                         .await;
                     });
                 }
+                emit_traffic_accounting(accounting, true, true, settings, emit);
             } else if transition.popover_became_visible_alone
                 && machine.status.is_running()
                 && let Some(c) = client.clone()
@@ -3035,6 +3260,7 @@ async fn handle_app_update_internal<
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     delay_cancel: &mut Option<CancellationToken>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -3057,6 +3283,7 @@ async fn handle_app_update_internal<
                 helper,
                 client,
                 streams,
+                accounting,
                 delay_cancel,
                 backoff_deadline,
                 internal_tx,
@@ -3094,6 +3321,7 @@ async fn handle_app_update_internal<
                 helper,
                 client,
                 streams,
+                accounting,
                 delay_cancel,
                 backoff_deadline,
                 internal_tx,
@@ -3140,6 +3368,7 @@ async fn handle_app_update_internal<
                 helper,
                 client,
                 streams,
+                accounting,
                 delay_cancel,
                 backoff_deadline,
                 internal_tx,
@@ -3177,6 +3406,7 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     delay_cancel: &mut Option<CancellationToken>,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
@@ -3441,14 +3671,18 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
                     }
                 };
 
-                // 2. Strict graceful teardown: cancel delay tests -> restore sysproxy -> drop streams -> stop core.
+                // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
                 teardown_core_and_proxy(
                     sysproxy_coord,
+                    settings,
                     active_port,
+                    mode,
                     machine,
                     managed_core,
                     helper,
+                    client.as_ref(),
                     streams,
+                    accounting,
                     delay_cancel,
                 )
                 .await;
@@ -3492,6 +3726,7 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
                         helper,
                         client,
                         streams,
+                        accounting,
                         backoff_deadline,
                         internal_tx,
                     )
@@ -4545,6 +4780,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     emit: &Arc<Emitter>,
 ) -> Result<(), String> {
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
@@ -4557,6 +4793,14 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     if machine.status.is_under_helper()
         && let Some(hc) = helper.client()
     {
+        accounting
+            .finalize_before_core_stop(
+                client.as_ref(),
+                mode,
+                settings.active_subscription_id.as_deref(),
+                unix_now(),
+            )
+            .await;
         streams.disconnect();
         match hc.apply_core(new_yaml.clone(), tun_req).await {
             Ok(status) => {
@@ -4615,6 +4859,14 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     }
     let _ = std::fs::remove_file(&candidate_path);
 
+    accounting
+        .finalize_before_core_stop(
+            client.as_ref(),
+            mode,
+            settings.active_subscription_id.as_deref(),
+            unix_now(),
+        )
+        .await;
     streams.disconnect();
     if let Some(mut old_core) = managed_core.take() {
         old_core.stop_gracefully().await;
@@ -4866,6 +5118,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -4980,6 +5233,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     backoff_deadline,
                     internal_tx,
                 )
@@ -5095,6 +5349,7 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     backoff_deadline,
                     internal_tx,
                     emit,
@@ -5162,6 +5417,7 @@ async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -5212,6 +5468,7 @@ async fn handle_install_helper<H: HelperServiceInstaller + 'static>(
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
                 emit,
@@ -5279,6 +5536,7 @@ async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -5305,6 +5563,7 @@ async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     backoff_deadline,
                     internal_tx,
                     emit,
@@ -5372,6 +5631,7 @@ async fn handle_helper_async_msg<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     backoff_deadline,
                     internal_tx,
                     emit,
@@ -5428,6 +5688,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
@@ -5455,6 +5716,14 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
     };
 
     // Release user-mode core before helper binds the same mixed port & control socket.
+    accounting
+        .finalize_before_core_stop(
+            client.as_ref(),
+            mode,
+            settings.active_subscription_id.as_deref(),
+            unix_now(),
+        )
+        .await;
     streams.disconnect();
     if let Some(mut old) = managed_core.take() {
         old.stop_gracefully().await;
@@ -5492,6 +5761,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
             )
@@ -5548,6 +5818,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     backoff_deadline,
                     internal_tx,
                 )
@@ -5600,6 +5871,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
                     helper,
                     client,
                     streams,
+                    accounting,
                     backoff_deadline,
                     internal_tx,
                 )
@@ -5623,12 +5895,21 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     emit: &Arc<Emitter>,
 ) {
     let eff = effective_settings(settings, active_port);
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    accounting
+        .finalize_before_core_stop(
+            client.as_ref(),
+            mode,
+            settings.active_subscription_id.as_deref(),
+            unix_now(),
+        )
+        .await;
     streams.disconnect();
     let _ = std::fs::remove_file(&dirs.control_sock);
 
@@ -5678,6 +5959,7 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
                             helper,
                             client,
                             streams,
+                            accounting,
                             backoff_deadline,
                             internal_tx,
                         )
@@ -5706,6 +5988,7 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
                             helper,
                             client,
                             streams,
+                            accounting,
                             backoff_deadline,
                             internal_tx,
                         )
@@ -5732,6 +6015,7 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
                 helper,
                 client,
                 streams,
+                accounting,
                 backoff_deadline,
                 internal_tx,
             )
@@ -5779,6 +6063,21 @@ fn emit_memory_if_changed(
         true
     } else {
         false
+    }
+}
+
+fn emit_traffic_accounting(
+    accounting: &mut TrafficAccountingRuntime,
+    main_visible: bool,
+    force: bool,
+    settings: &AppSettings,
+    emit: &Emitter,
+) {
+    if let Some(summary) =
+        accounting.next_summary_to_emit(main_visible, force, unix_now(), settings)
+        && emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone())))
+    {
+        accounting.mark_emitted(summary);
     }
 }
 
@@ -11520,5 +11819,934 @@ rules:
             mem_events.iter().all(|m| m.core_bytes.is_some()),
             "reopening main under privileged helper must never wipe core_bytes to None: {mem_events:?}"
         );
+    }
+
+    /// Drives one HTTP CONNECT tunnel through `mixed_port` to `target_host:sink_port`, sending
+    /// `up_bytes` payload and expecting `down_bytes` echoed/returned from the local sink.
+    async fn drive_http_connect_traffic(
+        mixed_port: u16,
+        target_host: &str,
+        sink_port: u16,
+        up_bytes: usize,
+        down_bytes: usize,
+        hold_before_close: Duration,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", mixed_port))
+            .await
+            .expect("connect to meow mixed port");
+        let req = format!(
+            "CONNECT {target_host}:{sink_port} HTTP/1.1\r\nHost: {target_host}:{sink_port}\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write CONNECT");
+
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 256];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.expect("read CONNECT resp");
+                assert!(n > 0, "proxy closed before CONNECT response");
+                resp.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("CONNECT handshake timeout");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.contains(" 200 "),
+            "expected HTTP 200 CONNECT for {target_host}:{sink_port}, got: {resp_str}"
+        );
+
+        let payload = vec![b'P'; up_bytes];
+        stream
+            .write_all(&payload)
+            .await
+            .expect("write tunnel upload payload");
+
+        let mut received = 0usize;
+        let mut recv_buf = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while received < down_bytes {
+                let n = stream
+                    .read(&mut recv_buf)
+                    .await
+                    .expect("read tunnel download payload");
+                assert!(n > 0, "sink closed early at {received}/{down_bytes} bytes");
+                received += n;
+            }
+        })
+        .await
+        .expect("tunnel download timeout");
+
+        if !hold_before_close.is_zero() {
+            tokio::time::sleep(hold_before_close).await;
+        }
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_app_restart_and_prunes_90d()
+     {
+        use meowoo_model::{
+            SECS_PER_HOUR, SubscriptionUsageConfig, TRAFFIC_RETENTION_HOURS,
+            TrafficAccountingSummary, TrafficLedger, TrafficSplitBytes,
+        };
+        use meowoo_platform::InMemoryCredentialStore;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        // 1. Seed `traffic_ledger.json` in isolated MEOWOO_DATA_DIR with one expired (>90d) bucket
+        //    and one retained (10d) bucket to verify automatic startup & flush pruning.
+        let now_seed = unix_now();
+        let now_hour = now_seed / SECS_PER_HOUR;
+        let expired_hour = now_hour - TRAFFIC_RETENTION_HOURS - 5;
+        let retained_hour = now_hour - 10 * 24;
+        let mut seed_ledger = TrafficLedger::default();
+        seed_ledger.hourly_buckets.insert(
+            expired_hour,
+            TrafficSplitBytes {
+                proxy_up: 99_999,
+                proxy_down: 88_888,
+                direct_up: 77_777,
+                direct_down: 66_666,
+            },
+        );
+        seed_ledger.hourly_buckets.insert(
+            retained_hour,
+            TrafficSplitBytes {
+                proxy_up: 1_000,
+                proxy_down: 2_000,
+                direct_up: 300,
+                direct_down: 400,
+            },
+        );
+        atomic_write_private(
+            &dirs.traffic_ledger_json,
+            &serde_json::to_vec_pretty(&seed_ledger).expect("serialize seed ledger"),
+        )
+        .expect("write seed ledger");
+
+        // 2. Local loopback TCP sink: reads client payload, sends fixed 4096-byte response.
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sink");
+        let sink_port = sink_listener.local_addr().expect("sink addr").port();
+        let net_cancel = CancellationToken::new();
+        let sink_cancel = net_cancel.clone();
+        let sink_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sink_cancel.cancelled() => break,
+                    res = sink_listener.accept() => {
+                        let Ok((mut conn, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let Ok(Ok(n)) =
+                                tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf))
+                                    .await
+                            else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            let reply = vec![b'D'; 4096];
+                            let _ = conn.write_all(&reply).await;
+                            let _ = conn.flush().await;
+                            // Keep connection open and drain remaining upload until client closes.
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                            while tokio::time::Instant::now() < deadline {
+                                match tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    conn.read(&mut buf),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                                    Ok(Ok(_)) => continue,
+                                    Err(_) => continue,
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        // 3. Minimal loopback HTTP CONNECT upstream proxy so real `meow` routes `proxy-sink.test`
+        //    over a non-DIRECT proxy chain (`Local-Proxy-Node` -> `节点选择`).
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream proxy");
+        let upstream_port = upstream_listener
+            .local_addr()
+            .expect("upstream proxy addr")
+            .port();
+        let upstream_cancel = net_cancel.clone();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = upstream_cancel.cancelled() => break,
+                    res = upstream_listener.accept() => {
+                        let Ok((mut client, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut head = Vec::new();
+                            let mut chunk = [0u8; 512];
+                            let head_end = tokio::time::timeout(Duration::from_secs(3), async {
+                                loop {
+                                    if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        return Some(pos + 4);
+                                    }
+                                    let n = client.read(&mut chunk).await.ok()?;
+                                    if n == 0 {
+                                        return None;
+                                    }
+                                    head.extend_from_slice(&chunk[..n]);
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            let Some(head_end) = head_end else {
+                                return;
+                            };
+                            if let Ok(mut target) =
+                                tokio::net::TcpStream::connect(("127.0.0.1", sink_port)).await
+                            {
+                                let _ = client
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                    .await;
+                                if head.len() > head_end {
+                                    let _ = target.write_all(&head[head_end..]).await;
+                                }
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        // 4. Write local profile with explicit DIRECT and Proxy split rules.
+        let local_yaml_path = tmp.path().join("split-profile.yaml");
+        let split_yaml = format!(
+            r#"proxies:
+  - name: Local-Proxy-Node
+    type: http
+    server: 127.0.0.1
+    port: {upstream_port}
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - Local-Proxy-Node
+      - DIRECT
+rules:
+  - IP-CIDR,127.0.0.1/32,DIRECT
+  - DOMAIN,proxy-sink.test,节点选择
+  - MATCH,节点选择
+"#
+        );
+        std::fs::write(&local_yaml_path, &split_yaml).expect("write split profile");
+
+        let port1 = pick_free_port();
+        let port2 = pick_free_port();
+        let fast_intervals = BackendIntervals {
+            accounting_poll: Duration::from_millis(150),
+            accounting_flush: Duration::from_millis(300),
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_count);
+        let waker: SharedWaker = Arc::new(Mutex::new(Some(Box::new(move || {
+            wake_counter.fetch_add(1, Ordering::Relaxed);
+        }))));
+        let sysproxy = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
+            &SystemProxyPolicy::DisabledForIsolation {
+                reason: "traffic accounting integration test",
+            },
+        )));
+        let helper_bridge = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "traffic accounting integration test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+
+        let actor = tokio::spawn(run_backend_with_deps(
+            dirs.clone(),
+            AppSettings {
+                mixed_port: port1,
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            waker,
+            sysproxy,
+            helper_bridge,
+            InMemoryCredentialStore::default(),
+            fast_intervals,
+        ));
+
+        // Wait for core Running + initial pruned TrafficAccounting summary.
+        let mut saw_running = false;
+        let mut initial_summary: Option<TrafficAccountingSummary> = None;
+        let start_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < start_dl {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::CoreStatus(CoreStatus::Running { .. }) => saw_running = true,
+                    BackendEvent::TrafficAccounting(s) => initial_summary = Some(*s),
+                    _ => {}
+                }
+            }
+            if saw_running && initial_summary.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_running, "core did not start");
+        let init_sum = initial_summary.expect("expected initial TrafficAccounting summary");
+        assert_eq!(
+            init_sum.hourly_bucket_count, 1,
+            "expired >90d bucket must be pruned on startup leaving only retained 10d bucket"
+        );
+        assert_eq!(init_sum.last_90d.proxy_up, 1_000);
+        assert_eq!(init_sum.last_90d.proxy_down, 2_000);
+        assert_eq!(init_sum.last_90d.direct_up, 300);
+        assert_eq!(init_sum.last_90d.direct_down, 400);
+
+        let disk_after_load: TrafficLedger = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.traffic_ledger_json).expect("read ledger after load"),
+        )
+        .expect("parse ledger after load");
+        assert!(
+            !disk_after_load.hourly_buckets.contains_key(&expired_hour),
+            "expired >90d bucket must be removed from disk on load"
+        );
+        assert!(
+            disk_after_load.hourly_buckets.contains_key(&retained_hour),
+            "retained 10d bucket must remain on disk"
+        );
+
+        // 5. Import split profile and wait for active subscription ID + initial auto delay test to settle.
+        cmd_tx
+            .send(UiCommand::AddLocalProfile {
+                name: "Split Test".into(),
+                path: local_yaml_path.to_string_lossy().into_owned(),
+            })
+            .expect("send AddLocalProfile");
+        let mut active_sub_id: Option<String> = None;
+        let mut auto_delay_done = false;
+        let sub_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < sub_dl {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::Subscriptions(_, Some(id)) => active_sub_id = Some(id),
+                    BackendEvent::GroupDelayTesting { testing: false, .. } => {
+                        auto_delay_done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if active_sub_id.is_some() && auto_delay_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let sub_id = active_sub_id.expect("split profile did not become active");
+        assert!(
+            auto_delay_done,
+            "auto delay test did not settle before calibration"
+        );
+        // Allow one accounting poll to drain any auto-delay-test probe bytes before anchoring calibration.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = drain_events(&ev_rx);
+
+        // 6. Configure quota/reset day and calibrate baseline on active subscription.
+        cmd_tx
+            .send(UiCommand::ConfigureSubscriptionUsage {
+                subscription_id: sub_id.clone(),
+                config: SubscriptionUsageConfig {
+                    enabled: true,
+                    quota_bytes: Some(100_000_000),
+                    reset_day: Some(15),
+                },
+            })
+            .expect("send ConfigureSubscriptionUsage");
+        cmd_tx
+            .send(UiCommand::CalibrateSubscriptionUsage {
+                subscription_id: sub_id.clone(),
+                used_bytes: 5_000_000,
+            })
+            .expect("send CalibrateSubscriptionUsage");
+
+        let mut calibrated_summary: Option<TrafficAccountingSummary> = None;
+        let cal_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < cal_dl {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::TrafficAccounting(s) = ev
+                    && s.active_subscription_usage
+                        .as_ref()
+                        .is_some_and(|u| u.calibration.baseline_used_bytes == 5_000_000)
+                {
+                    calibrated_summary = Some(*s);
+                }
+            }
+            if calibrated_summary.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let cal_summary = calibrated_summary.expect("expected calibrated TrafficAccounting event");
+        let proxy_at_calibration = cal_summary.today.proxy_total();
+        let cal_active = cal_summary
+            .active_subscription_usage
+            .expect("active subscription usage");
+        assert_eq!(cal_active.effective_quota_bytes, Some(100_000_000));
+        assert_eq!(cal_active.config.reset_day, Some(15));
+        assert_eq!(cal_active.calibration.baseline_used_bytes, 5_000_000);
+        assert_eq!(cal_active.calibration.delta_since_calibration_bytes, 0);
+        assert_eq!(cal_active.estimated_used_bytes, 5_000_000);
+
+        // 7. Enter StreamProfile::Hibernate and drive REAL Proxy + Direct traffic.
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("enter Hibernate");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = drain_events(&ev_rx);
+        let wakes_before_hibernate = wake_count.load(Ordering::Relaxed);
+
+        // Real proxy connection (held briefly so active /connections poll observes it)
+        drive_http_connect_traffic(
+            port1.get(),
+            "proxy-sink.test",
+            sink_port,
+            2_048,
+            4_096,
+            Duration::from_millis(220),
+        )
+        .await;
+        // Real short-lived direct connection (closes immediately, testing unattributed /statistics fallback too)
+        drive_http_connect_traffic(
+            port1.get(),
+            "127.0.0.1",
+            sink_port,
+            1_024,
+            4_096,
+            Duration::ZERO,
+        )
+        .await;
+
+        // Allow multiple low-freq /connections polls and at least one periodic atomic flush during Hibernate.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+
+        let hib_events = drain_events(&ev_rx);
+        assert!(
+            hib_events.is_empty(),
+            "hibernating backend must emit zero UI stream/telemetry events during background accounting: {hib_events:?}"
+        );
+        assert_eq!(
+            wake_count.load(Ordering::Relaxed),
+            wakes_before_hibernate,
+            "hibernating traffic accounting polls and flushes must not wake UI/GPU"
+        );
+
+        // Verify disk ledger was ALREADY flushed atomically while hibernating with accurate split.
+        let disk_during_hib: TrafficLedger = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.traffic_ledger_json)
+                .expect("read ledger flushed during hibernation"),
+        )
+        .expect("parse ledger flushed during hibernation");
+        let hib_summary_from_disk = disk_during_hib.summarize(unix_now(), &[], Some(&sub_id));
+        assert!(
+            hib_summary_from_disk.today.proxy_up >= 2_048
+                && hib_summary_from_disk.today.proxy_down >= 4_096,
+            "hibernation must record proxy split traffic on disk: {:?}",
+            hib_summary_from_disk.today
+        );
+        assert!(
+            hib_summary_from_disk.today.direct_up >= 1_024
+                && hib_summary_from_disk.today.direct_down >= 4_096,
+            "hibernation must record direct split traffic on disk: {:?}",
+            hib_summary_from_disk.today
+        );
+        let disk_sub_rec = disk_during_hib
+            .subscription_usage
+            .get(&sub_id)
+            .expect("calibrated subscription persisted on disk");
+        assert_eq!(disk_sub_rec.calibration.baseline_used_bytes, 5_000_000);
+        assert_eq!(
+            disk_sub_rec.calibration.delta_since_calibration_bytes,
+            hib_summary_from_disk
+                .today
+                .proxy_total()
+                .saturating_sub(proxy_at_calibration),
+            "calibration delta must count only post-calibration proxy traffic, never direct traffic"
+        );
+
+        // 8. Reopen main window -> backend immediately pushes aggregated TrafficAccounting summary.
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            })
+            .expect("reopen main window");
+        let mut reopen_summary: Option<TrafficAccountingSummary> = None;
+        let reopen_dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < reopen_dl {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::TrafficAccounting(s) = ev {
+                    reopen_summary = Some(*s);
+                }
+            }
+            if reopen_summary.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let reopen_sum = reopen_summary.expect("reopen must push TrafficAccounting summary");
+        assert!(reopen_sum.today.proxy_up >= 2_048);
+        assert!(reopen_sum.today.proxy_down >= 4_096);
+        assert!(reopen_sum.today.direct_up >= 1_024);
+        assert!(reopen_sum.today.direct_down >= 4_096);
+        let reopen_sub = reopen_sum
+            .active_subscription_usage
+            .as_ref()
+            .expect("reopen active subscription usage");
+        assert_eq!(
+            reopen_sub.estimated_used_bytes,
+            5_000_000
+                + reopen_sum
+                    .today
+                    .proxy_total()
+                    .saturating_sub(proxy_at_calibration)
+        );
+
+        // 9. Restart core via SetMixedPort(port2), drive more proxy traffic, verify totals & baseline accumulate cleanly.
+        cmd_tx
+            .send(UiCommand::SetMixedPort(port2))
+            .expect("rebind mixed port to restart core");
+        let port_dl = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut saw_port2 = false;
+        while tokio::time::Instant::now() < port_dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(ev, BackendEvent::ActivePort(p) if p == port2) {
+                    saw_port2 = true;
+                }
+            }
+            if saw_port2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_port2, "SetMixedPort did not rebind to port2");
+
+        let proxy_before_core_restart = reopen_sum.today.proxy_total();
+        let direct_before_core_restart = reopen_sum.today.direct_total();
+        drive_http_connect_traffic(
+            port2.get(),
+            "proxy-sink.test",
+            sink_port,
+            1_536,
+            4_096,
+            Duration::from_millis(200),
+        )
+        .await;
+
+        let mut after_core_restart: Option<TrafficAccountingSummary> = None;
+        let post_core_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < post_core_dl {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::TrafficAccounting(s) = ev
+                    && s.today.proxy_total() >= proxy_before_core_restart + 1_536 + 4_096
+                {
+                    after_core_restart = Some(*s);
+                }
+            }
+            if after_core_restart.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let post_core_sum =
+            after_core_restart.expect("traffic after core restart did not accumulate");
+        assert!(post_core_sum.today.direct_total() >= direct_before_core_restart);
+        let post_core_sub = post_core_sum
+            .active_subscription_usage
+            .as_ref()
+            .expect("active subscription after core restart");
+        assert_eq!(post_core_sub.calibration.baseline_used_bytes, 5_000_000);
+        assert_eq!(
+            post_core_sub.calibration.delta_since_calibration_bytes,
+            post_core_sum
+                .today
+                .proxy_total()
+                .saturating_sub(proxy_at_calibration)
+        );
+
+        // 10. Quit actor and perform FULL app/backend restart against the SAME isolated MEOWOO_DATA_DIR.
+        cmd_tx.send(UiCommand::Quit).expect("quit first actor");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("first actor shutdown timeout")
+            .expect("first actor panic");
+        assert!(!dirs.pid_file.exists(), "meow.pid must be removed on quit");
+        assert!(
+            !dirs.control_sock.exists(),
+            "controller.sock must be removed on quit"
+        );
+
+        let reloaded_settings: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
+        )
+        .expect("parse settings.json");
+        assert_eq!(
+            reloaded_settings.active_subscription_id.as_deref(),
+            Some(sub_id.as_str())
+        );
+
+        let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
+        let sysproxy2 = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
+            &SystemProxyPolicy::DisabledForIsolation {
+                reason: "traffic accounting restart test",
+            },
+        )));
+        let helper_bridge2 = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "traffic accounting restart test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+        let actor2 = tokio::spawn(run_backend_with_deps(
+            dirs.clone(),
+            reloaded_settings,
+            false,
+            cmd_rx2,
+            ev_tx2,
+            Arc::new(Mutex::new(None)),
+            sysproxy2,
+            helper_bridge2,
+            InMemoryCredentialStore::default(),
+            fast_intervals,
+        ));
+
+        let mut saw_running2 = false;
+        let mut restarted_summary: Option<TrafficAccountingSummary> = None;
+        let restart_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < restart_dl {
+            for ev in drain_events(&ev_rx2) {
+                match ev {
+                    BackendEvent::CoreStatus(CoreStatus::Running { .. }) => saw_running2 = true,
+                    BackendEvent::TrafficAccounting(s) => restarted_summary = Some(*s),
+                    _ => {}
+                }
+            }
+            if saw_running2 && restarted_summary.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_running2, "second actor core did not start");
+        let restart_sum =
+            restarted_summary.expect("second actor must emit persisted TrafficAccounting summary");
+        assert_eq!(
+            restart_sum.hourly_bucket_count, 2,
+            "retained 10d bucket + today bucket must survive app restart while >90d stays pruned"
+        );
+        assert!(
+            restart_sum.today.proxy_total() >= post_core_sum.today.proxy_total(),
+            "today proxy traffic lost across app restart"
+        );
+        assert!(
+            restart_sum.today.direct_total() >= post_core_sum.today.direct_total(),
+            "today direct traffic lost across app restart"
+        );
+        let restart_sub = restart_sum
+            .active_subscription_usage
+            .as_ref()
+            .expect("active subscription usage lost across app restart");
+        assert_eq!(restart_sub.effective_quota_bytes, Some(100_000_000));
+        assert_eq!(restart_sub.config.reset_day, Some(15));
+        assert_eq!(restart_sub.calibration.baseline_used_bytes, 5_000_000);
+        assert_eq!(
+            restart_sub.calibration.delta_since_calibration_bytes,
+            restart_sum
+                .today
+                .proxy_total()
+                .saturating_sub(proxy_at_calibration)
+        );
+        assert_eq!(
+            restart_sub.estimated_used_bytes,
+            5_000_000
+                + restart_sum
+                    .today
+                    .proxy_total()
+                    .saturating_sub(proxy_at_calibration)
+        );
+
+        cmd_tx2.send(UiCommand::Quit).expect("quit second actor");
+        tokio::time::timeout(Duration::from_secs(6), actor2)
+            .await
+            .expect("second actor shutdown timeout")
+            .expect("second actor panic");
+        net_cancel.cancel();
+        let _ = sink_task.await;
+        let _ = upstream_task.await;
+        assert!(!dirs.pid_file.exists(), "meow.pid left after second quit");
+        assert!(
+            !dirs.control_sock.exists(),
+            "controller.sock left after second quit"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart() {
+        use meowoo_platform::InMemoryCredentialStore;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        // Local loopback HTTP subscription server serving 3 sequential responses with distinct `expire` timestamps:
+        // 1) expire=1800000000 -> "2027-01-15"
+        // 2) expire=1831536000 -> "2028-01-15"
+        // 3) expire=0          -> None (permanent / no expiry)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sub server");
+        let sub_port = listener.local_addr().expect("sub server addr").port();
+        let server_task = tokio::spawn(async move {
+            let headers = [
+                "upload=1048576; download=2097152; total=107374182400; expire=1800000000",
+                "upload=2097152; download=4194304; total=214748364800; expire=1831536000",
+                "upload=2097152; download=4194304; total=214748364800; expire=0",
+            ];
+            let body = "proxies:\n  - name: Expire-Test-HK\n    type: http\n    server: 127.0.0.1\n    port: 18080\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies:\n      - Expire-Test-HK\n      - DIRECT\nrules:\n  - MATCH,节点选择\n";
+            for userinfo in headers {
+                let Ok((mut conn, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut req_buf)).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nSubscription-Userinfo: {userinfo}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+                let _ = conn.shutdown().await;
+            }
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let sysproxy = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
+            &SystemProxyPolicy::DisabledForIsolation {
+                reason: "expire_unix integration test",
+            },
+        )));
+        let helper_bridge = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "expire_unix integration test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+
+        let actor = tokio::spawn(run_backend_with_deps(
+            dirs.clone(),
+            AppSettings {
+                mixed_port: pick_free_port(),
+                ..AppSettings::default()
+            },
+            false,
+            cmd_rx,
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+            sysproxy,
+            helper_bridge,
+            InMemoryCredentialStore::default(),
+            BackendIntervals::PRODUCTION,
+        ));
+
+        let start_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_running = false;
+        while tokio::time::Instant::now() < start_dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    saw_running = true;
+                }
+            }
+            if saw_running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_running, "core did not start");
+
+        // 1. AddRemoteSubscription -> expire=1800000000 maps to Some("2027-01-15").
+        cmd_tx
+            .send(UiCommand::AddRemoteSubscription {
+                name: "Remote Expire Sub".into(),
+                url: format!("http://127.0.0.1:{sub_port}/subscribe?token=test-local"),
+            })
+            .expect("send AddRemoteSubscription");
+
+        let mut added_meta: Option<SubscriptionMeta> = None;
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl1 {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Subscriptions(subs, Some(active)) = ev
+                    && let Some(meta) = subs.into_iter().find(|s| s.id == active)
+                {
+                    added_meta = Some(meta);
+                }
+            }
+            if added_meta.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let meta1 = added_meta.expect("expected Subscriptions event after AddRemoteSubscription");
+        assert_eq!(meta1.used_bytes, Some(1_048_576 + 2_097_152));
+        assert_eq!(meta1.total_bytes, Some(107_374_182_400));
+        assert_eq!(
+            meta1.expire_date.as_deref(),
+            Some("2027-01-15"),
+            "expire_unix=1800000000 must map to 2027-01-15 on AddRemoteSubscription"
+        );
+
+        let persisted_settings: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
+        )
+        .expect("parse settings.json");
+        assert_eq!(
+            persisted_settings
+                .subscriptions
+                .iter()
+                .find(|s| s.id == meta1.id)
+                .and_then(|s| s.expire_date.as_deref()),
+            Some("2027-01-15"),
+            "expire_date must persist in settings.json"
+        );
+
+        // 2. RefreshSubscription -> updated expire=1831536000 maps to Some("2028-01-15").
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::RefreshSubscription(meta1.id.clone()))
+            .expect("send first RefreshSubscription");
+        let mut refreshed_meta: Option<SubscriptionMeta> = None;
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl2 {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Subscriptions(subs, _) = ev
+                    && let Some(meta) = subs.into_iter().find(|s| s.id == meta1.id)
+                    && meta.expire_date.as_deref() == Some("2028-01-15")
+                {
+                    refreshed_meta = Some(meta);
+                }
+            }
+            if refreshed_meta.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let meta2 =
+            refreshed_meta.expect("RefreshSubscription must update expire_date to 2028-01-15");
+        assert_eq!(meta2.used_bytes, Some(2_097_152 + 4_194_304));
+        assert_eq!(meta2.total_bytes, Some(214_748_364_800));
+
+        // 3. RefreshSubscription -> expire=0 clears expire_date to None.
+        let _ = drain_events(&ev_rx);
+        cmd_tx
+            .send(UiCommand::RefreshSubscription(meta1.id.clone()))
+            .expect("send second RefreshSubscription");
+        let mut cleared_expire = false;
+        let dl3 = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl3 {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Subscriptions(subs, _) = ev
+                    && let Some(meta) = subs.into_iter().find(|s| s.id == meta1.id)
+                    && meta.expire_date.is_none()
+                {
+                    cleared_expire = true;
+                }
+            }
+            if cleared_expire {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            cleared_expire,
+            "RefreshSubscription with expire=0 must clear expire_date to None"
+        );
+
+        // 4. Calibrate then DeleteSubscription -> removes ledger entry cleanly on disk.
+        cmd_tx
+            .send(UiCommand::CalibrateSubscriptionUsage {
+                subscription_id: meta1.id.clone(),
+                used_bytes: 123_456,
+            })
+            .expect("calibrate before delete");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cmd_tx
+            .send(UiCommand::DeleteSubscription(meta1.id.clone()))
+            .expect("delete subscription");
+        let dl4 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut deleted = false;
+        while tokio::time::Instant::now() < dl4 {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Subscriptions(subs, _) = ev
+                    && subs.is_empty()
+                {
+                    deleted = true;
+                }
+            }
+            if deleted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(deleted, "DeleteSubscription did not remove subscription");
+        let disk_after_del: meowoo_model::TrafficLedger = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.traffic_ledger_json).expect("read ledger after delete"),
+        )
+        .expect("parse ledger after delete");
+        assert!(
+            !disk_after_del.subscription_usage.contains_key(&meta1.id),
+            "DeleteSubscription must clean up persisted subscription_usage entry"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+        let _ = server_task.await;
     }
 }

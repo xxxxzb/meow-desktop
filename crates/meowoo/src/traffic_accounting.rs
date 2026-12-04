@@ -1,0 +1,334 @@
+//! Backend runtime for background traffic-split sampling, 90-day atomic persistence,
+//! and deduplicated UI summary emission.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use meowoo_core_client::CoreClient;
+use meowoo_core_manager::paths::atomic_write_private;
+use meowoo_model::{
+    AppSettings, ConnectionSampleOutcome, OutboundMode, SubscriptionUsageConfig,
+    TrafficAccountingSummary, TrafficLedger, TrafficSampler,
+};
+use tracing::warn;
+
+/// Maximum per-request timeout for background `/connections` and `/statistics` accounting polls.
+pub(crate) const ACCOUNTING_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Shorter timeout used during core stop/teardown so shutdown never stalls if the core is already gone.
+pub(crate) const ACCOUNTING_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
+pub(crate) struct TrafficAccountingRuntime {
+    ledger_path: PathBuf,
+    ledger: TrafficLedger,
+    sampler: TrafficSampler,
+    dirty: bool,
+    last_emitted: Option<TrafficAccountingSummary>,
+}
+
+impl TrafficAccountingRuntime {
+    /// Loads `traffic_ledger.json` if present, prunes buckets older than 90 days,
+    /// and immediately persists the pruned ledger if expired buckets were removed.
+    pub(crate) fn load(ledger_path: PathBuf, now_unix: u64) -> Self {
+        let mut ledger = match std::fs::read_to_string(&ledger_path) {
+            Ok(raw) => match serde_json::from_str::<TrafficLedger>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "failed to parse traffic_ledger.json; starting with empty ledger"
+                    );
+                    TrafficLedger::default()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => TrafficLedger::default(),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to read traffic_ledger.json; starting with empty ledger"
+                );
+                TrafficLedger::default()
+            }
+        };
+
+        let pruned = ledger.prune_older_than_retention(now_unix);
+        let mut rt = Self {
+            ledger_path,
+            ledger,
+            sampler: TrafficSampler::new(),
+            dirty: pruned > 0,
+            last_emitted: None,
+        };
+        if rt.dirty {
+            let _ = rt.flush_if_dirty(now_unix);
+        }
+        rt
+    }
+
+    pub(crate) const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn reset_core_cursor(&mut self) {
+        self.sampler.reset_for_core_restart();
+    }
+
+    /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
+    /// closed between polls in `Rule` mode) and accumulates into the current UTC hour bucket.
+    ///
+    /// Returns `true` when the ledger changed (non-zero delta or expired-bucket pruning).
+    pub(crate) async fn sample_from_client(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        active_subscription_id: Option<&str>,
+        now_unix: u64,
+        timeout: Duration,
+    ) -> bool {
+        let client = client.clone().with_timeout(timeout);
+        let Ok(snap) = client.connections().await else {
+            return false;
+        };
+        let delta = match self.sampler.sample_connections(&snap, mode) {
+            ConnectionSampleOutcome::Complete(d) => d,
+            ConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
+                let stats = client.statistics().await.ok();
+                self.sampler
+                    .resolve_with_statistics(pending, stats.as_ref())
+            }
+        };
+        let changed = self
+            .ledger
+            .record_delta(now_unix, delta, active_subscription_id);
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Performs a best-effort final sample before a core stop/restart/teardown, flushes
+    /// dirty state atomically to disk, and resets the per-process sampler cursor.
+    pub(crate) async fn finalize_before_core_stop(
+        &mut self,
+        client: Option<&CoreClient>,
+        mode: OutboundMode,
+        active_subscription_id: Option<&str>,
+        now_unix: u64,
+    ) {
+        if let Some(c) = client {
+            let _ = self
+                .sample_from_client(
+                    c,
+                    mode,
+                    active_subscription_id,
+                    now_unix,
+                    ACCOUNTING_TEARDOWN_TIMEOUT,
+                )
+                .await;
+        }
+        let _ = self.flush_if_dirty(now_unix);
+        self.reset_core_cursor();
+    }
+
+    /// Prunes expired >90-day buckets and atomically writes `traffic_ledger.json` (`0600`) if dirty.
+    pub(crate) fn flush_if_dirty(&mut self, now_unix: u64) -> bool {
+        if self.ledger.prune_older_than_retention(now_unix) > 0 {
+            self.dirty = true;
+        }
+        if !self.dirty {
+            return false;
+        }
+        let bytes = match serde_json::to_vec_pretty(&self.ledger) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(error = %err, "failed to serialize traffic ledger");
+                return false;
+            }
+        };
+        match atomic_write_private(&self.ledger_path, &bytes) {
+            Ok(()) => {
+                self.dirty = false;
+                true
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to persist traffic_ledger.json");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn configure_subscription(
+        &mut self,
+        subscription_id: &str,
+        config: SubscriptionUsageConfig,
+        now_unix: u64,
+    ) {
+        self.ledger
+            .configure_subscription(subscription_id, config, now_unix);
+        self.dirty = true;
+        let _ = self.flush_if_dirty(now_unix);
+    }
+
+    pub(crate) fn calibrate_subscription(
+        &mut self,
+        subscription_id: &str,
+        used_bytes: u64,
+        now_unix: u64,
+    ) {
+        self.ledger
+            .calibrate_subscription(subscription_id, used_bytes, now_unix);
+        self.dirty = true;
+        let _ = self.flush_if_dirty(now_unix);
+    }
+
+    pub(crate) fn remove_subscription(&mut self, subscription_id: &str, now_unix: u64) {
+        if self.ledger.remove_subscription(subscription_id) {
+            self.dirty = true;
+            let _ = self.flush_if_dirty(now_unix);
+        }
+    }
+
+    /// Produces a summary only when emitting is permitted and either `force` is true or
+    /// semantic content (excluding `as_of_unix`) changed since the last emission.
+    pub(crate) fn next_summary_to_emit(
+        &self,
+        main_visible: bool,
+        force: bool,
+        now_unix: u64,
+        settings: &AppSettings,
+    ) -> Option<TrafficAccountingSummary> {
+        if !main_visible && !force {
+            return None;
+        }
+        let next = self.ledger.summarize(
+            now_unix,
+            &settings.subscriptions,
+            settings.active_subscription_id.as_deref(),
+        );
+        if !force
+            && self
+                .last_emitted
+                .as_ref()
+                .is_some_and(|prev| summaries_semantically_equal(prev, &next))
+        {
+            return None;
+        }
+        Some(next)
+    }
+
+    pub(crate) fn mark_emitted(&mut self, summary: TrafficAccountingSummary) {
+        self.last_emitted = Some(summary);
+    }
+}
+
+fn summaries_semantically_equal(
+    a: &TrafficAccountingSummary,
+    b: &TrafficAccountingSummary,
+) -> bool {
+    a.today == b.today
+        && a.last_7d == b.last_7d
+        && a.last_30d == b.last_30d
+        && a.last_90d == b.last_90d
+        && a.hourly_bucket_count == b.hourly_bucket_count
+        && a.daily_history == b.daily_history
+        && a.active_subscription_usage == b.active_subscription_usage
+        && a.subscription_usages == b.subscription_usages
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
+
+    use super::*;
+
+    #[test]
+    fn load_prunes_expired_buckets_on_disk_and_sets_0600_permissions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("traffic_ledger.json");
+        let now_unix = 1_796_390_400;
+        let now_hour = now_unix / SECS_PER_HOUR;
+
+        let mut seed = TrafficLedger::default();
+        seed.hourly_buckets.insert(
+            now_hour - TRAFFIC_RETENTION_HOURS - 2,
+            TrafficSplitBytes {
+                proxy_up: 1_000,
+                proxy_down: 2_000,
+                direct_up: 300,
+                direct_down: 400,
+            },
+        );
+        seed.hourly_buckets.insert(
+            now_hour - 24,
+            TrafficSplitBytes {
+                proxy_up: 500,
+                proxy_down: 600,
+                direct_up: 100,
+                direct_down: 200,
+            },
+        );
+        seed.calibrate_subscription("sub-1", 42_000, now_unix - 120);
+        let raw = serde_json::to_vec_pretty(&seed).expect("serialize seed");
+        atomic_write_private(&path, &raw).expect("write seed");
+
+        let rt = TrafficAccountingRuntime::load(path.clone(), now_unix);
+        assert!(!rt.is_dirty(), "startup prune must flush immediately");
+
+        let persisted: TrafficLedger =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read persisted"))
+                .expect("parse persisted");
+        assert_eq!(persisted.hourly_buckets.len(), 1);
+        assert!(persisted.hourly_buckets.contains_key(&(now_hour - 24)));
+        assert_eq!(
+            persisted
+                .subscription_usage
+                .get("sub-1")
+                .expect("sub-1 calibration")
+                .calibration
+                .baseline_used_bytes,
+            42_000
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "traffic_ledger.json must be 0600");
+        }
+    }
+
+    #[test]
+    fn emission_gating_suppresses_hidden_and_unchanged_summaries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("traffic_ledger.json");
+        let now_unix = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::load(path, now_unix);
+        let settings = AppSettings::default();
+
+        // Hidden + not forced -> never emits.
+        assert!(
+            rt.next_summary_to_emit(false, false, now_unix, &settings)
+                .is_none()
+        );
+
+        // Visible -> emits once, then suppresses unchanged timestamp-only ticks.
+        let first = rt
+            .next_summary_to_emit(true, false, now_unix, &settings)
+            .expect("initial visible summary");
+        rt.mark_emitted(first);
+        assert!(
+            rt.next_summary_to_emit(true, false, now_unix + 10, &settings)
+                .is_none(),
+            "timestamp-only tick with identical counters must not re-emit"
+        );
+
+        // Forced (e.g. reopen or explicit calibration command) -> emits even if counters unchanged.
+        assert!(
+            rt.next_summary_to_emit(false, true, now_unix + 20, &settings)
+                .is_some()
+        );
+    }
+}

@@ -243,6 +243,7 @@ pub enum BackendEvent {
     DnsQueryAnswer(DnsQueryAnswer),
     LogsBatch(Vec<LogEntry>),
     Config(CoreConfigSnapshot),
+    Settings(Box<AppSettings>),
     ActivePort(Port),
     SystemProxy(SystemProxyState),
     SystemProxyTakeoverRequired(SystemProxyTakeoverPrompt),
@@ -590,6 +591,9 @@ impl AppState {
                 }
                 self.settings.allow_lan = cfg.allow_lan;
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
+            }
+            BackendEvent::Settings(settings) => {
+                self.settings = *settings;
             }
             BackendEvent::ActivePort(port) => {
                 self.active_port = Some(port);
@@ -2630,5 +2634,20 @@ mod tests {
         let zero_rules = zero_live.today_top_rule_hits();
         assert_eq!(zero_rules.len(), 1);
         assert_eq!(zero_rules[0].route, TrafficRoute::Direct);
+    }
+
+    #[test]
+    fn backend_settings_event_restores_authoritative_settings_after_optimistic_mutation() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
+        let original = state.settings.clone();
+
+        state.settings.dns_strategy = DnsConfigStrategy::Override;
+        state.settings.ipv6 = true;
+        state.settings.dns_mode = DnsMode::RedirHost;
+        state.settings.dns_upstream = "https://1.1.1.1/dns-query".into();
+        state.settings.allow_lan = true;
+
+        state.apply_event(BackendEvent::Settings(Box::new(original.clone())));
+        assert_eq!(state.settings, original);
     }
 }

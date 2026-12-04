@@ -2333,6 +2333,7 @@ async fn handle_command<
             .await
             {
                 settings.allow_lan = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
                 if let Some(c) = client.as_ref()
                     && let Ok(cfg) = c.configs().await
                 {
@@ -2358,6 +2359,7 @@ async fn handle_command<
             .await
             {
                 settings.dns_strategy = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetIpv6(enabled) => {
@@ -2378,6 +2380,7 @@ async fn handle_command<
             .await
             {
                 settings.ipv6 = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetDnsMode(m) => {
@@ -2398,6 +2401,7 @@ async fn handle_command<
             .await
             {
                 settings.dns_mode = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetDnsUpstream(up) => {
@@ -2418,6 +2422,7 @@ async fn handle_command<
             .await
             {
                 settings.dns_upstream = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetLogLevel(level) => {
@@ -2437,6 +2442,7 @@ async fn handle_command<
                 save_settings(dirs, settings);
             }
             Err(e) => {
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
                 let formatted = format_login_item_error(&e);
                 emit.toast_with_detail(
                     ToastLevel::Info,
@@ -7767,6 +7773,20 @@ mod tests {
             meowoo_model::DnsConfigStrategy::Subscription
         );
         assert!(!parsed.ipv6);
+        assert_eq!(parsed.dns_upstream, meowoo_model::DEFAULT_DNS_UPSTREAM);
+
+        // Explicit `dns_strategy` preserves a user-chosen `1.1.1.1` upstream verbatim.
+        let explicit_json = r#"{
+            "dns_strategy": "override",
+            "dns_upstream": "https://1.1.1.1/dns-query"
+        }"#;
+        let explicit: AppSettings =
+            serde_json::from_str(explicit_json).expect("explicit settings JSON must deserialize");
+        assert_eq!(
+            explicit.dns_strategy,
+            meowoo_model::DnsConfigStrategy::Override
+        );
+        assert_eq!(explicit.dns_upstream, "https://1.1.1.1/dns-query");
 
         // Orthogonal round-trip across disk save/load for all 3 ThemePreferences x 4 ColorThemes.
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12908,7 +12928,7 @@ rules:
         )
         .expect("parse config.yaml");
         assert_eq!(cfg_initial["ipv6"], false);
-        assert_eq!(cfg_initial["dns"]["ipv6"], false);
+        assert!(cfg_initial["dns"].get("ipv6").is_none());
         assert_eq!(cfg_initial["dns"]["use-hosts"], true);
         assert_eq!(
             cfg_initial["dns"]["listen"],
@@ -12940,7 +12960,7 @@ rules:
         )
         .expect("parse config.yaml");
         assert_eq!(cfg_v6["ipv6"], true);
-        assert_eq!(cfg_v6["dns"]["ipv6"], true);
+        assert!(cfg_v6["dns"].get("ipv6").is_none());
         assert_eq!(
             cfg_v6["hosts"]["edge-alias.example.test"],
             "edge-origin.example.test"
@@ -12974,7 +12994,7 @@ rules:
             serde_json::json!(["223.5.5.5", "119.29.29.29"])
         );
         assert_eq!(cfg_ov["ipv6"], true);
-        assert_eq!(cfg_ov["dns"]["ipv6"], true);
+        assert!(cfg_ov["dns"].get("ipv6").is_none());
 
         let cached_profile = dirs.profile_path(&sub_id);
         let original_profile =
@@ -12988,25 +13008,66 @@ rules:
         cmd_tx
             .send(UiCommand::SetIpv6(false))
             .expect("send failing SetIpv6");
+        cmd_tx
+            .send(UiCommand::SetDnsMode(meowoo_model::DnsMode::RedirHost))
+            .expect("send failing SetDnsMode");
+        cmd_tx
+            .send(UiCommand::SetDnsUpstream(
+                "https://1.1.1.1/dns-query".into(),
+            ))
+            .expect("send failing SetDnsUpstream");
         let mut error_toasts = 0usize;
+        let mut rollback_settings_events: Vec<AppSettings> = Vec::new();
         let dl_rb = tokio::time::Instant::now() + Duration::from_secs(6);
         while tokio::time::Instant::now() < dl_rb {
             for ev in drain_events(&ev_rx) {
-                if let BackendEvent::Toast(t) = ev
-                    && t.level == ToastLevel::Error
-                    && t.title.contains("应用配置失败")
-                {
-                    error_toasts += 1;
+                match ev {
+                    BackendEvent::Toast(t)
+                        if t.level == ToastLevel::Error && t.title.contains("应用配置失败") =>
+                    {
+                        error_toasts += 1;
+                    }
+                    BackendEvent::Settings(s) => {
+                        rollback_settings_events.push(*s);
+                    }
+                    _ => {}
                 }
             }
-            if error_toasts >= 2 {
+            if error_toasts >= 4 && rollback_settings_events.len() >= 4 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(
-            error_toasts >= 2,
-            "expected 2 rollback error toasts, got {error_toasts}"
+            error_toasts >= 4,
+            "expected 4 rollback error toasts, got {error_toasts}"
+        );
+        assert!(
+            rollback_settings_events.len() >= 4,
+            "expected 4 authoritative BackendEvent::Settings rollback syncs, got {}",
+            rollback_settings_events.len()
+        );
+        for synced in &rollback_settings_events {
+            assert_eq!(synced.dns_strategy, DnsConfigStrategy::Override);
+            assert!(synced.ipv6);
+            assert_eq!(synced.dns_mode, meowoo_model::DnsMode::FakeIp);
+            assert_eq!(synced.dns_upstream, meowoo_model::DEFAULT_DNS_UPSTREAM);
+        }
+
+        // Verify disk `settings.json` was never overwritten by the failed applies.
+        let disk_after_rollback: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
+        )
+        .expect("parse settings.json");
+        assert_eq!(
+            disk_after_rollback.dns_strategy,
+            DnsConfigStrategy::Override
+        );
+        assert!(disk_after_rollback.ipv6);
+        assert_eq!(disk_after_rollback.dns_mode, meowoo_model::DnsMode::FakeIp);
+        assert_eq!(
+            disk_after_rollback.dns_upstream,
+            meowoo_model::DEFAULT_DNS_UPSTREAM
         );
 
         std::fs::write(&cached_profile, &original_profile).expect("restore cached profile");

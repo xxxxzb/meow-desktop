@@ -6996,3 +6996,125 @@ fn settings_dns_override_and_ipv6_toggle_collapse_expand_and_layout_bounds() {
         }
     }
 }
+
+#[test]
+fn settings_and_dns_page_restore_switches_rows_and_copy_on_backend_settings_rollback() {
+    use meowoo_model::{AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy};
+
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    let initial_settings = app.settings.clone();
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    rt.wheel(640.0, 400.0, -460.0);
+    rt.frame(0.05);
+    assert!(rt.find("dns-mode-fakeip").is_none());
+    assert!(rt.find("set-dns-upstream").is_none());
+
+    click_key(&mut rt, "set-ipv6", 0.10);
+    click_key(&mut rt, "set-dns-override", 0.15);
+    assert!(rt.state.app.settings.ipv6);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Override
+    );
+    assert!(rt.find("dns-mode-fakeip").is_some());
+    assert!(rt.find("dns-mode-redir").is_some());
+    assert!(rt.find("set-dns-upstream").is_some());
+    assert_eq!(cmd_rx.try_recv().unwrap(), UiCommand::SetIpv6(true));
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::SetDnsStrategy(DnsConfigStrategy::Override)
+    );
+
+    ev_tx
+        .send(BackendEvent::Settings(Box::new(initial_settings.clone())))
+        .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.20);
+    assert!(!rt.state.app.settings.ipv6);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Subscription
+    );
+    assert_eq!(rt.state.app.settings.dns_upstream, DEFAULT_DNS_UPSTREAM);
+    assert!(rt.find("dns-mode-fakeip").is_none());
+    assert!(rt.find("dns-mode-redir").is_none());
+    assert!(rt.find("set-dns-upstream").is_none());
+
+    rt.update(|s, _| {
+        s.app.page = Page::Dns;
+    });
+    rt.frame(0.25);
+    let sub_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(sub_texts.iter().any(|t| t.contains("跟随订阅 DNS")));
+    assert!(!sub_texts.iter().any(|t| t.contains("Fake-IP · 加密上游")));
+
+    let override_settings = AppSettings {
+        dns_strategy: DnsConfigStrategy::Override,
+        ipv6: true,
+        ..initial_settings
+    };
+    ev_tx
+        .send(BackendEvent::Settings(Box::new(override_settings.clone())))
+        .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+        s.app.page = Page::Settings;
+    });
+    rt.frame(0.30);
+    rt.wheel(640.0, 400.0, -460.0);
+    rt.frame(0.32);
+    assert!(rt.find("dns-mode-fakeip").is_some());
+    assert!(rt.find("set-dns-upstream").is_some());
+
+    click_key(&mut rt, "set-dns-override", 0.35);
+    click_key(&mut rt, "set-ipv6", 0.40);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Subscription
+    );
+    assert!(!rt.state.app.settings.ipv6);
+    assert!(rt.find("dns-mode-fakeip").is_none());
+    assert!(rt.find("set-dns-upstream").is_none());
+
+    ev_tx
+        .send(BackendEvent::Settings(Box::new(override_settings)))
+        .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.45);
+    assert_eq!(
+        rt.state.app.settings.dns_strategy,
+        DnsConfigStrategy::Override
+    );
+    assert!(rt.state.app.settings.ipv6);
+    assert!(rt.find("dns-mode-fakeip").is_some());
+    assert!(rt.find("set-dns-upstream").is_some());
+
+    rt.update(|s, _| {
+        s.app.page = Page::Dns;
+    });
+    rt.frame(0.50);
+    let ov_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(ov_texts.iter().any(|t| t.contains("Fake-IP · 加密上游")));
+    assert!(!ov_texts.iter().any(|t| t.contains("跟随订阅 DNS")));
+}

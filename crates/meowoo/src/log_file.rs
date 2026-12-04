@@ -57,6 +57,7 @@ impl RotatingFileState {
         if let Some(mut f) = self.file.take() {
             let _ = f.flush();
         }
+        refuse_symlink(&self.path)?;
         refuse_symlink(&self.backup_path)?;
         if self.path.exists() {
             fs::rename(&self.path, &self.backup_path)?;
@@ -270,5 +271,50 @@ mod tests {
 
         assert!(RotatingLogWriter::with_max_bytes(&logs_dir, 64).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotate_refuses_swapped_symlink_active_log_without_touching_external_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let logs_dir = tmp.path().join("logs");
+        let writer = RotatingLogWriter::with_max_bytes(&logs_dir, 64).expect("create log writer");
+
+        {
+            let mut w = writer.make_writer();
+            w.write_all(b"first-entry-012345678901234567890123456789\n")
+                .expect("write first entry");
+            w.flush().expect("flush");
+        }
+
+        let target = tmp.path().join("external.txt");
+        fs::write(&target, b"external-data").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let log_path = logs_dir.join(APP_LOG_FILE_NAME);
+        let backup_path = logs_dir.join(APP_LOG_BACKUP_NAME);
+        fs::remove_file(&log_path).unwrap();
+        std::os::unix::fs::symlink(&target, &log_path).unwrap();
+
+        {
+            let mut w = writer.make_writer();
+            let err = w
+                .write_all(b"second-entry-triggers-rotation-01234567890123456789\n")
+                .expect_err("rotation must refuse symlinked meowoo.log");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        assert!(
+            fs::symlink_metadata(&backup_path).is_err(),
+            "backup_path must not be created or turned into a symlink"
+        );
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o644,
+            "external symlink target permissions must remain 0o644"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "external-data");
     }
 }

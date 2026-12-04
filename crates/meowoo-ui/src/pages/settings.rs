@@ -2,9 +2,9 @@
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsMode, HelperServiceState, LogLevel, Port,
-    SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
-    UsageSourceState,
+    AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsConfigStrategy, DnsMode,
+    HelperServiceState, LogLevel, Port, SubscriptionKind, SystemProxyState, ThemePreference,
+    TunStatus, UiCommand, UpdateChannel, UsageSourceState,
 };
 use rune::{Cursor, El, Shadow, col, el, icon, row, text};
 
@@ -17,9 +17,10 @@ use crate::widgets::{
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://doh.pub/dns-query",
     "https://1.1.1.1/dns-query",
     "https://dns.google/dns-query",
-    "https://223.5.5.5/dns-query",
 ];
 
 pub fn view(s: &UiState, p: Palette) -> El {
@@ -1108,68 +1109,103 @@ fn apply_port(st: &mut UiState) {
 }
 
 fn dns_section(s: &UiState, p: Palette) -> El {
-    let mode_seg = seg_container(
-        "settings:dns-mode-seg",
-        p,
-        vec![
-            seg_item(
-                "dns-mode-fakeip",
-                "Fake-IP",
-                s.app.settings.dns_mode == DnsMode::FakeIp,
-                p,
-                |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::FakeIp)),
-            ),
-            seg_item(
-                "dns-mode-redir",
-                "Redir-Host",
-                s.app.settings.dns_mode == DnsMode::RedirHost,
-                p,
-                |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::RedirHost)),
-            ),
-        ],
-    );
+    let override_enabled = s.app.settings.dns_strategy.is_override();
+    let ipv6_enabled = s.app.settings.ipv6;
 
-    let current_up = s.app.settings.dns_upstream.clone();
-    let upstream_btn = el()
-        .key("set-dns-upstream")
-        .h(28.0)
-        .px(10.0)
-        .radius(7.0)
-        .fill(p.field_bg)
-        .border(1.0, p.line2)
-        .hover(p.nav_hover)
-        .cursor(Cursor::Pointer)
-        .center()
-        .on_press(move |st: &mut UiState| {
-            let idx = UPSTREAM_PRESETS
-                .iter()
-                .position(|&u| u == st.app.settings.dns_upstream)
-                .unwrap_or(0);
-            let next = UPSTREAM_PRESETS[(idx + 1) % UPSTREAM_PRESETS.len()];
-            st.dispatch(UiCommand::SetDnsUpstream(next.into()));
-        })
-        .child(text(current_up).font(mono(12.0, 400.0)).color(p.ink));
+    let override_sub = if override_enabled {
+        "已开启，使用下方 Meowoo 配置覆盖订阅 DNS 并忽略订阅 hosts"
+    } else {
+        "已关闭，优先保留订阅自带的 DNS 与 hosts 配置（缺省时自动回退内置）"
+    };
 
-    let body = card(p)
+    let mut card_el = card(p)
         .key("set-dns-card")
         .w_full()
         .child(setting_row(
-            "解析方式",
-            "Fake-IP 更快；Redir-Host 兼容性更好",
-            mode_seg,
+            "DNS 覆写",
+            override_sub,
+            switch_control("set-dns-override", override_enabled, false, p, move |st| {
+                let next = if override_enabled {
+                    DnsConfigStrategy::Subscription
+                } else {
+                    DnsConfigStrategy::Override
+                };
+                st.dispatch(UiCommand::SetDnsStrategy(next));
+            }),
             false,
             p,
         ))
         .child(setting_row(
-            "上游服务器",
-            "加密 DNS，点击切换预设",
-            upstream_btn,
-            true,
+            "IPv6",
+            "关闭可避免部分网络与订阅因 IPv6 解析引发连接异常",
+            switch_control("set-ipv6", ipv6_enabled, false, p, move |st| {
+                st.dispatch(UiCommand::SetIpv6(!ipv6_enabled));
+            }),
+            !override_enabled,
             p,
-        ))
-        .into_el();
+        ));
 
-    section("DNS", None, body, p)
+    if override_enabled {
+        let mode_seg = seg_container(
+            "settings:dns-mode-seg",
+            p,
+            vec![
+                seg_item(
+                    "dns-mode-fakeip",
+                    "Fake-IP",
+                    s.app.settings.dns_mode == DnsMode::FakeIp,
+                    p,
+                    |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::FakeIp)),
+                ),
+                seg_item(
+                    "dns-mode-redir",
+                    "Redir-Host",
+                    s.app.settings.dns_mode == DnsMode::RedirHost,
+                    p,
+                    |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::RedirHost)),
+                ),
+            ],
+        );
+
+        let current_up = s.app.settings.dns_upstream.clone();
+        let upstream_btn = el()
+            .key("set-dns-upstream")
+            .h(28.0)
+            .px(10.0)
+            .radius(7.0)
+            .fill(p.field_bg)
+            .border(1.0, p.line2)
+            .hover(p.nav_hover)
+            .cursor(Cursor::Pointer)
+            .center()
+            .on_press(move |st: &mut UiState| {
+                let idx = UPSTREAM_PRESETS
+                    .iter()
+                    .position(|&u| u == st.app.settings.dns_upstream)
+                    .unwrap_or(0);
+                let next = UPSTREAM_PRESETS[(idx + 1) % UPSTREAM_PRESETS.len()];
+                st.dispatch(UiCommand::SetDnsUpstream(next.into()));
+            })
+            .child(text(current_up).font(mono(12.0, 400.0)).color(p.ink));
+
+        card_el = card_el
+            .child(setting_row(
+                "解析方式",
+                "Fake-IP 更快；Redir-Host 兼容性更好",
+                mode_seg,
+                false,
+                p,
+            ))
+            .child(setting_row(
+                "上游服务器",
+                "加密 DNS，点击切换预设",
+                upstream_btn,
+                true,
+                p,
+            ));
+    }
+
+    section("DNS", None, card_el.into_el(), p)
 }
 
 fn app_update_section(s: &UiState, p: Palette) -> El {

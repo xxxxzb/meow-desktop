@@ -1,16 +1,23 @@
 //! Subscription whitelist config builder and direct subscription fetcher.
 //!
-//! Only `proxies`, `proxy-groups`, `proxy-providers`, `rules`, `rule-providers`, and `sub-rules`
-//! are taken from subscription YAML; Meowoo owns every other runtime key.
+//! Only `proxies`, `proxy-groups`, `proxy-providers`, `rules`, `rule-providers`, `sub-rules`,
+//! plus sanitized `dns` / `hosts` under `DnsConfigStrategy::Subscription`, are taken from
+//! subscription YAML; Meowoo owns every other runtime key.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::io::ErrorKind as IoErrorKind;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use meowoo_helper_proto::ALLOWED_LAN_SOURCES;
+use meowoo_helper_proto::{
+    ALLOWED_LAN_SOURCES, SAFE_SUBSCRIPTION_DNS_KEYS, sanitize_hosts_map, validate_dns_listen,
+};
 use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
-use meowoo_model::{AppSettings, OutboundMode, ResolvedRules, RuleOverlay, apply_rule_overlay};
+use meowoo_model::{
+    AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, OutboundMode, ResolvedRules, RuleOverlay,
+    apply_rule_overlay,
+};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -307,6 +314,229 @@ pub fn build_runtime_config(
     )
 }
 
+const DNS_SERVER_LIST_KEYS: &[&str] = &[
+    "proxy-server-nameserver",
+    "nameserver",
+    "direct-nameserver",
+    "default-nameserver",
+    "fallback",
+];
+
+fn build_override_dns_block(settings: &AppSettings) -> Value {
+    let mut nameservers: Vec<String> = Vec::with_capacity(2);
+    let primary = settings.dns_upstream.trim();
+    if !primary.is_empty() {
+        nameservers.push(primary.to_string());
+    }
+    if !nameservers.iter().any(|ns| ns == DEFAULT_DNS_UPSTREAM) {
+        nameservers.push(DEFAULT_DNS_UPSTREAM.to_string());
+    }
+    json!({
+        "enable": true,
+        "enhanced-mode": settings.dns_mode.as_yaml_str(),
+        "fake-ip-range": "198.18.0.1/16",
+        "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+        "nameserver": nameservers,
+        "fake-ip-filter": [
+            "*.lan",
+            "*.local",
+            "localhost.ptlogin2.qq.com",
+            "time.*.com",
+            "ntp.*.com"
+        ]
+    })
+}
+
+enum DnsListenResolution {
+    Keep(String),
+    Strip { stripped_port: Option<u16> },
+}
+
+fn parse_strict_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn resolve_subscription_dns_listen(raw: &str) -> DnsListenResolution {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DnsListenResolution::Strip {
+            stripped_port: None,
+        };
+    }
+    if validate_dns_listen(trimmed).is_ok() {
+        return DnsListenResolution::Keep(trimmed.to_string());
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        let port = addr.port();
+        if addr.ip().is_unspecified() {
+            if port >= 1024 {
+                let rewritten = match addr {
+                    SocketAddr::V4(_) => format!("127.0.0.1:{port}"),
+                    SocketAddr::V6(_) => format!("[::1]:{port}"),
+                };
+                return DnsListenResolution::Keep(rewritten);
+            }
+            return DnsListenResolution::Strip {
+                stripped_port: Some(port),
+            };
+        }
+        if addr.ip().is_loopback() {
+            return DnsListenResolution::Strip {
+                stripped_port: Some(port),
+            };
+        }
+        return DnsListenResolution::Strip {
+            stripped_port: None,
+        };
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && let Some(port) = parse_strict_port(port_str)
+    {
+        if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host == "0.0.0.0" {
+            if port >= 1024 {
+                return DnsListenResolution::Keep(format!("127.0.0.1:{port}"));
+            }
+            return DnsListenResolution::Strip {
+                stripped_port: Some(port),
+            };
+        }
+        if host == "::" || host == "::1" {
+            if port >= 1024 {
+                return DnsListenResolution::Keep(format!("[::1]:{port}"));
+            }
+            return DnsListenResolution::Strip {
+                stripped_port: Some(port),
+            };
+        }
+    }
+    DnsListenResolution::Strip {
+        stripped_port: None,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn nameserver_targets_loopback_port(entry: &str, stripped_port: u16) -> bool {
+    let trimmed = entry.trim();
+    let before_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (default_port, rest) = if let Some((scheme, after_scheme)) = before_frag.split_once("://") {
+        let port = match scheme.to_ascii_lowercase().as_str() {
+            "udp" | "tcp" => Some(53),
+            "tls" | "quic" => Some(853),
+            "https" | "h3" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        };
+        (port, after_scheme)
+    } else {
+        (Some(53), before_frag)
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    if authority.is_empty() {
+        return false;
+    }
+    if let Ok(sock) = authority.parse::<SocketAddr>() {
+        return sock.ip().is_loopback() && sock.port() == stripped_port;
+    }
+    if let Ok(ip) = authority.parse::<IpAddr>() {
+        return ip.is_loopback() && default_port == Some(stripped_port);
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((host_inner, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !is_loopback_host(host_inner) {
+            return false;
+        }
+        if tail.is_empty() {
+            return default_port == Some(stripped_port);
+        }
+        return tail
+            .strip_prefix(':')
+            .and_then(parse_strict_port)
+            .is_some_and(|p| p == stripped_port);
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && let Some(port) = parse_strict_port(port_str)
+    {
+        return is_loopback_host(host) && port == stripped_port;
+    }
+    is_loopback_host(authority) && default_port == Some(stripped_port)
+}
+
+fn prune_dangling_loopback_nameservers(clean: &mut Map<String, Value>, stripped_port: u16) {
+    for &key in DNS_SERVER_LIST_KEYS {
+        match clean.get_mut(key) {
+            Some(Value::Array(arr)) => {
+                arr.retain(|item| {
+                    !item
+                        .as_str()
+                        .is_some_and(|s| nameserver_targets_loopback_port(s, stripped_port))
+                });
+                if arr.is_empty() {
+                    clean.remove(key);
+                }
+            }
+            Some(Value::String(s)) if nameserver_targets_loopback_port(s, stripped_port) => {
+                clean.remove(key);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_non_empty_nameserver(dns: &Map<String, Value>) -> bool {
+    dns.get("nameserver")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+}
+
+fn build_subscription_dns_block(sub_dns: &Map<String, Value>, tun_enabled: bool) -> Option<Value> {
+    let mut clean: Map<String, Value> = Map::new();
+    for &key in SAFE_SUBSCRIPTION_DNS_KEYS {
+        if let Some(val) = sub_dns.get(key)
+            && !val.is_null()
+        {
+            clean.insert(key.into(), val.clone());
+        }
+    }
+    if let Some(listen_raw) = sub_dns.get("listen").and_then(Value::as_str) {
+        match resolve_subscription_dns_listen(listen_raw) {
+            DnsListenResolution::Keep(addr) => {
+                clean.insert("listen".into(), Value::String(addr));
+            }
+            DnsListenResolution::Strip { stripped_port } => {
+                if let Some(port) = stripped_port {
+                    prune_dangling_loopback_nameservers(&mut clean, port);
+                }
+            }
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    if tun_enabled {
+        clean.insert("enable".into(), json!(true));
+    }
+    let dns_enabled = clean
+        .get("enable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if dns_enabled && !has_non_empty_nameserver(&clean) {
+        return None;
+    }
+    Some(Value::Object(clean))
+}
+
 /// Builds a complete runtime `config.yaml` using an explicit `RuleOverlay` (e.g. when validating a
 /// candidate subscription before making it active).
 pub fn build_runtime_config_with_overlay(
@@ -316,13 +546,25 @@ pub fn build_runtime_config_with_overlay(
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
 ) -> Result<String, ConfigGenError> {
+    let sub_map = match subscription_yaml {
+        Some(raw_yaml) => {
+            let parsed: Value = serde_saphyr::from_str(raw_yaml)
+                .map_err(|e| ConfigGenError::YamlParse(e.to_string()))?;
+            let Value::Object(map) = parsed else {
+                return Err(ConfigGenError::NotAMapping);
+            };
+            Some(map)
+        }
+        None => None,
+    };
+
     let mut out: Map<String, Value> = Map::new();
 
     // App-owned keys
     out.insert("mixed-port".into(), json!(settings.mixed_port.get()));
     out.insert("mode".into(), json!(mode.as_api_str()));
     out.insert("log-level".into(), json!(settings.log_level.as_api_str()));
-    out.insert("ipv6".into(), json!(false));
+    out.insert("ipv6".into(), json!(settings.ipv6));
     out.insert("allow-lan".into(), json!(settings.allow_lan));
     if settings.allow_lan {
         out.insert("bind-address".into(), json!("*"));
@@ -331,26 +573,23 @@ pub fn build_runtime_config_with_overlay(
         out.insert("bind-address".into(), json!("127.0.0.1"));
     }
 
-    out.insert(
-        "dns".into(),
-        json!({
-            "enable": true,
-            "enhanced-mode": settings.dns_mode.as_yaml_str(),
-            "fake-ip-range": "198.18.0.1/16",
-            "default-nameserver": ["223.5.5.5", "1.1.1.1"],
-            "nameserver": [
-                settings.dns_upstream,
-                "https://223.5.5.5/dns-query"
-            ],
-            "fake-ip-filter": [
-                "*.lan",
-                "*.local",
-                "localhost.ptlogin2.qq.com",
-                "time.*.com",
-                "ntp.*.com"
-            ]
-        }),
-    );
+    let dns_block = match settings.dns_strategy {
+        DnsConfigStrategy::Subscription => sub_map
+            .as_ref()
+            .and_then(|map| map.get("dns"))
+            .and_then(Value::as_object)
+            .and_then(|sub_dns| build_subscription_dns_block(sub_dns, tun_enabled))
+            .unwrap_or_else(|| build_override_dns_block(settings)),
+        DnsConfigStrategy::Override => build_override_dns_block(settings),
+    };
+    out.insert("dns".into(), dns_block);
+
+    if settings.dns_strategy == DnsConfigStrategy::Subscription
+        && let Some(hosts_val) = sub_map.as_ref().and_then(|map| map.get("hosts"))
+        && let Some(clean_hosts) = sanitize_hosts_map(hosts_val)
+    {
+        out.insert("hosts".into(), Value::Object(clean_hosts));
+    }
 
     if tun_enabled {
         out.insert(
@@ -367,13 +606,8 @@ pub fn build_runtime_config_with_overlay(
     // Subscription-owned keys (strictly filtered through SUBSCRIPTION_WHITELIST)
     let mut has_groups = false;
     let mut base_rules = vec![DEFAULT_BOOTSTRAP_RULE.to_string()];
-    if let Some(raw_yaml) = subscription_yaml {
-        let parsed: Value = serde_saphyr::from_str(raw_yaml)
-            .map_err(|e| ConfigGenError::YamlParse(e.to_string()))?;
-        let Value::Object(map) = parsed else {
-            return Err(ConfigGenError::NotAMapping);
-        };
-        base_rules = extract_base_rules_from_map(&map);
+    if let Some(map) = sub_map.as_ref() {
+        base_rules = extract_base_rules_from_map(map);
         for &allowed in SUBSCRIPTION_WHITELIST {
             if allowed == "rules" {
                 continue;
@@ -594,6 +828,412 @@ rules:
         assert!(parsed.get("tun").is_none());
         assert_eq!(parsed["proxies"][0]["name"], "JP-01");
         assert_eq!(parsed["bind-address"], "127.0.0.1");
+        assert!(parsed["dns"].get("listen").is_none());
+        assert_eq!(parsed["ipv6"], false);
+        assert!(parsed["dns"].get("ipv6").is_none());
+        assert_eq!(
+            parsed["dns"]["default-nameserver"],
+            json!(["223.5.5.5", "119.29.29.29"])
+        );
+        assert_eq!(
+            parsed["dns"]["nameserver"],
+            json!(["https://223.5.5.5/dns-query"])
+        );
+    }
+
+    #[test]
+    fn subscription_strategy_preserves_safe_dns_and_hosts_and_strips_unsafe_keys() {
+        let sub = r#"
+hosts:
+  edge-alias.example.test: edge-origin.example.test
+  multi.example.test:
+    - 198.51.100.1
+    - 198.51.100.2
+  bad host.test: 198.51.100.3
+  bad-val.test: "198.51.100.4\ninjected"
+dns:
+  enable: false
+  ipv6: true
+  listen: 127.0.0.1:7874
+  use-hosts: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "services.example.test"
+  default-nameserver:
+    - 223.5.5.5
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+  nameserver:
+    - https://doh.pub/dns-query
+  respect-rules: true
+  nftset:
+    cn: inet#table#set
+  unlisted-evil-key: true
+proxies:
+  - name: JP-01
+    type: direct
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - JP-01
+rules:
+  - MATCH,节点选择
+"#;
+        let settings = AppSettings::default();
+        let out_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();
+        let parsed: Value = serde_saphyr::from_str(&out_yaml).unwrap();
+
+        assert_eq!(parsed["ipv6"], false);
+        assert!(parsed["dns"].get("ipv6").is_none());
+        assert!(parsed["dns"].get("respect-rules").is_none());
+        assert_eq!(parsed["dns"]["enable"], false);
+        assert_eq!(parsed["dns"]["listen"], "127.0.0.1:7874");
+        assert_eq!(parsed["dns"]["use-hosts"], true);
+        assert_eq!(
+            parsed["dns"]["proxy-server-nameserver"],
+            json!(["udp://127.0.0.1:7874"])
+        );
+        assert_eq!(
+            parsed["dns"]["nameserver"],
+            json!(["https://doh.pub/dns-query"])
+        );
+        assert!(parsed["dns"].get("nftset").is_none());
+        assert!(parsed["dns"].get("unlisted-evil-key").is_none());
+        assert_eq!(
+            parsed["hosts"]["edge-alias.example.test"],
+            "edge-origin.example.test"
+        );
+        assert_eq!(
+            parsed["hosts"]["multi.example.test"],
+            json!(["198.51.100.1", "198.51.100.2"])
+        );
+        assert!(parsed["hosts"].get("bad host.test").is_none());
+        assert!(parsed["hosts"].get("bad-val.test").is_none());
+
+        let tun_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, true, Some(sub)).unwrap();
+        let tun_parsed: Value = serde_saphyr::from_str(&tun_yaml).unwrap();
+        assert_eq!(tun_parsed["dns"]["enable"], true);
+        assert!(tun_parsed["dns"].get("ipv6").is_none());
+    }
+
+    #[test]
+    fn subscription_strategy_strips_unsafe_listen_and_falls_back_when_no_dns_present() {
+        let sub_unsafe_listen = r#"
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  nameserver:
+    - https://doh.pub/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let settings = AppSettings::default();
+        let yaml = build_runtime_config(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(sub_unsafe_listen),
+        )
+        .unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert!(parsed["dns"].get("listen").is_none());
+        assert_eq!(
+            parsed["dns"]["nameserver"],
+            json!(["https://doh.pub/dns-query"])
+        );
+
+        let sub_no_dns = r#"
+hosts:
+  alias.example.test: 198.51.100.9
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let fallback_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_no_dns)).unwrap();
+        let fb: Value = serde_saphyr::from_str(&fallback_yaml).unwrap();
+        assert_eq!(fb["dns"]["enable"], true);
+        assert_eq!(
+            fb["dns"]["default-nameserver"],
+            json!(["223.5.5.5", "119.29.29.29"])
+        );
+        assert_eq!(
+            fb["dns"]["nameserver"],
+            json!(["https://223.5.5.5/dns-query"])
+        );
+        assert_eq!(fb["hosts"]["alias.example.test"], "198.51.100.9");
+    }
+
+    #[test]
+    fn override_strategy_replaces_subscription_dns_drops_hosts_and_deduplicates_nameservers() {
+        let sub = r#"
+hosts:
+  alias.example.test: 198.51.100.9
+dns:
+  enable: true
+  listen: 127.0.0.1:7874
+  nameserver:
+    - https://doh.pub/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let mut settings = AppSettings {
+            dns_strategy: DnsConfigStrategy::Override,
+            ipv6: true,
+            dns_upstream: "https://223.5.5.5/dns-query".into(),
+            ..AppSettings::default()
+        };
+        let yaml = build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(parsed["ipv6"], true);
+        assert!(parsed["dns"].get("ipv6").is_none());
+        assert!(parsed.get("hosts").is_none());
+        assert!(parsed["dns"].get("listen").is_none());
+        assert_eq!(
+            parsed["dns"]["nameserver"],
+            json!(["https://223.5.5.5/dns-query"])
+        );
+
+        settings.dns_upstream = "   ".into();
+        let blank_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();
+        let blank_parsed: Value = serde_saphyr::from_str(&blank_yaml).unwrap();
+        assert_eq!(
+            blank_parsed["dns"]["nameserver"],
+            json!(["https://223.5.5.5/dns-query"])
+        );
+
+        settings.dns_upstream = "https://1.1.1.1/dns-query".into();
+        let custom_yaml =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();
+        let custom_parsed: Value = serde_saphyr::from_str(&custom_yaml).unwrap();
+        assert_eq!(
+            custom_parsed["dns"]["nameserver"],
+            json!(["https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"])
+        );
+    }
+
+    #[test]
+    fn subscription_empty_or_omitted_nameserver_falls_back_to_builtin_dns() {
+        let settings = AppSettings::default();
+        for (label, tun, sub) in [
+            (
+                "empty nameserver array",
+                false,
+                "dns:\n  enable: true\n  nameserver: []\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+            ),
+            (
+                "omitted nameserver",
+                false,
+                "dns:\n  enable: true\n  enhanced-mode: fake-ip\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+            ),
+            (
+                "whitespace-only nameserver",
+                false,
+                "dns:\n  enable: true\n  nameserver:\n    - \"   \"\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+            ),
+            (
+                "dns enable false forced on under TUN without nameserver",
+                true,
+                "dns:\n  enable: false\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+            ),
+        ] {
+            let yaml = build_runtime_config(&settings, OutboundMode::Rule, tun, Some(sub)).unwrap();
+            let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+            assert_eq!(parsed["dns"]["enable"], true, "{label}");
+            assert_eq!(
+                parsed["dns"]["nameserver"],
+                json!([DEFAULT_DNS_UPSTREAM]),
+                "{label}"
+            );
+            assert!(parsed["dns"].get("ipv6").is_none(), "{label}");
+        }
+
+        // Without TUN, `dns: { enable: false }` stays disabled (meow uses system DNS).
+        let disabled_yaml = build_runtime_config(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some("dns:\n  enable: false\nproxies: []\nrules:\n  - MATCH,DIRECT\n"),
+        )
+        .unwrap();
+        let disabled_parsed: Value = serde_saphyr::from_str(&disabled_yaml).unwrap();
+        assert_eq!(disabled_parsed["dns"]["enable"], false);
+    }
+
+    #[test]
+    fn subscription_dns_listen_rewrites_unprivileged_wildcards_and_prunes_dangling_privileged_refs()
+    {
+        let settings = AppSettings::default();
+
+        for (raw_listen, expected_listen) in [
+            ("0.0.0.0:1053", "127.0.0.1:1053"),
+            (":1053", "127.0.0.1:1053"),
+            ("localhost:1053", "127.0.0.1:1053"),
+            ("[::]:1053", "[::1]:1053"),
+            ("::1:1053", "[::1]:1053"),
+            (":::1053", "[::1]:1053"),
+        ] {
+            let sub = format!(
+                r#"
+dns:
+  enable: true
+  listen: "{raw_listen}"
+  proxy-server-nameserver:
+    - udp://127.0.0.1:1053
+  nameserver:
+    - https://223.5.5.5/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#
+            );
+            let yaml =
+                build_runtime_config(&settings, OutboundMode::Rule, false, Some(&sub)).unwrap();
+            let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+            assert_eq!(
+                parsed["dns"]["listen"], expected_listen,
+                "listen '{raw_listen}' should rewrite to '{expected_listen}'"
+            );
+            assert!(validate_dns_listen(expected_listen).is_ok());
+            assert_eq!(
+                parsed["dns"]["proxy-server-nameserver"],
+                json!(["udp://127.0.0.1:1053"]),
+                "loopback proxy-server-nameserver must be preserved when listen is rewritten"
+            );
+        }
+
+        // Privileged listen is stripped and loopback references targeting its port are pruned.
+        for priv_listen in ["0.0.0.0:53", "127.0.0.1:53", "localhost:53", "[::]:53"] {
+            let sub = format!(
+                r#"
+dns:
+  enable: true
+  listen: "{priv_listen}"
+  proxy-server-nameserver:
+    - udp://127.0.0.1:53
+    - tcp://[::1]:53#DIRECT
+  default-nameserver:
+    - 127.0.0.1
+    - 223.5.5.5
+  direct-nameserver:
+    - localhost:53
+  fallback:
+    - "::1"
+    - https://1.1.1.1/dns-query
+  nameserver:
+    - udp://127.0.0.1:53
+    - https://doh.pub/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#
+            );
+            let yaml =
+                build_runtime_config(&settings, OutboundMode::Rule, false, Some(&sub)).unwrap();
+            let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+            assert!(parsed["dns"].get("listen").is_none(), "{priv_listen}");
+            assert!(
+                parsed["dns"].get("proxy-server-nameserver").is_none(),
+                "{priv_listen}: emptied proxy-server-nameserver key should be removed"
+            );
+            assert!(
+                parsed["dns"].get("direct-nameserver").is_none(),
+                "{priv_listen}: emptied direct-nameserver key should be removed"
+            );
+            assert_eq!(parsed["dns"]["default-nameserver"], json!(["223.5.5.5"]));
+            assert_eq!(
+                parsed["dns"]["fallback"],
+                json!(["https://1.1.1.1/dns-query"])
+            );
+            assert_eq!(
+                parsed["dns"]["nameserver"],
+                json!(["https://doh.pub/dns-query"])
+            );
+        }
+
+        // If pruning dangling loopback references empties `nameserver`, fall back to built-in DNS.
+        let sub_only_loopback_ns = r#"
+dns:
+  enable: true
+  listen: 0.0.0.0:53
+  nameserver:
+    - udp://127.0.0.1:53
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let yaml = build_runtime_config(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(sub_only_loopback_ns),
+        )
+        .unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert!(parsed["dns"].get("listen").is_none());
+        assert_eq!(parsed["dns"]["nameserver"], json!([DEFAULT_DNS_UPSTREAM]));
+    }
+
+    #[test]
+    fn non_localhost_ipv4_loopback_dns_listen_is_stripped_and_prunes_loopback_refs() {
+        let settings = AppSettings::default();
+
+        // macOS `lo0` only binds 127.0.0.1/::1 by default; 127.0.0.53:1053 must be stripped
+        // along with dangling loopback references targeting its port.
+        let sub_53 = r#"
+dns:
+  enable: true
+  listen: 127.0.0.53:1053
+  proxy-server-nameserver:
+    - udp://127.0.0.53:1053
+    - udp://127.0.0.1:1053
+  nameserver:
+    - https://doh.pub/dns-query
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let yaml_53 =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_53)).unwrap();
+        let parsed_53: Value = serde_saphyr::from_str(&yaml_53).unwrap();
+        assert!(parsed_53["dns"].get("listen").is_none());
+        assert!(parsed_53["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(
+            parsed_53["dns"]["nameserver"],
+            json!(["https://doh.pub/dns-query"])
+        );
+
+        // When pruning non-localhost loopback refs empties `nameserver`, fall back to built-in DNS.
+        let sub_2 = r#"
+dns:
+  enable: true
+  listen: 127.0.0.2:7874
+  proxy-server-nameserver:
+    - udp://127.0.0.2:7874
+  nameserver:
+    - udp://127.0.0.2:7874
+proxies: []
+rules:
+  - MATCH,DIRECT
+"#;
+        let yaml_2 =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_2)).unwrap();
+        let parsed_2: Value = serde_saphyr::from_str(&yaml_2).unwrap();
+        assert!(parsed_2["dns"].get("listen").is_none());
+        assert!(parsed_2["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(parsed_2["dns"]["nameserver"], json!([DEFAULT_DNS_UPSTREAM]));
+        assert_eq!(
+            parsed_2["dns"]["default-nameserver"],
+            json!(["223.5.5.5", "119.29.29.29"])
+        );
     }
 
     #[test]

@@ -69,18 +69,41 @@ fn default_auto_check_app_update() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// Controls whether Meowoo preserves subscription-provided DNS & hosts configuration or
+/// overrides DNS with Meowoo's built-in settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DnsConfigStrategy {
+    #[default]
+    Subscription,
+    Override,
+}
+
+impl DnsConfigStrategy {
+    #[must_use]
+    pub const fn is_override(self) -> bool {
+        matches!(self, Self::Override)
+    }
+}
+
+/// Default domestic-first DNS-over-HTTPS upstream used by `DnsConfigStrategy::Override`.
+pub const DEFAULT_DNS_UPSTREAM: &str = "https://223.5.5.5/dns-query";
+
+/// Legacy v0.4.2 default DoH upstream migrated on load when `dns_strategy` is absent.
+const LEGACY_DEFAULT_DNS_UPSTREAM: &str = "https://1.1.1.1/dns-query";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
     pub theme: ThemePreference,
     pub color_theme: ColorTheme,
     pub mixed_port: Port,
     pub allow_lan: bool,
+    pub dns_strategy: DnsConfigStrategy,
+    pub ipv6: bool,
     pub dns_mode: DnsMode,
     pub dns_upstream: String,
     pub log_level: LogLevel,
     pub launch_at_login: bool,
-    #[serde(default = "default_auto_check_app_update")]
     pub auto_check_app_update: bool,
     pub update_channel: UpdateChannel,
     pub active_subscription_id: Option<String>,
@@ -93,6 +116,97 @@ pub struct AppSettings {
     pub usage_estimates: BTreeMap<String, StatsUsageConfig>,
 }
 
+fn deserialize_present_dns_strategy<'de, D>(
+    deserializer: D,
+) -> Result<Option<DnsConfigStrategy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    DnsConfigStrategy::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawAppSettings {
+    theme: ThemePreference,
+    color_theme: ColorTheme,
+    mixed_port: Port,
+    allow_lan: bool,
+    #[serde(default, deserialize_with = "deserialize_present_dns_strategy")]
+    dns_strategy: Option<DnsConfigStrategy>,
+    ipv6: bool,
+    dns_mode: DnsMode,
+    dns_upstream: String,
+    log_level: LogLevel,
+    launch_at_login: bool,
+    #[serde(default = "default_auto_check_app_update")]
+    auto_check_app_update: bool,
+    update_channel: UpdateChannel,
+    active_subscription_id: Option<String>,
+    subscriptions: Vec<SubscriptionMeta>,
+    #[serde(default)]
+    rule_overlays: BTreeMap<String, RuleOverlay>,
+    #[serde(default)]
+    usage_estimates: BTreeMap<String, StatsUsageConfig>,
+}
+
+impl Default for RawAppSettings {
+    fn default() -> Self {
+        let d = AppSettings::default();
+        Self {
+            theme: d.theme,
+            color_theme: d.color_theme,
+            mixed_port: d.mixed_port,
+            allow_lan: d.allow_lan,
+            dns_strategy: None,
+            ipv6: d.ipv6,
+            dns_mode: d.dns_mode,
+            dns_upstream: d.dns_upstream,
+            log_level: d.log_level,
+            launch_at_login: d.launch_at_login,
+            auto_check_app_update: d.auto_check_app_update,
+            update_channel: d.update_channel,
+            active_subscription_id: d.active_subscription_id,
+            subscriptions: d.subscriptions,
+            rule_overlays: d.rule_overlays,
+            usage_estimates: d.usage_estimates,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawAppSettings::deserialize(deserializer)?;
+        let dns_upstream =
+            if raw.dns_strategy.is_none() && raw.dns_upstream == LEGACY_DEFAULT_DNS_UPSTREAM {
+                DEFAULT_DNS_UPSTREAM.into()
+            } else {
+                raw.dns_upstream
+            };
+        Ok(Self {
+            theme: raw.theme,
+            color_theme: raw.color_theme,
+            mixed_port: raw.mixed_port,
+            allow_lan: raw.allow_lan,
+            dns_strategy: raw.dns_strategy.unwrap_or_default(),
+            ipv6: raw.ipv6,
+            dns_mode: raw.dns_mode,
+            dns_upstream,
+            log_level: raw.log_level,
+            launch_at_login: raw.launch_at_login,
+            auto_check_app_update: raw.auto_check_app_update,
+            update_channel: raw.update_channel,
+            active_subscription_id: raw.active_subscription_id,
+            subscriptions: raw.subscriptions,
+            rule_overlays: raw.rule_overlays,
+            usage_estimates: raw.usage_estimates,
+        })
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -100,8 +214,10 @@ impl Default for AppSettings {
             color_theme: ColorTheme::Catppuccin,
             mixed_port: Port::DEFAULT_MIXED,
             allow_lan: false,
+            dns_strategy: DnsConfigStrategy::Subscription,
+            ipv6: false,
             dns_mode: DnsMode::FakeIp,
-            dns_upstream: "https://1.1.1.1/dns-query".into(),
+            dns_upstream: DEFAULT_DNS_UPSTREAM.into(),
             log_level: LogLevel::Info,
             launch_at_login: false,
             auto_check_app_update: default_auto_check_app_update(),
@@ -399,6 +515,9 @@ mod tests {
         let parsed = AppSettings::deserialize(de).expect("legacy map must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
         assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
+        assert_eq!(parsed.dns_strategy, DnsConfigStrategy::Subscription);
+        assert!(!parsed.ipv6);
+        assert_eq!(parsed.dns_upstream, "https://223.5.5.5/dns-query");
 
         // Verify kebab-case serde names for all 4 presets.
         for preset in ColorTheme::ALL {
@@ -407,6 +526,75 @@ mod tests {
             assert_eq!(decoded, preset);
         }
         assert!(parsed.rule_overlays.is_empty());
+        assert!(parsed.usage_estimates.is_empty());
+    }
+
+    #[test]
+    fn dns_strategy_and_ipv6_defaults_and_serde_roundtrip() {
+        use serde::de::value::{Error as DeError, StrDeserializer};
+        use serde::de::{Deserialize, IntoDeserializer};
+
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.dns_strategy, DnsConfigStrategy::Subscription);
+        assert!(!defaults.dns_strategy.is_override());
+        assert!(!defaults.ipv6);
+        assert_eq!(defaults.dns_upstream, "https://223.5.5.5/dns-query");
+
+        let sub_de: StrDeserializer<'_, DeError> = "subscription".into_deserializer();
+        assert_eq!(
+            DnsConfigStrategy::deserialize(sub_de).expect("subscription deserializes"),
+            DnsConfigStrategy::Subscription
+        );
+        let ov_de: StrDeserializer<'_, DeError> = "override".into_deserializer();
+        let ov = DnsConfigStrategy::deserialize(ov_de).expect("override deserializes");
+        assert_eq!(ov, DnsConfigStrategy::Override);
+        assert!(ov.is_override());
+    }
+
+    #[test]
+    fn legacy_settings_migrates_old_default_dns_upstream_only_when_dns_strategy_absent() {
+        use serde::de::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
+
+        // Case 1: v0.4.2 settings without `dns_strategy` and old default 1.1.1.1 -> migrate to 223.5.5.5.
+        let legacy_default = vec![("dns_upstream", "https://1.1.1.1/dns-query")];
+        let migrated = AppSettings::deserialize(MapDeserializer::<_, DeError>::new(
+            legacy_default.into_iter(),
+        ))
+        .expect("legacy default deserializes");
+        assert_eq!(migrated.dns_strategy, DnsConfigStrategy::Subscription);
+        assert_eq!(migrated.dns_upstream, DEFAULT_DNS_UPSTREAM);
+
+        // Case 2: v0.4.2 settings without `dns_strategy` and custom upstream -> preserve custom.
+        let legacy_custom = vec![("dns_upstream", "https://dns.google/dns-query")];
+        let preserved_custom = AppSettings::deserialize(MapDeserializer::<_, DeError>::new(
+            legacy_custom.into_iter(),
+        ))
+        .expect("legacy custom deserializes");
+        assert_eq!(
+            preserved_custom.dns_strategy,
+            DnsConfigStrategy::Subscription
+        );
+        assert_eq!(
+            preserved_custom.dns_upstream,
+            "https://dns.google/dns-query"
+        );
+
+        // Case 3: new settings with explicit `dns_strategy` and 1.1.1.1 -> preserve 1.1.1.1.
+        for (strategy_str, expected_strategy) in [
+            ("override", DnsConfigStrategy::Override),
+            ("subscription", DnsConfigStrategy::Subscription),
+        ] {
+            let explicit = vec![
+                ("dns_strategy", strategy_str),
+                ("dns_upstream", "https://1.1.1.1/dns-query"),
+            ];
+            let parsed =
+                AppSettings::deserialize(MapDeserializer::<_, DeError>::new(explicit.into_iter()))
+                    .expect("explicit strategy deserializes");
+            assert_eq!(parsed.dns_strategy, expected_strategy);
+            assert_eq!(parsed.dns_upstream, "https://1.1.1.1/dns-query");
+        }
     }
 
     #[test]

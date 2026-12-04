@@ -252,6 +252,14 @@ static SCENES: &[SceneSpec] = &[
     ("settings-light", |s| {
         load_scene(s, Page::Settings, ThemePreference::Light, false)
     }),
+    ("settings-dns-override", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Dark, false);
+        s.app.settings.dns_strategy = meowoo_model::DnsConfigStrategy::Override;
+    }),
+    ("settings-dns-override-light", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Light, false);
+        s.app.settings.dns_strategy = meowoo_model::DnsConfigStrategy::Override;
+    }),
     ("settings-other-app", |s| {
         load_sysproxy_conflict_scene(
             s,

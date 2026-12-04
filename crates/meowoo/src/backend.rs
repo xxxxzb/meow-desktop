@@ -2068,7 +2068,7 @@ async fn handle_command<
                         .active_rule_overlay_mut()
                         .set_disabled(rule_ref, disabled);
                     settings.prune_empty_rule_overlay(scope_id.as_deref());
-                    save_settings(dirs, settings);
+                    persist_and_sync_settings(dirs, settings, emit);
                 }
                 if let Ok(r) = c.rules().await {
                     emit.send(BackendEvent::Rules(r));
@@ -2110,7 +2110,7 @@ async fn handle_command<
                             .active_rule_overlay_mut()
                             .record_move(moved, placement, &base);
                         settings.prune_empty_rule_overlay(scope_id.as_deref());
-                        save_settings(dirs, settings);
+                        persist_and_sync_settings(dirs, settings, emit);
                         sync_runtime_config_on_disk(
                             dirs,
                             settings,
@@ -2136,7 +2136,7 @@ async fn handle_command<
                     emit.toast_formatted_error("添加规则失败", format_client_error(&e));
                 } else {
                     settings.active_rule_overlay_mut().record_append(trimmed);
-                    save_settings(dirs, settings);
+                    persist_and_sync_settings(dirs, settings, emit);
                     sync_runtime_config_on_disk(
                         dirs,
                         settings,
@@ -2243,10 +2243,11 @@ async fn handle_command<
             let old_port = *active_port;
             if new_port == old_port {
                 settings.mixed_port = new_port;
-                save_settings(dirs, settings);
+                persist_and_sync_settings(dirs, settings, emit);
                 return;
             }
             if !is_loopback_port_free(new_port.get()) {
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
                 emit.toast(
                     ToastLevel::Error,
                     format!("端口 {} 已被占用", new_port.get()),
@@ -2281,7 +2282,7 @@ async fn handle_command<
                 Ok(()) => {
                     *active_port = new_port;
                     settings.mixed_port = new_port;
-                    save_settings(dirs, settings);
+                    persist_and_sync_settings(dirs, settings, emit);
                     emit.send(BackendEvent::ActivePort(new_port));
                     sysproxy_coord
                         .settle_for_port_change(old_port.get(), new_port.get(), emit)
@@ -2300,6 +2301,7 @@ async fn handle_command<
                     );
                 }
                 Err(err) => {
+                    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
                     emit.toast_formatted_error(
                         "修改代理端口失败（已回滚）",
                         format_text_error(
@@ -2333,11 +2335,54 @@ async fn handle_command<
             .await
             {
                 settings.allow_lan = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
                 if let Some(c) = client.as_ref()
                     && let Ok(cfg) = c.configs().await
                 {
                     emit.send(BackendEvent::Config(cfg));
                 }
+            }
+        }
+        UiCommand::SetDnsStrategy(strategy) => {
+            let prev = settings.dns_strategy;
+            settings.dns_strategy = strategy;
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                streams.visibility(),
+                emit,
+            )
+            .await
+            {
+                settings.dns_strategy = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+            }
+        }
+        UiCommand::SetIpv6(enabled) => {
+            let prev = settings.ipv6;
+            settings.ipv6 = enabled;
+            if !apply_settings_change(
+                dirs,
+                store,
+                settings,
+                *active_port,
+                *mode,
+                machine,
+                helper,
+                client,
+                streams.visibility(),
+                emit,
+            )
+            .await
+            {
+                settings.ipv6 = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetDnsMode(m) => {
@@ -2358,6 +2403,7 @@ async fn handle_command<
             .await
             {
                 settings.dns_mode = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetDnsUpstream(up) => {
@@ -2378,11 +2424,12 @@ async fn handle_command<
             .await
             {
                 settings.dns_upstream = prev;
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
         }
         UiCommand::SetLogLevel(level) => {
             settings.log_level = level;
-            save_settings(dirs, settings);
+            persist_and_sync_settings(dirs, settings, emit);
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.set_log_level(level).await {
                     emit.toast_formatted_error("切换日志级别失败", format_client_error(&e));
@@ -2394,9 +2441,10 @@ async fn handle_command<
         UiCommand::SetLaunchAtLogin(enabled) => match set_launch_at_login(enabled) {
             Ok(()) => {
                 settings.launch_at_login = enabled;
-                save_settings(dirs, settings);
+                persist_and_sync_settings(dirs, settings, emit);
             }
             Err(e) => {
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
                 let formatted = format_login_item_error(&e);
                 emit.toast_with_detail(
                     ToastLevel::Info,
@@ -2409,7 +2457,7 @@ async fn handle_command<
         UiCommand::SetAutoCheckAppUpdate(enabled) => {
             settings.auto_check_app_update = enabled;
             app_updater.set_auto_check(enabled);
-            save_settings(dirs, settings);
+            persist_and_sync_settings(dirs, settings, emit);
         }
         UiCommand::CheckAppUpdate => {
             let _ = step_app_update(
@@ -2472,7 +2520,7 @@ async fn handle_command<
         }
         UiCommand::SetUpdateChannel(ch) => {
             settings.update_channel = ch;
-            save_settings(dirs, settings);
+            persist_and_sync_settings(dirs, settings, emit);
         }
         UiCommand::CheckCoreUpdate => {
             let cur = machine
@@ -2498,6 +2546,7 @@ async fn handle_command<
         }
         UiCommand::StartCoreUpgrade { version, channel } => {
             settings.update_channel = channel;
+            persist_and_sync_settings(dirs, settings, emit);
             let fx = machine.step(CoreEvent::UpgradeRequested {
                 target_version: version,
             });
@@ -3110,7 +3159,7 @@ async fn handle_command<
                     emit.toast(ToastLevel::Success, "已删除订阅", None);
                 }
             } else {
-                save_settings(dirs, settings);
+                persist_and_sync_settings(dirs, settings, emit);
                 emit.toast(ToastLevel::Success, "已删除订阅", None);
             }
         }
@@ -3181,7 +3230,7 @@ async fn handle_command<
             settings.theme = next.theme;
             settings.color_theme = next.color_theme;
             settings.usage_estimates = next.usage_estimates;
-            save_settings(dirs, settings);
+            persist_and_sync_settings(dirs, settings, emit);
         }
         UiCommand::SetUiVisibility {
             main_visible,
@@ -4612,7 +4661,7 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
             false
         }
     } else {
-        save_settings(dirs, settings);
+        persist_and_sync_settings(dirs, settings, emit);
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
             settings.active_subscription_id.clone(),
@@ -4736,7 +4785,7 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
         settings.active_subscription_id = prev_active;
         let _ = std::fs::remove_file(dirs.profile_path(&id));
         let _ = std::fs::remove_file(dirs.profile_source_path(&id));
-        save_settings(dirs, settings);
+        persist_and_sync_settings(dirs, settings, emit);
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
             settings.active_subscription_id.clone(),
@@ -4992,7 +5041,7 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
         );
         return None;
     }
-    save_settings(dirs, settings);
+    persist_and_sync_settings(dirs, settings, emit);
     let proxies = if let Some(c) = client.as_ref() {
         refresh_snapshots_for_visibility(c, visibility, emit).await
     } else {
@@ -6397,6 +6446,15 @@ fn save_settings(dirs: &AppDirs, settings: &AppSettings) {
     }
 }
 
+/// Persists `settings.json` and emits the authoritative `AppSettings` snapshot to the UI.
+/// Because backend commands execute strictly serially in FIFO order, every settings mutation
+/// (including non-reloading commands queued behind a failing rollback) emits an up-to-date
+/// snapshot after any earlier rollback event so UI and disk always converge identically.
+fn persist_and_sync_settings(dirs: &AppDirs, settings: &AppSettings, emit: &Arc<Emitter>) {
+    save_settings(dirs, settings);
+    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+}
+
 fn pick_startup_port(preferred: Port, emit: &Arc<Emitter>) -> Port {
     if is_loopback_port_free(preferred.get()) {
         return preferred;
@@ -7722,6 +7780,25 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
         assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
+        assert_eq!(
+            parsed.dns_strategy,
+            meowoo_model::DnsConfigStrategy::Subscription
+        );
+        assert!(!parsed.ipv6);
+        assert_eq!(parsed.dns_upstream, meowoo_model::DEFAULT_DNS_UPSTREAM);
+
+        // Explicit `dns_strategy` preserves a user-chosen `1.1.1.1` upstream verbatim.
+        let explicit_json = r#"{
+            "dns_strategy": "override",
+            "dns_upstream": "https://1.1.1.1/dns-query"
+        }"#;
+        let explicit: AppSettings =
+            serde_json::from_str(explicit_json).expect("explicit settings JSON must deserialize");
+        assert_eq!(
+            explicit.dns_strategy,
+            meowoo_model::DnsConfigStrategy::Override
+        );
+        assert_eq!(explicit.dns_upstream, "https://1.1.1.1/dns-query");
 
         // Orthogonal round-trip across disk save/load for all 3 ThemePreferences x 4 ColorThemes.
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12750,5 +12827,606 @@ rules:
             .expect("shutdown timeout")
             .expect("actor panic");
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn live_backend_applies_dns_strategy_and_ipv6_and_rolls_back_on_failure() {
+        use meowoo_model::{DnsConfigStrategy, LogLevel};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+
+        let store = CoreStore::new(dirs.clone(), None);
+        if store.resolve_binary().is_err() {
+            eprintln!("skipping live_backend_applies_dns_strategy_and_ipv6: no meow binary");
+            return;
+        }
+
+        let dns_port = pick_free_port();
+        let sub_yaml = format!(
+            r#"
+hosts:
+  edge-alias.example.test: edge-origin.example.test
+dns:
+  enable: true
+  use-hosts: true
+  listen: 127.0.0.1:{dns_port}
+  nameserver:
+    - https://doh.pub/dns-query
+  nftset:
+    cn: inet#table#set
+proxies: []
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#
+        );
+        let sub_file = tmp.path().join("profile.yaml");
+        std::fs::write(&sub_file, &sub_yaml).expect("write subscription profile");
+
+        let port = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port,
+            ..AppSettings::default()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+        let actor_dirs = dirs.clone();
+        let actor = tokio::spawn(async move {
+            run_backend(
+                actor_dirs,
+                settings,
+                false,
+                HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "dns strategy live test",
+                },
+                SystemProxyPolicy::DisabledForIsolation {
+                    reason: "dns strategy live test",
+                },
+                cmd_rx,
+                ev_tx,
+                waker,
+            )
+            .await;
+        });
+
+        let mut running = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl {
+            for ev in drain_events(&ev_rx) {
+                if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                    running = true;
+                }
+            }
+            if running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(running, "backend did not reach Running");
+
+        cmd_tx
+            .send(UiCommand::AddLocalProfile {
+                name: "DNS Test".into(),
+                path: sub_file.to_string_lossy().into_owned(),
+            })
+            .expect("send AddLocalProfile");
+        let mut imported_id: Option<String> = None;
+        let dl_imp = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < dl_imp {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Subscriptions(subs, active) = ev
+                    && !subs.is_empty()
+                {
+                    imported_id = active;
+                }
+            }
+            if imported_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let sub_id = imported_id.expect("active subscription id after import");
+
+        let cfg_initial: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
+        )
+        .expect("parse config.yaml");
+        assert_eq!(cfg_initial["ipv6"], false);
+        assert!(cfg_initial["dns"].get("ipv6").is_none());
+        assert_eq!(cfg_initial["dns"]["use-hosts"], true);
+        assert_eq!(
+            cfg_initial["dns"]["listen"],
+            format!("127.0.0.1:{dns_port}")
+        );
+        assert!(cfg_initial["dns"].get("nftset").is_none());
+        assert_eq!(
+            cfg_initial["hosts"]["edge-alias.example.test"],
+            "edge-origin.example.test"
+        );
+
+        cmd_tx.send(UiCommand::SetIpv6(true)).expect("SetIpv6 true");
+        let dl_v6 = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(disk) = serde_json::from_str::<AppSettings>(&raw)
+                && disk.ipv6
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_v6,
+                "SetIpv6(true) did not persist to settings.json"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let cfg_v6: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
+        )
+        .expect("parse config.yaml");
+        assert_eq!(cfg_v6["ipv6"], true);
+        assert!(cfg_v6["dns"].get("ipv6").is_none());
+        assert_eq!(
+            cfg_v6["hosts"]["edge-alias.example.test"],
+            "edge-origin.example.test"
+        );
+
+        cmd_tx
+            .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+            .expect("SetDnsStrategy Override");
+        let dl_ov = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(disk) = serde_json::from_str::<AppSettings>(&raw)
+                && disk.dns_strategy == DnsConfigStrategy::Override
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_ov,
+                "SetDnsStrategy(Override) did not persist to settings.json"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let cfg_ov: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml"),
+        )
+        .expect("parse config.yaml");
+        assert!(cfg_ov.get("hosts").is_none());
+        assert!(cfg_ov["dns"].get("listen").is_none());
+        assert_eq!(
+            cfg_ov["dns"]["default-nameserver"],
+            serde_json::json!(["223.5.5.5", "119.29.29.29"])
+        );
+        assert_eq!(cfg_ov["ipv6"], true);
+        assert!(cfg_ov["dns"].get("ipv6").is_none());
+
+        let cached_profile = dirs.profile_path(&sub_id);
+        let original_profile =
+            std::fs::read_to_string(&cached_profile).expect("read cached profile");
+        std::fs::write(&cached_profile, "not: [valid: yaml").expect("corrupt cached profile");
+        let _ = drain_events(&ev_rx);
+
+        cmd_tx
+            .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Subscription))
+            .expect("send failing SetDnsStrategy");
+        cmd_tx
+            .send(UiCommand::SetIpv6(false))
+            .expect("send failing SetIpv6");
+        cmd_tx
+            .send(UiCommand::SetDnsMode(meowoo_model::DnsMode::RedirHost))
+            .expect("send failing SetDnsMode");
+        cmd_tx
+            .send(UiCommand::SetDnsUpstream(
+                "https://1.1.1.1/dns-query".into(),
+            ))
+            .expect("send failing SetDnsUpstream");
+        let mut error_toasts = 0usize;
+        let mut rollback_settings_events: Vec<AppSettings> = Vec::new();
+        let dl_rb = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < dl_rb {
+            for ev in drain_events(&ev_rx) {
+                match ev {
+                    BackendEvent::Toast(t)
+                        if t.level == ToastLevel::Error && t.title.contains("应用配置失败") =>
+                    {
+                        error_toasts += 1;
+                    }
+                    BackendEvent::Settings(s) => {
+                        rollback_settings_events.push(*s);
+                    }
+                    _ => {}
+                }
+            }
+            if error_toasts >= 4 && rollback_settings_events.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            error_toasts >= 4,
+            "expected 4 rollback error toasts, got {error_toasts}"
+        );
+        assert!(
+            rollback_settings_events.len() >= 4,
+            "expected 4 authoritative BackendEvent::Settings rollback syncs, got {}",
+            rollback_settings_events.len()
+        );
+        for synced in &rollback_settings_events {
+            assert_eq!(synced.dns_strategy, DnsConfigStrategy::Override);
+            assert!(synced.ipv6);
+            assert_eq!(synced.dns_mode, meowoo_model::DnsMode::FakeIp);
+            assert_eq!(synced.dns_upstream, meowoo_model::DEFAULT_DNS_UPSTREAM);
+        }
+
+        // Verify disk `settings.json` was never overwritten by the failed applies.
+        let disk_after_rollback: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
+        )
+        .expect("parse settings.json");
+        assert_eq!(
+            disk_after_rollback.dns_strategy,
+            DnsConfigStrategy::Override
+        );
+        assert!(disk_after_rollback.ipv6);
+        assert_eq!(disk_after_rollback.dns_mode, meowoo_model::DnsMode::FakeIp);
+        assert_eq!(
+            disk_after_rollback.dns_upstream,
+            meowoo_model::DEFAULT_DNS_UPSTREAM
+        );
+
+        std::fs::write(&cached_profile, &original_profile).expect("restore cached profile");
+        cmd_tx
+            .send(UiCommand::SetLogLevel(LogLevel::Warning))
+            .expect("send SetLogLevel");
+        let dl_chk = tokio::time::Instant::now() + Duration::from_secs(5);
+        let persisted: AppSettings = loop {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(disk) = serde_json::from_str::<AppSettings>(&raw)
+                && disk.log_level == LogLevel::Warning
+            {
+                break disk;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_chk,
+                "SetLogLevel did not persist"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        };
+        assert_eq!(
+            persisted.dns_strategy,
+            DnsConfigStrategy::Override,
+            "failed SetDnsStrategy must roll back in-memory settings"
+        );
+        assert!(
+            persisted.ipv6,
+            "failed SetIpv6 must roll back in-memory settings"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+    }
+
+    #[test]
+    fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns_upstream() {
+        use std::collections::BTreeMap;
+
+        use meowoo_model::{
+            DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, NodeMultiplier, StatsUsageConfig,
+            UsageCalibration,
+        };
+
+        let mut node_overrides = BTreeMap::new();
+        node_overrides.insert("HK-01 2x".to_string(), NodeMultiplier::from_milli(2000));
+        let mut fired = BTreeMap::new();
+        fired.insert("2026-12".to_string(), vec![80, 90]);
+
+        let mut settings = AppSettings {
+            theme: meowoo_model::ThemePreference::Light,
+            color_theme: meowoo_model::ColorTheme::AuroraMist,
+            dns_strategy: DnsConfigStrategy::Override,
+            ipv6: true,
+            dns_upstream: "https://1.1.1.1/dns-query".into(),
+            auto_check_app_update: false,
+            update_channel: UpdateChannel::Alpha,
+            ..AppSettings::default()
+        };
+        settings.usage_estimates.insert(
+            "sub-1".to_string(),
+            StatsUsageConfig {
+                quota_bytes: Some(200 * 1024 * 1024 * 1024),
+                reset_day: 15,
+                auto_parse_multiplier: false,
+                node_multiplier_overrides: node_overrides,
+                alerts_enabled: true,
+                alert_thresholds_pct: vec![75, 95, 100],
+                calibration: Some(UsageCalibration {
+                    cycle_key: "2026-12".into(),
+                    calibrated_used_bytes: 42_000_000_000,
+                    baseline_weighted_bytes: 12_000_000_000,
+                    updated_label: "2026-12-05".into(),
+                }),
+                fired_alerts_by_cycle: fired,
+            },
+        );
+
+        let serialized = serde_json::to_string_pretty(&settings).expect("serialize AppSettings");
+        let roundtripped: AppSettings =
+            serde_json::from_str(&serialized).expect("deserialize AppSettings");
+        assert_eq!(roundtripped, settings);
+        assert_eq!(roundtripped.dns_upstream, "https://1.1.1.1/dns-query");
+        assert_eq!(
+            roundtripped
+                .usage_estimates
+                .get("sub-1")
+                .and_then(|c| c.quota_bytes),
+            Some(200 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            roundtripped
+                .usage_estimates
+                .get("sub-1")
+                .map(|c| c.reset_day),
+            Some(15)
+        );
+
+        // Legacy JSON without `dns_strategy` migrates `1.1.1.1` -> domestic default while
+        // preserving PR #37's `usage_estimates` and other fields intact.
+        let mut legacy_val: serde_json::Value =
+            serde_json::from_str(&serialized).expect("parse serialized json");
+        legacy_val
+            .as_object_mut()
+            .expect("json object")
+            .remove("dns_strategy");
+        let migrated: AppSettings =
+            serde_json::from_value(legacy_val).expect("deserialize legacy settings");
+        assert_eq!(migrated.dns_strategy, DnsConfigStrategy::Subscription);
+        assert_eq!(migrated.dns_upstream, DEFAULT_DNS_UPSTREAM);
+        assert_eq!(migrated.usage_estimates, settings.usage_estimates);
+        assert_eq!(migrated.theme, settings.theme);
+        assert_eq!(migrated.color_theme, settings.color_theme);
+        assert_eq!(
+            migrated.auto_check_app_update,
+            settings.auto_check_app_update
+        );
+        assert_eq!(migrated.update_channel, settings.update_channel);
+    }
+
+    #[tokio::test]
+    async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutations() {
+        use meowoo_model::{
+            AppState, ColorTheme, DnsConfigStrategy, LogLevel, StatsUsageConfig, ThemePreference,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+
+        // Pre-seed a corrupt active profile so SetDnsStrategy reliably fails validation and
+        // triggers a BackendEvent::Settings rollback regardless of whether `meow` is installed.
+        let sub_id = "sub-corrupt".to_string();
+        std::fs::write(dirs.profile_path(&sub_id), "not: [valid: yaml")
+            .expect("write corrupt profile");
+
+        let initial_settings = AppSettings {
+            mixed_port: pick_free_port(),
+            theme: ThemePreference::Dark,
+            color_theme: ColorTheme::Catppuccin,
+            dns_strategy: DnsConfigStrategy::Subscription,
+            auto_check_app_update: true,
+            update_channel: UpdateChannel::Stable,
+            log_level: LogLevel::Info,
+            active_subscription_id: Some(sub_id.clone()),
+            ..AppSettings::default()
+        };
+        save_settings(&dirs, &initial_settings);
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+
+        let actor_dirs = dirs.clone();
+        let actor_settings = initial_settings.clone();
+        let actor = tokio::spawn(async move {
+            run_backend(
+                actor_dirs,
+                actor_settings,
+                false,
+                HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "rollback convergence test",
+                },
+                SystemProxyPolicy::DisabledForIsolation {
+                    reason: "rollback convergence test",
+                },
+                cmd_rx,
+                ev_tx,
+                waker,
+            )
+            .await;
+        });
+
+        // Simulated UI AppState starting from the same initial settings.
+        let mut ui_app = AppState::default();
+        ui_app.settings = initial_settings.clone();
+
+        // Phase 1 (immediate burst): failing SetDnsStrategy queued right ahead of
+        // SaveSettings(Light + AuroraMist + usage_estimates), SetAutoCheckAppUpdate(false),
+        // SetUpdateChannel(Alpha), and SetLogLevel(Debug).
+        let mut next_saved = ui_app.settings.clone();
+        next_saved.theme = ThemePreference::Light;
+        next_saved.color_theme = ColorTheme::AuroraMist;
+        next_saved.usage_estimates.insert(
+            sub_id.clone(),
+            StatsUsageConfig {
+                quota_bytes: Some(500 * 1024 * 1024 * 1024),
+                reset_day: 5,
+                ..StatsUsageConfig::default()
+            },
+        );
+
+        // Apply optimistic UI mutations matching what the frontend does before sending commands.
+        ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
+        ui_app.settings.theme = next_saved.theme;
+        ui_app.settings.color_theme = next_saved.color_theme;
+        ui_app.settings.usage_estimates = next_saved.usage_estimates.clone();
+        ui_app.settings.auto_check_app_update = false;
+        ui_app.settings.update_channel = UpdateChannel::Alpha;
+        ui_app.settings.log_level = LogLevel::Debug;
+
+        cmd_tx
+            .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+            .expect("send failing SetDnsStrategy");
+        cmd_tx
+            .send(UiCommand::SaveSettings(next_saved.clone()))
+            .expect("send SaveSettings");
+        cmd_tx
+            .send(UiCommand::SetAutoCheckAppUpdate(false))
+            .expect("send SetAutoCheckAppUpdate");
+        cmd_tx
+            .send(UiCommand::SetUpdateChannel(UpdateChannel::Alpha))
+            .expect("send SetUpdateChannel");
+        cmd_tx
+            .send(UiCommand::SetLogLevel(LogLevel::Debug))
+            .expect("send SetLogLevel");
+
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut saw_rollback_toast = false;
+        let mut settings_sync_count = 0usize;
+        while tokio::time::Instant::now() < dl1 {
+            for ev in drain_events(&ev_rx) {
+                if matches!(
+                    &ev,
+                    BackendEvent::Toast(t)
+                        if t.level == ToastLevel::Error && t.title.contains("应用配置失败")
+                ) {
+                    saw_rollback_toast = true;
+                }
+                if matches!(&ev, BackendEvent::Settings(_)) {
+                    settings_sync_count += 1;
+                }
+                ui_app.apply_event(ev);
+            }
+            if saw_rollback_toast
+                && settings_sync_count >= 5
+                && ui_app.settings.log_level == LogLevel::Debug
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_rollback_toast, "expected SetDnsStrategy rollback toast");
+
+        let disk_phase1: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json phase 1"),
+        )
+        .expect("parse settings.json phase 1");
+        assert_eq!(ui_app.settings, disk_phase1);
+        assert_eq!(
+            ui_app.settings.dns_strategy,
+            DnsConfigStrategy::Subscription
+        );
+        assert_eq!(ui_app.settings.theme, ThemePreference::Light);
+        assert_eq!(ui_app.settings.color_theme, ColorTheme::AuroraMist);
+        assert_eq!(ui_app.settings.usage_estimates, next_saved.usage_estimates);
+        assert!(!ui_app.settings.auto_check_app_update);
+        assert_eq!(ui_app.settings.update_channel, UpdateChannel::Alpha);
+        assert_eq!(ui_app.settings.log_level, LogLevel::Debug);
+
+        // Phase 2 (staggered): send failing SetDnsStrategy, observe its rollback event first
+        // while a new SaveSettings + SetAutoCheckAppUpdate + SetUpdateChannel follow right behind.
+        let mut next_saved_2 = ui_app.settings.clone();
+        next_saved_2.theme = ThemePreference::System;
+        next_saved_2.color_theme = ColorTheme::CloudIris;
+
+        let mut phase2_rollback_toast = false;
+        let mut phase2_settings_syncs = 0usize;
+
+        ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
+        cmd_tx
+            .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+            .expect("send staggered failing SetDnsStrategy");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for ev in drain_events(&ev_rx) {
+            if matches!(
+                &ev,
+                BackendEvent::Toast(t)
+                    if t.level == ToastLevel::Error && t.title.contains("应用配置失败")
+            ) {
+                phase2_rollback_toast = true;
+            }
+            if matches!(&ev, BackendEvent::Settings(_)) {
+                phase2_settings_syncs += 1;
+            }
+            ui_app.apply_event(ev);
+        }
+
+        ui_app.settings.theme = next_saved_2.theme;
+        ui_app.settings.color_theme = next_saved_2.color_theme;
+        ui_app.settings.auto_check_app_update = true;
+        ui_app.settings.update_channel = UpdateChannel::Stable;
+        cmd_tx
+            .send(UiCommand::SaveSettings(next_saved_2.clone()))
+            .expect("send staggered SaveSettings");
+        cmd_tx
+            .send(UiCommand::SetAutoCheckAppUpdate(true))
+            .expect("send staggered SetAutoCheckAppUpdate");
+        cmd_tx
+            .send(UiCommand::SetUpdateChannel(UpdateChannel::Stable))
+            .expect("send staggered SetUpdateChannel");
+
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < dl2 {
+            for ev in drain_events(&ev_rx) {
+                if matches!(
+                    &ev,
+                    BackendEvent::Toast(t)
+                        if t.level == ToastLevel::Error && t.title.contains("应用配置失败")
+                ) {
+                    phase2_rollback_toast = true;
+                }
+                if matches!(&ev, BackendEvent::Settings(_)) {
+                    phase2_settings_syncs += 1;
+                }
+                ui_app.apply_event(ev);
+            }
+            if phase2_rollback_toast && phase2_settings_syncs >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            phase2_rollback_toast && phase2_settings_syncs >= 4,
+            "expected phase 2 rollback toast and 4 BackendEvent::Settings syncs, got toast={phase2_rollback_toast}, syncs={phase2_settings_syncs}"
+        );
+
+        let disk_phase2: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json phase 2"),
+        )
+        .expect("parse settings.json phase 2");
+        assert_eq!(ui_app.settings, disk_phase2);
+        assert_eq!(
+            ui_app.settings.dns_strategy,
+            DnsConfigStrategy::Subscription
+        );
+        assert_eq!(ui_app.settings.theme, ThemePreference::System);
+        assert_eq!(ui_app.settings.color_theme, ColorTheme::CloudIris);
+        assert!(ui_app.settings.auto_check_app_update);
+        assert_eq!(ui_app.settings.update_channel, UpdateChannel::Stable);
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
     }
 }

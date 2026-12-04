@@ -160,6 +160,8 @@ pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             app.connections.connections.clear();
         }
         UiCommand::SetAllowLan(v) => app.settings.allow_lan = *v,
+        UiCommand::SetDnsStrategy(strategy) => app.settings.dns_strategy = *strategy,
+        UiCommand::SetIpv6(v) => app.settings.ipv6 = *v,
         UiCommand::SetDnsMode(m) => app.settings.dns_mode = *m,
         UiCommand::SetDnsUpstream(u) => app.settings.dns_upstream = u.clone(),
         UiCommand::SetLogLevel(l) => app.settings.log_level = *l,

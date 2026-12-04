@@ -37,7 +37,7 @@ use meowoo_core_manager::process::{
 };
 use meowoo_helper_proto::{
     ALLOWED_LAN_SOURCES, HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION,
-    decode_request, encode_response,
+    decode_request, encode_response, is_loopback_bind, validate_dns_listen, validate_hosts_section,
 };
 use meowoo_model::{CompatibilityStatus, CoreVersion};
 use serde_json::Value;
@@ -64,6 +64,7 @@ const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
     "bind-address",
     "lan-allowed-ips",
     "dns",
+    "hosts",
     "tun",
     "proxies",
     "proxy-groups",
@@ -789,6 +790,12 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
         {
             return Err("dns.nftset is forbidden under privileged helper".into());
         }
+        if let Some(dns_ipv6) = dns_map.get("ipv6")
+            && !dns_ipv6.is_null()
+            && !dns_ipv6.is_boolean()
+        {
+            return Err("dns.ipv6 must be a boolean".into());
+        }
         if let Some(listen_val) = dns_map.get("listen")
             && !is_empty_yaml_value(listen_val)
         {
@@ -797,6 +804,12 @@ fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
             };
             validate_dns_listen(listen)?;
         }
+    }
+
+    if let Some(hosts) = map.get("hosts")
+        && !hosts.is_null()
+    {
+        validate_hosts_section(hosts)?;
     }
 
     if let Some(proxies_val) = map.get("proxies")
@@ -1004,38 +1017,6 @@ fn validate_provider_name(name: &str, section: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_dns_listen(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((h, after)) = rest.split_once(']') else {
-            return Err(format!("invalid dns.listen '{trimmed}'"));
-        };
-        let Some(p) = after.strip_prefix(':') else {
-            return Err(format!("dns.listen '{trimmed}' missing port"));
-        };
-        (h, p)
-    } else {
-        let Some((h, p)) = trimmed.rsplit_once(':') else {
-            return Err(format!("dns.listen '{trimmed}' must be host:port"));
-        };
-        (h, p)
-    };
-    if !is_loopback_bind(host) {
-        return Err(format!(
-            "non-loopback dns.listen '{trimmed}' is forbidden under privileged helper"
-        ));
-    }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| format!("invalid port in dns.listen '{trimmed}'"))?;
-    if port < 1024 {
-        return Err(format!(
-            "privileged port {port} in dns.listen '{trimmed}' is forbidden under helper"
-        ));
-    }
-    Ok(())
-}
-
 fn validate_relative_provider_path(raw: &str, section: &str, name: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1071,10 +1052,6 @@ fn is_empty_yaml_value(val: &Value) -> bool {
         Value::Array(a) => a.is_empty(),
         _ => false,
     }
-}
-
-fn is_loopback_bind(addr: &str) -> bool {
-    matches!(addr, "127.0.0.1" | "::1" | "localhost")
 }
 
 #[must_use]
@@ -1501,6 +1478,69 @@ mod tests {
             .is_err(),
             "quoted non-boolean allow-external-plugin must be rejected"
         );
+    }
+
+    #[test]
+    fn privileged_config_gate_validates_hosts_and_dns_ipv6_fail_closed() {
+        assert!(
+            verify_privileged_config(
+                "dns:\n  enable: true\n  ipv6: false\n  listen: 127.0.0.1:7874\nhosts:\n  edge-alias.example.test: edge-origin.example.test\n  multi.example.test:\n    - 198.51.100.1\n    - 2001:db8::1\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_privileged_config("dns:\n  enable: true\n  ipv6: \"false\"\n").is_err(),
+            "quoted non-boolean dns.ipv6 must be rejected"
+        );
+        assert!(
+            verify_privileged_config("hosts:\n  - 127.0.0.1\n").is_err(),
+            "non-mapping hosts must be rejected"
+        );
+        assert!(
+            verify_privileged_config("hosts:\n  \"bad host\": 127.0.0.1\n").is_err(),
+            "whitespace in hosts key must be rejected"
+        );
+        assert!(
+            verify_privileged_config("hosts:\n  a.test: \"127.0.0.1\\ninjected\"\n").is_err(),
+            "control char in hosts value must be rejected"
+        );
+        assert!(
+            verify_privileged_config("hosts:\n  a.test: []\n").is_err(),
+            "empty array in hosts must be rejected"
+        );
+        let long_host = format!("hosts:\n  a.test: {}\n", "a".repeat(254));
+        assert!(
+            verify_privileged_config(&long_host).is_err(),
+            "oversized hosts value must be rejected"
+        );
+        for bad_listen in [
+            "127.0.0.53:1053",
+            "127.0.0.2:7874",
+            "localhost:5353",
+            "::1:5353",
+            "[127.0.0.1]:5353",
+            "127.0.0.1:+5353",
+        ] {
+            let yaml = format!("dns:\n  enable: true\n  listen: \"{bad_listen}\"\n");
+            assert!(
+                verify_privileged_config(&yaml).is_err(),
+                "invalid dns.listen '{bad_listen}' must be rejected"
+            );
+        }
+        for bad_hosts in [
+            "hosts:\n  a.test: localhost\n",
+            "hosts:\n  a.test: system\n",
+            "hosts:\n  a.test: dhcp://en0\n",
+            "hosts:\n  a.test: 1.1.1.1,8.8.8.8\n",
+            "hosts:\n  a.test: 192.168.1.0/24\n",
+            "hosts:\n  a.test: \"[::1]\"\n",
+            "hosts:\n  a.test:\n    - 198.51.100.1\n    - target.example.test\n",
+        ] {
+            assert!(
+                verify_privileged_config(bad_hosts).is_err(),
+                "meow-incompatible hosts must be rejected: {bad_hosts}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -680,7 +680,9 @@ fn parse_and_validate_target(target: &str) -> Result<(String, Option<String>), P
             "duplicate slashes forbidden in path",
         ));
     }
-    // Validate percent escapes and forbid encoded `/`, `\`, `.`, or NUL inside path.
+    // Validate percent escapes and globally forbid encoded NUL or `\` inside path.
+    // Route-specific segment checks in `authorize_request` enforce strict `%2F`/`%2E` rejection
+    // everywhere except proxy/group name segments (which still reject dot/traversal segments).
     let bytes = path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -695,9 +697,9 @@ fn parse_and_validate_target(target: &str) -> Result<(String, Option<String>), P
             let lo = from_hex_digit(bytes[i + 2])
                 .ok_or_else(|| PolicyRejection::bad_request("malformed percent escape in path"))?;
             let decoded = (hi << 4) | lo;
-            if matches!(decoded, 0x00 | b'/' | b'\\' | b'.') {
+            if matches!(decoded, 0x00 | b'\\') {
                 return Err(PolicyRejection::forbidden(
-                    "encoded path separator or dot segment forbidden",
+                    "encoded NUL or backslash forbidden on helper API proxy",
                 ));
             }
             i += 3;
@@ -713,6 +715,80 @@ fn parse_and_validate_target(target: &str) -> Result<(String, Option<String>), P
         }
     }
     Ok((path.to_string(), query))
+}
+
+fn validate_strict_segment(seg: &str) -> Result<(), PolicyRejection> {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains("..") {
+        return Err(PolicyRejection::forbidden(
+            "dot path segment forbidden on helper API proxy",
+        ));
+    }
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = from_hex_digit(bytes[i + 1])
+                .ok_or_else(|| PolicyRejection::bad_request("malformed percent escape in path"))?;
+            let lo = from_hex_digit(bytes[i + 2])
+                .ok_or_else(|| PolicyRejection::bad_request("malformed percent escape in path"))?;
+            let decoded = (hi << 4) | lo;
+            if matches!(decoded, 0x00 | b'/' | b'\\' | b'.') {
+                return Err(PolicyRejection::forbidden(
+                    "encoded path separator or dot segment forbidden",
+                ));
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Validates the single proxy or group name segment on `GET /proxies/<seg>/delay`,
+/// `GET /group/<seg>/delay`, and `PUT /proxies/<seg>`.
+///
+/// Permits `%2F` and non-dot-segment `%2E` (real subscriptions frequently include `/` or `.` in
+/// node/group names), while rejecting literal `..`, control bytes, `\`, NUL, and any decoded `.`
+/// or `..` path component so traversal/smuggling stays strictly forbidden.
+fn validate_proxy_name_segment(seg: &str) -> Result<(), PolicyRejection> {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains("..") {
+        return Err(PolicyRejection::forbidden(
+            "dot path segment forbidden in proxy name",
+        ));
+    }
+    let bytes = seg.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = from_hex_digit(bytes[i + 1])
+                .ok_or_else(|| PolicyRejection::bad_request("malformed percent escape in path"))?;
+            let lo = from_hex_digit(bytes[i + 2])
+                .ok_or_else(|| PolicyRejection::bad_request("malformed percent escape in path"))?;
+            let b = (hi << 4) | lo;
+            if b < 0x20 || b == 0x7F || b == b'\\' {
+                return Err(PolicyRejection::forbidden(
+                    "encoded control byte or backslash forbidden in proxy name",
+                ));
+            }
+            decoded.push(b);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded.windows(2).any(|w| w == b"..")
+        || decoded
+            .split(|&b| b == b'/')
+            .any(|part| part == b"." || part == b"..")
+    {
+        return Err(PolicyRejection::forbidden(
+            "decoded dot or traversal segment forbidden in proxy name",
+        ));
+    }
+    Ok(())
 }
 
 fn from_hex_digit(b: u8) -> Option<u8> {
@@ -787,6 +863,7 @@ fn authorize_request(req: &ParsedHttpRequest) -> Result<ForwardPlan, PolicyRejec
             })
         }
         ("GET", ["group" | "proxies", seg, "delay"]) if !seg.is_empty() => {
+            validate_proxy_name_segment(seg)?;
             require_empty_body(&req.body)?;
             Ok(ForwardPlan::Http {
                 method: req.method.clone(),
@@ -797,6 +874,7 @@ fn authorize_request(req: &ParsedHttpRequest) -> Result<ForwardPlan, PolicyRejec
         ("DELETE", ["connections", seg]) | ("PUT", ["providers", "rules", seg])
             if !seg.is_empty() && req.query.is_none() =>
         {
+            validate_strict_segment(seg)?;
             require_empty_body(&req.body)?;
             Ok(ForwardPlan::Http {
                 method: req.method.clone(),
@@ -813,6 +891,7 @@ fn authorize_request(req: &ParsedHttpRequest) -> Result<ForwardPlan, PolicyRejec
             })
         }
         ("PUT", ["proxies", seg]) if !seg.is_empty() && req.query.is_none() => {
+            validate_proxy_name_segment(seg)?;
             let sanitized = sanitize_single_string_field(&req.body, "name")?;
             Ok(ForwardPlan::Http {
                 method: req.method.clone(),
@@ -1026,6 +1105,17 @@ mod tests {
             b"PATCH /configs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 31\r\n\r\n{\"mode\":\"rule\",\"mixed-port\":80}",
             b"GET /proxies/%2e%2e%2fconfigs HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"GET /proxies/../configs HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"PUT /proxies/..%2Fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
+            b"PUT /proxies/%2F..%2Fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
+            b"PUT /proxies/%2e%2e%2fconfigs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
+            b"PUT /proxies/%2e HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
+            b"GET /proxies/foo%2F.%2Fbar/delay HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /group/..%2Fconfigs/delay HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/a%00b/delay HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"PUT /proxies/a%5Cb HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
+            b"PUT /providers/rules/a%2Fb HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"PUT /providers/rules/a%2Eb HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"DELETE /connections/a%2Fb HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"GET /configs HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\nSec-WebSocket-Version: 13\r\n\r\n",
         ];
 
@@ -1089,8 +1179,11 @@ mod tests {
             b"GET /configs HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"GET /proxies HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"PUT /proxies/Auto%20-%20Best HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
+            b"PUT /proxies/%E8%8A%82%E7%82%B9%20%2F%20%E5%88%86%E7%BB%84%201%2E0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"name\":\"JP-01\"}",
             b"GET /group/Auto/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /group/HK%200%2E5x%20%2F%20IEPL/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/%E6%B5%81%E9%87%8F%EF%BC%9A10.5G%20%2F%20100G/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"GET /statistics HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"GET /connections HTTP/1.1\r\nHost: localhost\r\n\r\n",
             b"DELETE /connections HTTP/1.1\r\nHost: localhost\r\n\r\n",
